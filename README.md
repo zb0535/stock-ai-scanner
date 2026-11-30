@@ -287,7 +287,8 @@ yfinance 실시간 주가·재무 데이터와 Gemini AI를 결합한 종목 스
 - `GET /` 헬스 응답에 배포 커밋(`build`)과 Finnhub 키 설정·마지막 오류(`finnhub`),
   저장소 종류(`storage_backend`), 실시간 시세 스위치(`realtime`), AI 분석 캐시 상태
   (`analysis_cache`: 개수·TTL)를 노출한다. 키 본문은 나오지 않고 설정 여부·이름·길이만 보인다.
-  `errors_recent`에는 최근 처리되지 않은 예외 10건(`error_id`·`path`·`type`·`message`)이 남는다.
+  `errors_recent`에는 최근 처리되지 않은 예외 10건이 `{at, error_id, type}`으로만 남는다
+  (2026-11-30: 예외 문구·요청 경로는 공개하지 않는다 — 원문은 서버 로그에 같은 `error_id`로 있다).
 - **NaN 안전(2026-11 사고 수정)**: 야후가 한국 종목 일봉의 마지막 행을 OHLC 전부 NaN인
   자리표시자 행으로 내려줄 때가 있다. 그대로 쓰면 현재가·이평선·RSI가 NaN이 되고, JSON은
   NaN을 표현하지 못해 `/api/screen`이 평문 500이 됐다. 지금은 ① `get_history`가 종가 없는

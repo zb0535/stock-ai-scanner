@@ -10,6 +10,9 @@
 - **기본 관리자(user 1)**: 기존 현우님 계좌(id 1=US, 2=KR)의 소유자다. 닉네임은 `현우`
   (`PAPER_ADMIN_NICKNAME`으로 바꿀 수 있다). `ADMIN_PIN`이 있으면 그 PIN으로 바로 잠그고,
   없으면 첫 로그인에서 입력한 4자리 PIN이 그 계정의 PIN이 된다(기존 계좌를 그대로 이어받는다).
+  단 **HTTP 로그인은 로컬(루프백) 요청에만** 그 첫 설정을 허용한다 — 인터넷에서 아무나
+  `{"nickname":"현우","pin":"0000"}`으로 관리자를 선점하지 못하게 하기 위해서다. 운영 서버는
+  `ADMIN_PIN` 환경변수로 잠그면 되고, 나중에 설정해도 다음 확인 때 기존 PIN 없는 행에 적용된다.
 - **지인 계정**: 처음 보는 닉네임 + 4자리 PIN이면 유저를 만들고 전용 미국·한국 계좌(각 100만 원)를
   자동 생성한다. 이후 같은 닉네임은 PIN이 맞아야 토큰이 나온다.
 - **브루트포스 방어**: 같은 닉네임에 PIN을 10분 안에 10번 틀리면 그 닉네임의 로그인을 10분 잠근다.
@@ -316,6 +319,13 @@ def ensure_admin(db_path: str | None = None) -> dict:
             user = _user_row_to_dict(row) or {}
         paper_store.ensure_accounts(db_path, 1)   # 기존 계좌 1·2가 그대로 관리자 소유
         logger.info("모의투자 관리자 계정 준비: #1 %s", user.get("nickname") or nick)
+    elif not user.get("has_pin"):
+        # 행은 있는데 PIN이 없다 — 그사이 `ADMIN_PIN`을 설정했으면 지금 잠근다(F1 대응 경로).
+        # (이렇게 해야 PIN 없는 관리자 계정을 첫 로그인으로 누가 차지하는 일 없이 잠글 수 있다.)
+        admin_pin = (os.environ.get("ADMIN_PIN") or "").strip()
+        if len(admin_pin) == PIN_LENGTH and admin_pin.isdigit():
+            user = set_user_pin(1, admin_pin, db_path) or user
+            logger.info("모의투자 관리자 계정에 ADMIN_PIN을 적용했습니다: #1")
     _ADMIN_CACHE[key] = dict(user)
     return user
 
@@ -352,11 +362,15 @@ def reset_attempts() -> None:
 # --- 로그인 -------------------------------------------------------------------
 
 
-def authenticate(nickname: str, pin: str, db_path: str | None = None) -> tuple[dict, bool]:
+def authenticate(nickname: str, pin: str, db_path: str | None = None,
+                 *, admin_bootstrap: bool = True) -> tuple[dict, bool]:
     """`(user, created)` — 새 닉네임이면 계정·계좌를 만들고 created=True.
 
     - 기존 닉네임: PIN 검증 실패 시 `AuthError("pin_mismatch")`.
     - 관리자(user 1)에 PIN이 아직 없으면 이번 PIN을 그 계정의 PIN으로 설정한다(첫 설정).
+      단 `admin_bootstrap=False`면 설정하지 않고 `AuthError("admin_pin_required")`로 거절한다
+      — HTTP 경계(api.py)는 로컬 요청이 아니면 이 값을 False로 넘기므로, 인터넷에서 아무나
+      첫 로그인으로 관리자 계정을 선점할 수 없다(F1). 운영은 `ADMIN_PIN` 환경변수로 잠근다.
     """
     nick = normalize_nickname(nickname)
     code = normalize_pin(pin)
@@ -374,6 +388,9 @@ def authenticate(nickname: str, pin: str, db_path: str | None = None) -> tuple[d
 
     if not user.get("_pin_hash"):
         # PIN 없는 관리자(또는 예전에 만들어진 행) — 이번 입력을 그 계정의 PIN으로 잠근다.
+        if user.get("is_admin") and not admin_bootstrap:
+            raise AuthError("admin_pin_required",
+                            "관리자 계정은 아직 PIN이 설정되지 않았어요. 서버의 ADMIN_PIN 설정이 필요합니다.")
         set_user_pin(user["id"], code, db_path)
         _touch_login(user["id"], db_path)
         return get_user(user["id"], db_path) or user, False

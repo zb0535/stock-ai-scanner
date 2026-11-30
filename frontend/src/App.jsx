@@ -15,6 +15,18 @@ import PaperTradingView from "./PaperTrading";
 
 const API_BASE = (import.meta.env.VITE_API_URL || "http://localhost:8000").replace(/\/+$/, "");
 
+// 모의투자 탭이 저장하는 세션(localStorage)을 성적표 삭제에도 쓴다 — 삭제는 관리자 전용.
+const PAPER_SESSION_KEY = "paper:session:v1";
+const paperAuthHeaders = () => {
+  try {
+    const raw = window.localStorage.getItem(PAPER_SESSION_KEY);
+    const token = raw ? JSON.parse(raw)?.token : null;
+    return token ? { "X-Paper-User-Token": token } : {};
+  } catch {
+    return {};
+  }
+};
+
 // 종목 선택 모달의 시장 토글 값 (목록 출처: /api/sp500, /api/kospi200)
 const MARKET_US = "sp500";
 const MARKET_KR = "kospi200";
@@ -201,19 +213,27 @@ export default function App() {
     }
   };
 
-  // 성적표 행 하나만 지운다.
+  // 성적표 행 하나만 지운다. 성적표는 모두가 같이 보는 표라 삭제는 **관리자 토큰**이 필요하다
+  // (모의투자 탭에서 로그인한 세션을 그대로 쓴다. 없거나 관리자가 아니면 서버가 401/403).
   const deletePick = async (id) => {
     if (id === null || id === undefined || deleting !== null) return;
     setDeleting(id);
     setPerfError("");
     try {
-      const res = await fetch(`${API_BASE}/api/performance/${id}`, { method: "DELETE" });
+      const res = await fetch(`${API_BASE}/api/performance/${id}`, {
+        method: "DELETE",
+        headers: paperAuthHeaders(),
+      });
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
+        const detail = typeof data.detail === "object" ? data.detail : {};
         throw new Error(
           data.detail === "pick_not_found"
             ? "이미 삭제된 항목입니다."
-            : `삭제 실패 (${res.status})`
+            : detail?.message
+              || (res.status === 401
+                ? "삭제는 로그인이 필요합니다. 모의투자 탭에서 관리자로 로그인해 주세요."
+                : `삭제 실패 (${res.status})`)
         );
       }
       await loadPerformance();

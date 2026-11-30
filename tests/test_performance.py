@@ -28,6 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import api  # noqa: E402
 import history_store  # noqa: E402
+import paper_auth  # noqa: E402
 import realtime_quotes  # noqa: E402
 import stock_tools  # noqa: E402
 
@@ -37,6 +38,20 @@ except ImportError:  # pragma: no cover - httpx 미설치 환경
     TestClient = None
 
 KST = timezone(timedelta(hours=9))
+
+
+def admin_headers(db_path=None):
+    """관리자 세션 토큰 헤더 — 성적표 삭제는 관리자만 할 수 있다(2026-11-30 강화)."""
+    user = paper_auth.ensure_admin(db_path)
+    token, _ = paper_auth.sign_token(user, db_path)
+    return {"X-Paper-User-Token": token}
+
+
+def friend_headers(db_path=None, nickname="민수", pin="1234"):
+    """비관리자(지인) 세션 토큰 헤더."""
+    user, _ = paper_auth.authenticate(nickname, pin, db_path)
+    token, _ = paper_auth.sign_token(user, db_path)
+    return {"X-Paper-User-Token": token}
 
 
 def make_hist(days: int = 130, end="2026-11-18", start_price=100.0, end_price=150.0):
@@ -714,7 +729,8 @@ class DeleteApiTests(StubPricesMixin, TempDB):
         super().setUp()
         self.stub_prices()
         self.stub_quotes()                                  # 성적표 현재가는 일봉 종가 고정
-        self.client = TestClient(api.app)
+        # 성적표는 모두가 같이 보는 표라 삭제는 관리자 토큰이 있어야 한다(2026-11-30).
+        self.client = TestClient(api.app, headers=admin_headers())
 
     def seed(self):
         """세 행을 서로 다른 전략으로 만든다(같은 티커도 행이 갈리도록)."""
@@ -769,6 +785,23 @@ class DeleteApiTests(StubPricesMixin, TempDB):
         with patch.object(history_store, "delete_pick", side_effect=sqlite3_like_error()):
             resp = self.client.delete(f"/api/performance/{ids['AAPL']}")
         self.assertEqual(resp.status_code, 503)
+        self.assertEqual(len(self.picks()), 3)
+
+    # --- 인증 경계(2026-11-30 F3): 토큰 없음 401 · 지인 403 · 관리자 200 -------------
+
+    def test_delete_without_token_is_401(self):
+        ids = self.seed()
+        resp = TestClient(api.app).delete(f"/api/performance/{ids['AAPL']}")
+        self.assertEqual(resp.status_code, 401)
+        self.assertEqual(resp.json()["detail"]["code"], "paper_token_required")
+        self.assertEqual(len(self.picks()), 3)          # 아무것도 지워지지 않았다
+
+    def test_delete_with_friend_token_is_403(self):
+        ids = self.seed()
+        resp = TestClient(api.app, headers=friend_headers()).delete(
+            f"/api/performance/{ids['AAPL']}")
+        self.assertEqual(resp.status_code, 403)
+        self.assertEqual(resp.json()["detail"]["code"], "admin_only")
         self.assertEqual(len(self.picks()), 3)
 
 

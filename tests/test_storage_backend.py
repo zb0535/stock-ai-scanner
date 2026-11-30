@@ -26,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import api  # noqa: E402
 import history_store  # noqa: E402
+import paper_auth  # noqa: E402
 import realtime_quotes  # noqa: E402
 import stock_tools  # noqa: E402
 
@@ -567,7 +568,13 @@ class ApiPostgresFlowTests(PostgresCase):
         self._patch(history_store, "_fetch_prices_batch",
                     lambda tickers: {t: 110.0 for t in tickers})
         history_store.clear_price_cache()
-        self.client = TestClient(api.app)
+        # 성적표 삭제는 관리자 토큰이 있어야 한다(2026-11-30). 토큰 서명 키만 환경변수로 고정해
+        # 가짜 Postgres 백엔드에 paper_users 테이블을 만들지 않고도 관리자 토큰을 쓴다.
+        patcher2 = patch.dict(os.environ, {"PAPER_TOKEN_SECRET": "storage-backend-test-secret"})
+        patcher2.start()
+        self.addCleanup(patcher2.stop)
+        token, _ = paper_auth.sign_token({"id": 1, "nickname": "현우", "is_admin": True})
+        self.client = TestClient(api.app, headers={"X-Paper-User-Token": token})
 
     def _patch(self, target, name, value):
         p = patch.object(target, name, value)

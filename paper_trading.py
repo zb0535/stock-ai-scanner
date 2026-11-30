@@ -154,6 +154,9 @@ AUTO_STATE: dict = {"started": False, "last_check": None, "last_run": None, "las
 # 같은 순간에 자동 실행과 수동 실행이 겹치면 두 실행이 같은 현금을 보고 각자 매수해
 # 시드머니를 넘겨 살 수 있다(실서버에서 확인). 실행은 프로세스 안에서 하나만 돈다.
 _RUN_LOCK = threading.Lock()
+# 계좌 초기화(configure(reset=True))가 실행 중인 매매를 기다리는 최대 시간(초).
+# 실행 한 판이 길어도(스크리닝+AI) 기다린 뒤 리셋하면 "일부만 초기화된" 계좌가 남지 않는다.
+_RESET_LOCK_WAIT_SEC = float(os.environ.get("PAPER_RESET_LOCK_WAIT", "120"))
 _AUTO_STOP = threading.Event()
 _AUTO_THREAD: threading.Thread | None = None
 _AUTO_FAILURES: dict[tuple[str, str], int] = {}
@@ -854,7 +857,7 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
         }
 
     run_id = uuid.uuid4().hex[:10]
-    fx = fx_fn() or {"rate": DEFAULT_USDKRW, "source": "fixed_fallback"}
+    fx = fx_fn() or {"rate": DEFAULT_USD_KRW, "source": "fixed_fallback"}
     fx_rate = float(fx["rate"])
     strategy = account.get("strategy") or paper_store.DEFAULT_STRATEGY
     criteria = criteria_for(strategy)
@@ -1499,15 +1502,23 @@ def configure(account: str | None = None, initial_cash_krw=None, markets=None, s
             raise ValueError("strategy_invalid")
 
     if reset:
-        updated = paper_store.reset(db_path, initial_cash_krw=seed, account_id=account_id)
-        patch: dict = {}
-        if strategy_value:
-            patch["strategy"] = strategy_value
-        if auto_enabled is not None:
-            patch["auto_enabled"] = 1 if auto_enabled else 0
-        if patch:
-            updated = paper_store.update_account(patch, db_path, account_id)
-        invalidate_status_cache(db_path)  # 초기화 직후 탭은 초기 상태를 보여야 한다
+        # 초기화는 매매 실행과 겹치면 안 된다. 겹치면 리셋이 끼어든 뒤 진행 중이던 실행이
+        # 포지션·체결·스냅샷을 다시 써서 "현금만 초기값인" 반쪽 계좌가 남는다(F5).
+        # 실행 락을 잡고(끝날 때까지 대기) 초기화한 뒤 놓는다.
+        if not _RUN_LOCK.acquire(timeout=_RESET_LOCK_WAIT_SEC):
+            raise ValueError("run_in_progress")
+        try:
+            updated = paper_store.reset(db_path, initial_cash_krw=seed, account_id=account_id)
+            patch: dict = {}
+            if strategy_value:
+                patch["strategy"] = strategy_value
+            if auto_enabled is not None:
+                patch["auto_enabled"] = 1 if auto_enabled else 0
+            if patch:
+                updated = paper_store.update_account(patch, db_path, account_id)
+            invalidate_status_cache(db_path)  # 초기화 직후 탭은 초기 상태를 보여야 한다
+        finally:
+            _RUN_LOCK.release()
         return {"ok": True, "reset": True, "market": scope, "account": updated}
 
     patch = {}

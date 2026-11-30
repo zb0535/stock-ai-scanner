@@ -202,9 +202,78 @@ def _record_error(error_id: str, path: str, exc: Exception, note: str = "") -> N
 
 
 def recent_errors() -> list[dict]:
-    """최근 처리되지 않은 예외(최신 순, 최대 ERRORS_MAX개)의 사본."""
+    """최근 처리되지 않은 예외(최신 순, 최대 ERRORS_MAX개)의 사본 — 서버 로그·진단용."""
     with _ERRORS_LOCK:
         return [dict(item) for item in _ERRORS_RECENT]
+
+
+def public_errors() -> list[dict]:
+    """공개 헬스체크용 — 오류 "건수·종류"만. 내부 예외 문구(message)와 요청 경로는 빼낸다.
+
+    `GET /`는 로그인 없이 누구나 부를 수 있다. 예외 메시지에는 DB 접속 문자열·서버 파일
+    경로·외부 API 응답 원문이 섞일 수 있어 공개하면 안 된다. 추적은 `error_id`로 한다
+    (같은 id가 서버 로그에 원문과 함께 남는다).
+    """
+    with _ERRORS_LOCK:
+        return [{"at": item.get("at"), "error_id": item.get("error_id"),
+                 "type": item.get("type")} for item in _ERRORS_RECENT]
+
+
+# --- 레이트 리밋(로그인 없이 열린 과금·쓰기 표면) ------------------------------
+# `/api/screen`(Gemini 호출)과 `/api/performance/track`(DB 쓰기)은 앱·웹의 스크리너 탭이
+# **로그인 전에도** 부르는 기능이라 토큰 인증을 걸면 기존 화면이 깨진다. 그래서 IP별
+# 분당 호출 한도만 둔다 — 외부인이 반복 호출로 Gemini 쿼터·Render 인스턴스를 긁어가지
+# 못하게 막는 것이 목적이다(`SCREEN_RATE_PER_MIN`·`TRACK_RATE_PER_MIN`으로 조정).
+_RATE_LOCK = threading.Lock()
+_RATE_BUCKETS: dict[str, list[float]] = {}
+_RATE_WINDOW_SEC = 60.0
+
+
+def _rate_limit_per_min(env_name: str, default: int) -> int:
+    """한도는 호출 시점에 읽는다 — 테스트·운영에서 환경변수만으로 바꿀 수 있게."""
+    try:
+        return int(os.environ.get(env_name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _client_key(request: Request) -> str:
+    """요청을 보낸 쪽의 IP. Render 같은 리버스 프록시 뒤에서는 X-Forwarded-For의 **마지막**
+
+    값(프록시가 붙인 주소)을 쓴다 — 앞쪽 값은 클라이언트가 임의로 넣을 수 있다.
+    """
+    forwarded = [part.strip() for part in (request.headers.get("x-forwarded-for") or "").split(",")]
+    forwarded = [part for part in forwarded if part]
+    if forwarded:
+        return forwarded[-1]
+    return request.client.host if request.client else "unknown"
+
+
+def _rate_limited(bucket: str, limit: int) -> bool:
+    """같은 버킷에서 최근 60초 동안 `limit`번을 이미 넘겼으면 True(이번 요청은 거절)."""
+    if limit <= 0:      # 0 이하 = 한도 끄기(로컬 진단용)
+        return False
+    now = time.monotonic()
+    with _RATE_LOCK:
+        stamps = [stamp for stamp in _RATE_BUCKETS.get(bucket, [])
+                  if now - stamp < _RATE_WINDOW_SEC]
+        blocked = len(stamps) >= limit
+        if not blocked:
+            stamps.append(now)
+        _RATE_BUCKETS[bucket] = stamps
+        if len(_RATE_BUCKETS) > 512:      # 오래 쉬고 있는 IP는 버린다(메모리 무한 증가 방지)
+            for key in [k for k, v in _RATE_BUCKETS.items() if not v or now - v[-1] > _RATE_WINDOW_SEC]:
+                _RATE_BUCKETS.pop(key, None)
+    return blocked
+
+
+def _enforce_rate(request: Request, name: str, limit: int) -> None:
+    if _rate_limited(f"{name}:{_client_key(request)}", limit):
+        logger.warning("레이트 리밋 초과: %s %s", name, _client_key(request))
+        raise HTTPException(status_code=429, detail={
+            "code": "rate_limited",
+            "message": "요청이 너무 많아요. 잠시 뒤 다시 시도해 주세요.",
+        })
 
 
 @app.exception_handler(Exception)
@@ -509,7 +578,7 @@ def health():
             "broker_credentials": _health_broker_credentials(),
             "fcm": _health_fcm(),
             "yahoo_guard": _yahoo_guard(),
-            "errors_recent": recent_errors()}
+            "errors_recent": public_errors()}
 
 
 @app.api_route("/api/watchlist", methods=["GET", "HEAD"])
@@ -806,8 +875,11 @@ def _run_analysis(prompt: str, rows: list[dict], intents=None) -> tuple[dict, st
 
 
 @app.post("/api/screen")
-def screen_stocks(req: ScreenRequest):
+def screen_stocks(req: ScreenRequest, request: Request):
     """조건으로 종목을 스크리닝하고 AI 해설을 붙인다.
+
+    로그인 없이도 쓰는 화면이라 토큰은 요구하지 않지만, Gemini를 부르는 비용 경로이므로
+    IP별 분당 한도(`SCREEN_RATE_PER_MIN`, 기본 30)를 넘기면 429다.
 
     속도를 위해 세 가지를 함께 쓴다.
     1. 지표·재무(30분 캐시)·일봉(프리 스캔 적재분)은 다시 받지 않고, **현재가만** 실시간으로
@@ -816,6 +888,7 @@ def screen_stocks(req: ScreenRequest):
     3. 같은 (mode·전략·조건·종목) 요청은 10분 동안 AI 분석을 재사용한다(`analysis_cached`).
        재사용해도 주가는 매번 새로 조회하므로 화면의 현재가는 항상 최신이다.
     """
+    _enforce_rate(request, "screen", _rate_limit_per_min("SCREEN_RATE_PER_MIN", 30))
     mode = (req.mode or "watchlist").strip().lower()
     if mode not in ("watchlist", "sp500", "kospi200"):
         mode = "watchlist"  # 모르는 값은 기존 동작으로 되돌린다(클라이언트 호환)
@@ -1017,8 +1090,11 @@ def get_performance(limit: int = history_store.DEFAULT_LIMIT):
 
 
 @app.post("/api/performance/track")
-def track_performance(req: TrackRequest):
+def track_performance(req: TrackRequest, request: Request):
     """종목 하나를 사용자가 직접 추적 목록에 넣는다(추천 카드의 "📌 추적 추가").
+
+    로그인 없이도 쓰는 화면이라 토큰은 요구하지 않지만, DB 쓰기 경로이므로 IP별 분당
+    한도(`TRACK_RATE_PER_MIN`, 기본 60)를 넘기면 429다.
 
     - `entry_price`가 없거나 0 이하면 **실시간 현재가(네이버·Finnhub)를 먼저** 받아 채운다.
       실시간가를 못 받을 때만 최근 일봉 종가로 폴백하고, 둘 다 실패하면 400(잘못된 티커).
@@ -1029,6 +1105,7 @@ def track_performance(req: TrackRequest):
       (`naver_realtime`/`finnhub_quote`/`daily_close`, 클라이언트가 값을 보냈거나 기존 행을
       돌려준 경우 null) — 기존 클라이언트는 무시해도 된다.
     """
+    _enforce_rate(request, "track", _rate_limit_per_min("TRACK_RATE_PER_MIN", 60))
     ticker = (req.ticker or "").strip().upper()
     if not ticker:
         raise HTTPException(status_code=400, detail="ticker_required")
@@ -1077,11 +1154,14 @@ def track_performance(req: TrackRequest):
 
 
 @app.delete("/api/performance/{pick_id}")
-def delete_performance_pick(pick_id: int):
+def delete_performance_pick(pick_id: int, request: Request):
     """성적표 행 **하나만** 지운다. 없으면 404.
 
+    성적표는 모든 사용자가 함께 보는 표라서, 삭제는 **관리자 토큰**이 있어야 한다
+    (`X-Paper-User-Token`, 토큰 없음 401 / 비관리자 403). 되돌릴 수 없는 동작이다.
     응답: `{"ok": true, "deleted_id": pick_id}`
     """
+    _paper_admin(request, "성적표 삭제는 관리자 계정에서만 할 수 있어요.")
     try:
         deleted = history_store.delete_pick(pick_id)
     except Exception as exc:
@@ -1221,15 +1301,26 @@ def _paper_user(request: Request) -> dict:
             "is_admin": payload["is_admin"]}
 
 
-def _paper_admin(request: Request) -> dict:
+def _paper_admin(request: Request, message: str | None = None) -> dict:
     """관리자 전용 — 토큰이 없으면 401, 지인(비관리자) 토큰이면 403."""
     user = _paper_user(request)
     if not user.get("is_admin"):
         raise HTTPException(status_code=403, detail={
             "code": "admin_only",
-            "message": "실제 계좌 연동은 관리자 계정에서만 할 수 있어요.",
+            "message": message or "실제 계좌 연동은 관리자 계정에서만 할 수 있어요.",
         })
     return user
+
+
+def _admin_pin_claim_allowed(request: Request) -> bool:
+    """PIN 없는 관리자 계정의 "첫 PIN 설정"을 이 요청에 허용해도 되는가(F1).
+
+    로컬(루프백)에서 직접 부를 때만 허용한다. 운영 서버는 리버스 프록시를 거치므로
+    요청 클라이언트가 루프백일 수 없다 → 인터넷 너구리가 `{"nickname":"현우","pin":"0000"}`
+    한 번으로 관리자를 선점할 수 없다. 운영에서는 `ADMIN_PIN` 환경변수로 잠근다.
+    """
+    host = (request.client.host if request.client else "") or ""
+    return host in {"127.0.0.1", "::1", "localhost"}
 
 
 class PaperAuthRequest(BaseModel):
@@ -1243,13 +1334,14 @@ class PaperAuthRequest(BaseModel):
 
 
 @app.post("/api/paper/auth")
-def paper_auth_login(req: PaperAuthRequest):
+def paper_auth_login(req: PaperAuthRequest, request: Request):
     """닉네임 + 4자리 PIN → `token`(서명된 세션) + `{user_id, nickname, is_admin}`."""
     try:
-        user, created = paper_auth.authenticate(req.nickname, req.pin)
+        user, created = paper_auth.authenticate(
+            req.nickname, req.pin, admin_bootstrap=_admin_pin_claim_allowed(request))
     except paper_auth.AuthError as exc:
         status = {"pin_mismatch": 401, "too_many_attempts": 429,
-                  "nickname_taken": 409}.get(exc.code, 400)
+                  "nickname_taken": 409, "admin_pin_required": 403}.get(exc.code, 400)
         raise HTTPException(status_code=status,
                             detail={"code": exc.code, "message": exc.message})
     except Exception as exc:
@@ -1351,7 +1443,8 @@ def paper_configure(req: PaperConfigureRequest, request: Request):
             user_id=user["id"],
         )
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise HTTPException(status_code=409 if str(exc) == "run_in_progress" else 400,
+                            detail=str(exc))
     except Exception as exc:
         logger.exception("모의투자 설정 실패: %s", exc)
         raise HTTPException(status_code=503, detail="paper_storage_unavailable")
