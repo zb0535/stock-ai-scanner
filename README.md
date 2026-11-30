@@ -91,7 +91,12 @@ yfinance 실시간 주가·재무 데이터와 Gemini AI를 결합한 종목 스
     출처(`naver_realtime`/`finnhub_quote`/`naver_prepost`/`yahoo_prepost`/`daily_close`)이고, 클라이언트가 값을 보냈거나 기존 행을
     돌려준 경우 `null`이다(기존 클라이언트는 무시해도 된다).
   - **`DELETE /api/performance/{id}`** — 그 `id` 행 **하나만** 삭제한다.
+    성적표는 모두가 같이 보는 표라 **관리자 세션 토큰이 필요하다**(`X-Paper-User-Token`;
+    없으면 401 `paper_token_required`, 비관리자면 403 `admin_only`).
     응답 `{"ok": true, "deleted_id": id}`, 없으면 404. 저장소 장애는 503.
+  - **레이트 리밋**: `/api/screen`(Gemini 비용 경로)과 `POST /api/performance/track`은 로그인 없이도
+    쓰는 화면이라 토큰 대신 IP별 분당 한도를 둔다(`SCREEN_RATE_PER_MIN`=30, `TRACK_RATE_PER_MIN`=60,
+    넘기면 429 `rate_limited`). 리버스 프록시 뒤에서는 `X-Forwarded-For`의 마지막 값으로 센다.
   - `GET /api/performance`의 `picks` 각 항목은 `id`(정수 PK)를 포함한다 — 웹 성적표의 행별 🗑️가 이 값으로 지운다.
   - 저장: `ticker`·`recommended_date`(KST YYYY-MM-DD)·`recommended_at`(ISO)·`entry_price`·`strategy`·
     `mode`·`quant_score`·`criteria`. 진입가는 Gemini가 적은 값이 아니라 서버가 계산한 현재가
@@ -139,8 +144,11 @@ yfinance 실시간 주가·재무 데이터와 Gemini AI를 결합한 종목 스
       로그인하기 전까지 401을 받고, 웹·안드로이드 v2.11은 로그인 뒤 토큰을 모든 요청에 싣는다.
       상태 응답에 `user: {id, nickname, is_admin}`이 실린다.
     - **기본 관리자(user 1, 닉네임 `현우`)**: 기존 계좌(id 1=US, 2=KR)·체결 그대로의 주인이다.
-      기동 시 `paper_users`에 관리자 행이 없으면 만들고(계좌는 건드리지 않는다), 첫 로그인에서 입력한
-      PIN을 그 계정의 PIN으로 잠근다. `ADMIN_PIN`(4자리) 환경변수가 있으면 그 PIN으로 바로 잠근다.
+      기동 시 `paper_users`에 관리자 행이 없으면 만들고(계좌는 건드리지 않는다), `ADMIN_PIN`(4자리)
+      환경변수가 있으면 그 PIN으로 바로 잠근다. **`ADMIN_PIN`이 없을 때는 로컬(루프백) 로그인만**
+      첫 PIN을 설정할 수 있고, 인터넷에서 온 로그인은 403 `admin_pin_required`로 거절한다
+      (2026-11-30: 아무나 `{"nickname":"현우","pin":"0000"}` 첫 로그인으로 관리자를 선점하던 구멍 차단).
+      나중에 `ADMIN_PIN`을 설정하면 PIN 없는 관리자 행에 다음 확인 때 적용된다.
     - **🏆 `GET /api/paper/leaderboard`**: 로그인한 유저에게 모든 지인의 `nickname`·미국/한국/합산 수익률·총자산·순위를
       합산 수익률 내림차순으로 돌려준다. 시세·환율은 **한 번만** 조회해 전원을 평가하고(`PAPER_RANK_TTL` 기본 90초 캐시, 상태 예열 루프가 60초마다 함께 미리 계산), PIN·토큰·
       실계좌 비밀값은 응답에 절대 넣지 않는다(랭킹 전용 `accounts_bulk` 1회 연결).
@@ -337,7 +345,7 @@ yfinance 실시간 주가·재무 데이터와 Gemini AI를 결합한 종목 스
 | `PAPER_AUTO` | AI 모의투자 자동 실행(기본 켜짐). `0`이면 끔 |
 | `PAPER_TOKEN_SECRET` | 닉네임+PIN 세션 토큰 서명 키(없으면 DB `paper_settings`에 1회 생성해 재배포에도 유지) |
 | `PAPER_ADMIN_NICKNAME` | 기본 관리자 닉네임(기본 `현우`) — 기존 계좌 1·2의 주인 |
-| `ADMIN_PIN` | 관리자 계정을 처음부터 잠글 4자리 PIN(없으면 첫 로그인에서 정한 PIN으로 잠금) |
+| `ADMIN_PIN` | 관리자 계정을 처음부터 잠글 4자리 PIN(없으면 로컬 로그인에서만 첫 PIN 설정 가능 — 외부 첫 로그인 선점 차단) |
 | `PAPER_AUTO_INTERVAL` | 자동 실행 확인 주기(초, 기본 300) |
 | `PAPER_STOP_LOSS_PCT` / `PAPER_TAKE_PROFIT_PCT` | 모의투자 손절·익절 기준(기본 -8 / +25) |
 | `PAPER_MAX_POSITION_WEIGHT` / `PAPER_MAX_POSITIONS` | 한 종목 비중 상한(기본 0.30) · 최대 보유 종목 수(기본 8) |
