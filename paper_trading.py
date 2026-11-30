@@ -412,6 +412,10 @@ def build_prompt(account: dict, markets: list[str], cash_krw: float, total_value
         "- 후보 목록에 없는 종목은 절대 사지 마라. 보유 목록에 없는 종목은 팔지 마라.",
         f"- 매수는 최대 {AI_MAX_BUYS}종목, 한 종목은 총자산의 {int(MAX_POSITION_WEIGHT * 100)}% 이하.",
         f"- 종목당 최소 주문 금액은 {int(MIN_ORDER_KRW):,}원이다(그보다 작게 쓰지 마라).",
+        "- **매수는 확실한 근거가 있을 때만 한다.** 장세가 나쁘거나 손실 위험이 크거나, 왕복 수수료·"
+        "증권거래세·환전 스프레드를 감안했을 때 기대 이익이 비용을 넘길 확신이 없으면 무리하게 사지 "
+        '말고 "buys": []로 매수를 건너뛰어 현금을 보유하라(관망도 정당한 판단이다).',
+        "- 매수를 건너뛸 때는 market_note에 왜 관망하는지 한 줄로 적어라.",
         "- 매도 비용: 한국은 수수료 0.015% + 증권거래세 0.18% = 0.195%, 미국은 수수료 0.1% + "
         "환전 스프레드 0.05% = 0.15%가 매도대금에서 빠진다.",
         "- 보유의 net_pnl_krw/net_pnl_pct는 **지금 전량 매도할 때의 순실현손익·순수익률**이다 "
@@ -954,12 +958,17 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
         cash = float(paper_store.get_account(account_id, db_path)["cash_krw"])
 
     # --- 5) 매수 판단 ---
+    # AI가 정상 응답(dict)을 줬으면 그 판단을 그대로 따른다 — `"buys": []`는 '관망(현금 보유)' 지시이고,
+    # 정량 폴백은 AI 미설정·호출 예외·JSON 파싱 실패로 decision이 None일 때만 쓴다.
+    # (예전에는 빈 buys가 else로 빠져 정량 상위 종목을 무조건 사 버렸다 — 의도한 관망이 무시됐다.)
     buy_plan: list[dict] = []
-    if decision and (decision.get("buys") or []):
+    ai_buys = [item for item in (decision or {}).get("buys") or [] if isinstance(item, dict)]
+    if decision is not None and not ai_buys:
+        # market_note는 3)단계에서 이미 notes에 들어갔으므로 여기서는 스킵 사실만 덧붙인다.
+        notes.append("AI가 매수를 건너뛰었습니다(관망·현금 보유) — 정량 폴백으로 사지 않습니다.")
+    if ai_buys:
         held_after = {p["ticker"] for p in paper_store.list_positions(db_path, account_id)}
-        for item in decision["buys"]:
-            if not isinstance(item, dict):
-                continue
+        for item in ai_buys:
             symbol = str(item.get("ticker") or "").strip().upper()
             if not symbol:
                 continue
@@ -978,7 +987,7 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
             buy_plan.append({"ticker": symbol, "amount_krw": amount,
                              "reason": str(item.get("reason") or "AI 판단 매수")[:300],
                              "row": row, "source": ai_source})
-    else:
+    elif decision is None:
         combined = [row for market in targets for row in candidates.get(market) or []]
         held_now = {p["ticker"] for p in paper_store.list_positions(db_path, account_id)}
         for item in _quant_plan(combined, cash, held_now, total_value):

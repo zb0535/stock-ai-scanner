@@ -8,7 +8,8 @@
 5. 손익 계산: 미국 종목은 매수 환율(원가) 대비 현재 환율로 원화 손익이 계산된다(환차 포함)
 6. 매도: 손절(-8%)·익절(+25%)이 수수료·세금 반영 순수익률로 판정된다
 7. 중복 실행 방지: 같은 날 `force=False`면 그 계좌는 건너뛰고, `force=True`면 다시 돈다
-8. 폴백: AI가 실패하면 정량 점수 상위 종목으로 매수한다
+8. 폴백·관망: AI가 실패했을 때만 정량 점수 상위 종목으로 매수하고, AI가 정상 응답으로 `"buys": []`를
+   주면(관망) 매수 0건으로 현금을 보유한다
 9. 자동 실행: 한국 15:40·미국 06:20 KST 이후 **계좌별** 하루 1회
 10. HTTP 표면: GET /api/paper/status?market=, POST /api/paper/configure, POST /api/paper/run
 11. 거래 비용: 매수 예산에 수수료 포함(현금 음수 금지)·매도 수수료+증권거래세·실현손익 순액
@@ -460,6 +461,51 @@ class RunTests(PaperCase):
         self.assertEqual(result["ai_source"], "quant")
         self.assertEqual(len(result["buys"]), 2)
         self.assertIn("정량 점수", result["buys"][0]["reason"])
+
+    def test_ai_watch_skips_buys_even_with_good_candidates(self):
+        """AI가 "buys": []로 "관망"하면 후보가 좋아도 정량 폴백으로 사지 않는다."""
+        with patch.object(paper_trading, "_quant_plan") as quant_plan:
+            quant_plan.return_value = []
+            result = paper_trading.run(
+                market="US", force=True,
+                ai_call=self.ai({"market_note": "관망", "sells": [], "buys": []}),
+                candidate_fn=self.candidates({"US": [us("NVDA", 500, 95), us("AAPL", 200, 92),
+                                                      us("MSFT", 400, 90)]}),
+                price_fn=self.prices({"NVDA": 500, "AAPL": 200, "MSFT": 400}), fx_fn=self.fx())
+        self.assertEqual(result["buys"], [])
+        self.assertEqual(paper_store.list_positions(account_id=1), [])
+        self.assertEqual(paper_store.get_account("US")["cash_krw"], SEED)
+        self.assertEqual(result["ai_source"], "gemini")
+        self.assertFalse(quant_plan.called, "AI 응답이 정상이면 정량 폴백을 부르면 안 된다")
+        notes = " ".join(result["notes"])
+        self.assertIn("관망", notes)
+
+    def test_missing_buys_key_is_treated_as_watch_not_as_ai_failure(self):
+        """`buys` 키가 아예 없어도 정상 응답이면 관망으로 본다(폴백 매수 금지)."""
+        result = paper_trading.run(
+            market="US", force=True, ai_call=self.ai({"market_note": "장세 불안", "sells": []}),
+            candidate_fn=self.candidates({"US": [us("NVDA", 500, 95)]}),
+            price_fn=self.prices({"NVDA": 500}), fx_fn=self.fx())
+        self.assertEqual(result["buys"], [])
+        self.assertEqual(result["ai_source"], "gemini")
+
+    def test_ai_exception_falls_back_to_quant_plan(self):
+        """AI 호출이 예외나 None으로 끝나면 그때만 정량 폴백이 매수한다."""
+        def boom(prompt):
+            raise RuntimeError("gemini 503")
+
+        for ai_call in (boom, lambda prompt: None, lambda prompt: ""):
+            with self.subTest(ai_call=getattr(ai_call, "__name__", "none")):
+                paper_store.reset(account_id=1)
+                paper_trading.clear_caches()
+                with patch.object(paper_trading, "_quant_plan", wraps=paper_trading._quant_plan) as quant_plan:
+                    result = paper_trading.run(
+                        market="US", force=True, ai_call=ai_call,
+                        candidate_fn=self.candidates({"US": [us("NVDA", 500, 95), us("AAPL", 200, 90)]}),
+                        price_fn=self.prices({"NVDA": 500, "AAPL": 200}), fx_fn=self.fx())
+                self.assertTrue(quant_plan.called)
+                self.assertEqual(result["ai_source"], "quant")
+                self.assertEqual(len(result["buys"]), 2)
 
     def test_run_only_asks_candidates_for_its_own_market(self):
         calls = []
