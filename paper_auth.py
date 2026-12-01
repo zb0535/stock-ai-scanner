@@ -7,8 +7,7 @@
 - **세션은 DB에 저장하지 않는다**: HMAC-SHA256 서명 토큰(만료 30일)을 발급하고, 서버는 서명만
   검증한다. 서명 키는 DB의 `paper_settings`에 한 번 만들어 보관하므로 재배포·재시작에도
   발급한 토큰이 계속 유효하다(환경변수 `PAPER_TOKEN_SECRET`이 있으면 그것을 우선한다).
-- **기본 관리자(user 1)**: 기존 현우님 계좌(id 1=US, 2=KR)의 소유자다. 닉네임은 `현우`
-  (`PAPER_ADMIN_NICKNAME`으로 바꿀 수 있다). `ADMIN_PIN`이 있으면 그 PIN으로 바로 잠그고,
+- **기본 관리자(user 1)**: 기존 현우님 계좌(id 1=US, 2=KR)의 소유자다. 닉네임은 `현우`  (`PAPER_ADMIN_NICKNAME`으로 바꿀 수 있다). `ADMIN_PIN`이 있으면 그 PIN으로 바로 잠그고,
   없으면 첫 로그인에서 입력한 4자리 PIN이 그 계정의 PIN이 된다(기존 계좌를 그대로 이어받는다).
   단 **HTTP 로그인은 로컬(루프백) 요청에만** 그 첫 설정을 허용한다 — 인터넷에서 아무나
   `{"nickname":"현우","pin":"0000"}`으로 관리자를 선점하지 못하게 하기 위해서다. 운영 서버는
@@ -17,6 +16,9 @@
   자동 생성한다. 이후 같은 닉네임은 PIN이 맞아야 토큰이 나온다.
 - **브루트포스 방어**: 같은 닉네임에 PIN을 10분 안에 10번 틀리면 그 닉네임의 로그인을 10분 잠근다.
   (성공하면 실패 기록을 지운다. 프로세스 메모리 기준 — 재시작하면 초기화된다.)
+- **PIN 변경**: 본인은 현재 PIN을 확인한 뒤 새 PIN으로 바꿀 수 있고(`change_pin`), 관리자는
+  다른 유저의 PIN을 현재 PIN 없이 재설정할 수 있다(`reset_user_pin`). 변경은 `pin_hash`만
+  고치므로 다음 로그인부터 새 PIN이 통한다(`ADMIN_PIN`은 PIN이 빈 관리자 행의 첫 설정에만 쓰인다).
 """
 
 from __future__ import annotations
@@ -91,6 +93,7 @@ class AuthError(Exception):
             "pin_mismatch": "PIN이 맞지 않습니다.",
             "too_many_attempts": "PIN을 여러 번 틀렸습니다. 10분 뒤 다시 시도해 주세요.",
             "user_not_found": "닉네임을 찾지 못했습니다.",
+            "current_pin_required": "현재 PIN 4자리를 입력해 주세요.",
             "auth_storage_unavailable": "사용자 저장소에 연결하지 못했습니다.",
         }.get(code, "로그인하지 못했습니다.")
         super().__init__(self.message)
@@ -243,11 +246,24 @@ def list_users(db_path: str | None = None) -> list[dict]:
     return [_user_row_to_dict(row) for row in rows]
 
 
+def _deleted_user_floor(conn, backend: str) -> int:
+    """관리자가 지운 유저 id의 최고값 — 새 유저 id는 이보다 크다(없으면 0)."""
+    try:
+        row = paper_store._row(conn.execute(paper_store._sql(
+            f"SELECT value FROM {TABLE_SETTINGS} WHERE key = ?", backend),
+            (paper_store.DELETED_USER_SETTING,)))
+        return int(str((row or {}).get("value") or 0) or 0)
+    except Exception:  # 설정 표가 아직 없거나 값이 깨졌으면 0
+        return 0
+
+
 def _insert_user(conn, backend: str, nickname: str, pin_hash: str | None,
                  is_admin: bool) -> dict:
     row = paper_store._row(conn.execute(paper_store._sql(
         f"SELECT COALESCE(MAX(id), 0) AS m FROM {TABLE_USERS}", backend)))
-    uid = int((row or {}).get("m") or 0) + 1
+    # 지운 유저 id는 다시 쓰지 않는다(옛 토큰이 새 사람 계정을 가리키지 않게).
+    floor = _deleted_user_floor(conn, backend)
+    uid = max(int((row or {}).get("m") or 0) + 1, floor + 1)
     stamp = paper_store._now()
     conn.execute(paper_store._sql(
         f"INSERT INTO {TABLE_USERS} (id, nickname, nickname_key, pin_hash, is_admin,"
@@ -276,12 +292,62 @@ def create_user(nickname: str, pin: str, db_path: str | None = None,
 
 
 def set_user_pin(user_id: int, pin: str, db_path: str | None = None) -> dict | None:
+    """PIN 해시를 새로 쓴다(검증은 호출부 책임). 관리자 캐시도 버린다."""
     pin_hash = hash_pin(normalize_pin(pin))
     with _connection(db_path, write=True) as (conn, backend):
         conn.execute(paper_store._sql(
             f"UPDATE {TABLE_USERS} SET pin_hash = ? WHERE id = ?", backend),
             (pin_hash, int(user_id)))
+    _ADMIN_CACHE.clear()
     return get_user(user_id, db_path)
+
+
+def change_pin(user_id: int, current_pin: str | None, new_pin: str,
+               db_path: str | None = None) -> dict:
+    """본인 PIN 변경 — 현재 PIN을 확인한 뒤 새 PIN 4자리로 바꾼다.
+
+    - 현재 PIN이 틀리면 `AuthError("pin_mismatch")`이고, 로그인과 같은 브루트포스
+      기록(닉네임 키)에 실패를 남긴다(10분 10회 → `too_many_attempts`).
+    - PIN이 아직 없는 관리자(첫 설정 전)는 현재 PIN 없이 새 PIN을 정할 수 있다.
+    - 로그인 검증은 **DB의 해시**를 본다. `ADMIN_PIN` 환경변수는 PIN이 비어 있는 관리자
+      행의 첫 설정에만 쓰이므로, 여기서 바꾸면 다음 로그인부터 바로 새 PIN이 통한다.
+    """
+    user = get_user(user_id, db_path)
+    if not user:
+        raise AuthError("user_not_found")
+    fresh = normalize_pin(new_pin)
+    if user.get("has_pin"):
+        key = nickname_key(user.get("nickname") or "")
+        _, locked_until = _attempt_state(key)
+        if locked_until and locked_until > time.time():
+            raise AuthError("too_many_attempts")
+        try:
+            current = normalize_pin(current_pin)
+        except AuthError:
+            _record_failure(key)
+            raise AuthError("current_pin_required",
+                            "현재 PIN 4자리를 입력해 주세요.") from None
+        if not verify_pin(current, user.get("_pin_hash")):
+            _record_failure(key)
+            raise AuthError("pin_mismatch")
+        with _ATTEMPT_LOCK:
+            _ATTEMPTS.pop(key, None)
+    updated = set_user_pin(user_id, fresh, db_path) or user
+    logger.info("모의투자 PIN 변경: #%s", int(user_id))
+    return updated
+
+
+def reset_user_pin(user_id: int, new_pin: str, db_path: str | None = None) -> dict:
+    """관리자용 — 다른 유저의 PIN을 현재 PIN 없이 새 PIN으로 재설정한다.
+
+    권한(관리자 세션·대상이 관리자 본인이 아닌지)은 호출부(api.py)가 확인한다.
+    """
+    user = get_user(user_id, db_path)
+    if not user:
+        raise AuthError("user_not_found")
+    updated = set_user_pin(user_id, new_pin, db_path) or user
+    logger.info("모의투자 PIN 재설정(관리자): #%s", int(user_id))
+    return updated
 
 
 def _touch_login(user_id: int, db_path: str | None = None) -> None:

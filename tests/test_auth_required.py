@@ -60,6 +60,10 @@ PROTECTED = [
      {"adapter": "kis", "app_key": "k", "app_secret": "s", "account_no": "1",
       "confirm_risk": True}),
     ("DELETE", "/api/broker/credentials/kis", None),
+    # v2.15 — 관리자 계정 삭제·PIN 변경도 토큰 없이는 401이다.
+    ("DELETE", "/api/paper/accounts/3", None),
+    ("POST", "/api/paper/password", {"current_pin": "1234", "new_pin": "5678"}),
+    ("POST", "/api/paper/password", {"user_id": 2, "new_pin": "5678"}),
 ]
 
 

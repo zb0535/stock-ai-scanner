@@ -42,8 +42,11 @@ TABLE_POSITIONS = "paper_positions"
 TABLE_TRADES = "paper_trades"
 TABLE_EQUITY = "paper_equity_history"
 TABLE_FCM_TOKENS = "paper_fcm_tokens"
+TABLE_ASK_USAGE = "ask_daily_usage"   # 주식 질문 일일 사용량(일반 사용자 하루 1회)
 TABLE_USERS = "paper_users"          # 닉네임 + PIN 사용자(paper_auth가 만든다)
 TABLE_SETTINGS = "paper_settings"    # 서버 비밀값 보관(토큰 서명 키)
+# 관리자가 계정을 지운 뒤, 새 유저 id가 지운 id를 다시 쓰지 않도록 남기는 표시.
+DELETED_USER_SETTING = "paper_deleted_user_id"
 
 # 시장별 계좌 — id가 곧 계좌이고, market_scope가 그 계좌의 시장이다.
 # 기본 관리자 유저(user_id=1)의 계좌만 예전 id(1=US, 2=KR)를 그대로 쓴다.
@@ -69,6 +72,8 @@ DEFAULT_MARKETS = "US"
 
 STRATEGIES = ("momentum", "value", "oversold", "balanced")
 DEFAULT_STRATEGY = "balanced"
+# 계좌별 맞춤 AI 전략(custom_prompt) 최대 길이 — 차트 전략을 길게 적을 수 있게 1,500자.
+MAX_CUSTOM_PROMPT = int(os.environ.get("PAPER_MAX_CUSTOM_PROMPT", "1500"))
 STRATEGY_LABELS = {
     "momentum": "모멘텀(상승 추세)",
     "value": "가치(저PER)",
@@ -85,6 +90,7 @@ CREATE TABLE IF NOT EXISTS {TABLE_ACCOUNT} (
     cash_krw         REAL    NOT NULL,
     markets          TEXT    NOT NULL DEFAULT 'US',
     strategy         TEXT    NOT NULL DEFAULT 'balanced',
+    custom_prompt    TEXT    NOT NULL DEFAULT '',
     auto_enabled     INTEGER NOT NULL DEFAULT 1,
     last_run_date    TEXT,
     last_run_us_date TEXT,
@@ -149,6 +155,14 @@ CREATE TABLE IF NOT EXISTS {TABLE_FCM_TOKENS} (
     platform   TEXT NOT NULL DEFAULT '',
     updated_at TEXT
 );
+
+CREATE TABLE IF NOT EXISTS {TABLE_ASK_USAGE} (
+    day        TEXT    NOT NULL,
+    usage_key  TEXT    NOT NULL,
+    count      INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT,
+    PRIMARY KEY (day, usage_key)
+);
 """
 
 # PostgreSQL: AUTOINCREMENT 대신 SERIAL, REAL 대신 DOUBLE PRECISION.
@@ -161,6 +175,7 @@ CREATE TABLE IF NOT EXISTS {TABLE_ACCOUNT} (
     cash_krw         DOUBLE PRECISION NOT NULL,
     markets          TEXT    NOT NULL DEFAULT 'US',
     strategy         TEXT    NOT NULL DEFAULT 'balanced',
+    custom_prompt    TEXT    NOT NULL DEFAULT '',
     auto_enabled     INTEGER NOT NULL DEFAULT 1,
     last_run_date    TEXT,
     last_run_us_date TEXT,
@@ -224,6 +239,14 @@ CREATE TABLE IF NOT EXISTS {TABLE_FCM_TOKENS} (
     user_id    INTEGER NOT NULL DEFAULT 1,
     platform   TEXT NOT NULL DEFAULT '',
     updated_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS {TABLE_ASK_USAGE} (
+    day        TEXT    NOT NULL,
+    usage_key  TEXT    NOT NULL,
+    count      INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT,
+    PRIMARY KEY (day, usage_key)
 );
 """
 
@@ -304,6 +327,9 @@ def _ensure_pg_schema(conn, key: str) -> None:
         # 분할 익절을 한 포지션 표시(없던 시절 행은 NULL = 아직 안 함).
         conn.execute(f"ALTER TABLE {TABLE_POSITIONS} ADD COLUMN IF NOT EXISTS partial_tp_at TEXT")
         conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN IF NOT EXISTS market_scope TEXT")
+        # 계좌별 맞춤 AI 전략(친구끼리 전략 대결) — 기존 계좌는 빈 문자열.
+        conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN IF NOT EXISTS custom_prompt "
+                     "TEXT NOT NULL DEFAULT ''")
         # 닉네임·PIN 멀티 유저 — 기존 계좌·기기 토큰은 모두 기본 관리자(user 1) 소유로 둔다.
         conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN IF NOT EXISTS user_id "
                      "INTEGER NOT NULL DEFAULT 1")
@@ -382,6 +408,9 @@ def _ensure_sqlite_schema(conn, key: str) -> None:
             conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN user_id INTEGER NOT NULL DEFAULT 1")
         if "user_id" not in _sqlite_columns(conn, TABLE_FCM_TOKENS):
             conn.execute(f"ALTER TABLE {TABLE_FCM_TOKENS} ADD COLUMN user_id INTEGER NOT NULL DEFAULT 1")
+        # 5) 계좌별 맞춤 AI 전략 — 기존 계좌는 빈 문자열(기본 동작 그대로).
+        if "custom_prompt" not in _sqlite_columns(conn, TABLE_ACCOUNT):
+            conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN custom_prompt TEXT NOT NULL DEFAULT ''")
         conn.execute(f"UPDATE {TABLE_ACCOUNT}"
                      " SET market_scope = CASE WHEN id = 2 THEN 'KR' ELSE 'US' END"
                      " WHERE market_scope IS NULL OR market_scope = ''")
@@ -584,6 +613,7 @@ def _default_account(account_id: int = ACCOUNT_US, seed: float | None = None,
         "cash_krw": cash,
         "markets": scope,
         "strategy": DEFAULT_STRATEGY,
+        "custom_prompt": "",
         "auto_enabled": 1,
         "last_run_date": None,
         "last_run_us_date": None,
@@ -609,13 +639,13 @@ def get_account(account_id: Any = ACCOUNT_US, db_path: str | None = None,
         if _row(cur) is None:
             conn.execute(
                 _sql(f"INSERT INTO {TABLE_ACCOUNT} (id, user_id, market_scope, initial_cash_krw,"
-                     " cash_krw, markets, strategy, auto_enabled, last_run_date, last_run_us_date,"
-                     " last_run_kr_date, created_at, updated_at)"
-                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", backend),
+                     " cash_krw, markets, strategy, custom_prompt, auto_enabled, last_run_date,"
+                     " last_run_us_date, last_run_kr_date, created_at, updated_at)"
+                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", backend),
                 (aid, account["user_id"], account["market_scope"], account["initial_cash_krw"],
                  account["cash_krw"], account["markets"], account["strategy"],
-                 account["auto_enabled"], None, None, None, account["created_at"],
-                 account["updated_at"]),
+                 account.get("custom_prompt") or "", account["auto_enabled"], None, None, None,
+                 account["created_at"], account["updated_at"]),
             )
         cur = conn.execute(_sql(f"SELECT * FROM {TABLE_ACCOUNT} WHERE id = ?", backend), (aid,))
         stored = _row(cur)
@@ -639,6 +669,7 @@ def _normalize_account(row: dict) -> dict:
     out["strategy"] = str(out.get("strategy") or DEFAULT_STRATEGY)
     if out["strategy"] not in STRATEGIES:
         out["strategy"] = DEFAULT_STRATEGY
+    out["custom_prompt"] = str(out.get("custom_prompt") or "")[:MAX_CUSTOM_PROMPT]
     out["auto_enabled"] = bool(out.get("auto_enabled", 1))
     return out
 
@@ -648,8 +679,8 @@ def update_account(fields: dict, db_path: str | None = None,
     """계좌의 지정 필드만 갱신하고 갱신된 행을 돌려준다(계좌가 없으면 먼저 만든다)."""
     aid = normalize_account_id(account_id)
     get_account(aid, db_path)  # 행이 없으면 기본값으로 만들어 둔다(UPDATE 0건 방지)
-    allowed = {"initial_cash_krw", "cash_krw", "markets", "strategy", "auto_enabled",
-               "last_run_date", "last_run_us_date", "last_run_kr_date"}
+    allowed = {"initial_cash_krw", "cash_krw", "markets", "strategy", "custom_prompt",
+               "auto_enabled", "last_run_date", "last_run_us_date", "last_run_kr_date"}
     payload = {k: v for k, v in (fields or {}).items() if k in allowed}
     if not payload:
         return get_account(aid, db_path)
@@ -1259,11 +1290,26 @@ def init_store(db_path: str | None = None, account_id: Any = None,
                     (aid, kst_today_str(), account["cash_krw"], account["cash_krw"], 0.0, 0.0,
                      _now()),
                 )
+    if not accounts:
+        # 계정이 삭제된 유저(토큰만 남은 기기) — 계좌를 되살리지 않고 알린다.
+        raise ValueError("user_not_found")
     target = normalize_account_id(account_id) if account_id is not None else None
     if target is None or target not in accounts:
         target = next((aid for aid, acc in accounts.items()
                        if acc["market_scope"] == "US"), next(iter(accounts)))
     return accounts[target]
+
+
+def _user_exists(conn, backend: str, user_id: int) -> bool:
+    """`paper_users`에 그 유저 행이 있는지 — 아주 오래된 스키마(사용자 표 없음)면 True."""
+    try:
+        row = _row(conn.execute(_sql(
+            f"SELECT id FROM {TABLE_USERS} WHERE id = ?", backend), (int(user_id),)))
+    except Exception as exc:  # 사용자 표가 없는 저장소 — 예전처럼 계좌를 만든다
+        logger.warning("사용자 행 확인 실패(계좌 생성은 그대로): %s: %s",
+                       type(exc).__name__, str(exc)[:120])
+        return True
+    return bool(row)
 
 
 def _next_account_id(conn, backend: str) -> int:
@@ -1280,7 +1326,7 @@ def _ensure_accounts(conn, backend: str, user_id: int | None = None) -> dict[int
     """
     uid = int(user_id or DEFAULT_USER_ID)
     columns = ("id", "user_id", "market_scope", "initial_cash_krw", "cash_krw", "markets",
-               "strategy", "auto_enabled", "last_run_date", "last_run_us_date",
+               "strategy", "custom_prompt", "auto_enabled", "last_run_date", "last_run_us_date",
                "last_run_kr_date", "created_at", "updated_at")
     if uid == DEFAULT_USER_ID:
         # 하위 호환: 예전 계좌 두 행을 그대로(user 1 소유로) 보장한다.
@@ -1298,6 +1344,10 @@ def _ensure_accounts(conn, backend: str, user_id: int | None = None) -> dict[int
 
     rows = _rows(conn.execute(_sql(
         f"SELECT * FROM {TABLE_ACCOUNT} WHERE user_id = ? ORDER BY id", backend), (uid,)))
+    if not rows and uid != DEFAULT_USER_ID and not _user_exists(conn, backend, uid):
+        # 관리자가 지운 계정 — 계좌를 다시 만들지 않는다(삭제가 되살아나지 않게).
+        logger.info("삭제된 모의투자 유저의 계좌 요청: #%s → 재생성하지 않음", uid)
+        return {}
     found = [_normalize_account(row) for row in rows]
     by_market = {acc["market_scope"]: acc for acc in found}
     for scope in ("US", "KR"):
@@ -1335,6 +1385,8 @@ def account_id_for(user_id: int, market: str, db_path: str | None = None) -> int
     for aid, account in accounts.items():
         if account["market_scope"] == scope:
             return aid
+    if not accounts:
+        raise ValueError("user_not_found")
     raise ValueError("market_invalid")
 
 
@@ -1374,6 +1426,180 @@ def accounts_bulk(db_path: str | None = None, include_users: bool = False) -> di
             positions.setdefault(aid, []).append(_normalize_position(row))
     return {"accounts": accounts, "positions": positions, "storage_backend": backend,
             "users": users, "queried_at": _now()}
+
+
+# --- 주식 질문 일일 사용량 -------------------------------------------------------
+
+
+def daily_usage(day: str, usage_key: str, db_path: str | None = None) -> int:
+    """그 날짜·키의 오늘 사용 횟수(없으면 0)."""
+    with _connection(db_path) as (conn, backend):
+        row = _row(conn.execute(_sql(
+            f"SELECT count FROM {TABLE_ASK_USAGE} WHERE day = ? AND usage_key = ?", backend),
+            (str(day), str(usage_key))))
+    return int((row or {}).get("count") or 0)
+
+
+def claim_daily_usage(day: str, keys: list[str], limit: int = 1,
+                      db_path: str | None = None) -> tuple[bool, str | None]:
+    """키들 중 하나라도 그날 한도를 찼으면 `(False, 찬 키)`, 아니면 모두 +1 하고 `(True, None)`.
+
+    주식 질문의 '일반 사용자 하루 1회' 제한에 쓴다. 자기 전에 같은 날 자정이 지난 옛 행은
+    지워 표가 무한히 커지지 않게 한다(KST 날짜 기준·기본 7일 보관).
+    """
+    keys = [str(key) for key in keys if str(key or "").strip()]
+    if not keys:
+        return True, None
+    with _connection(db_path, write=True) as (conn, backend):
+        counts: dict[str, int] = {}
+        for key in keys:
+            row = _row(conn.execute(_sql(
+                f"SELECT count FROM {TABLE_ASK_USAGE} WHERE day = ? AND usage_key = ?",
+                backend), (str(day), key)))
+            counts[key] = int((row or {}).get("count") or 0)
+            if counts[key] >= int(limit):
+                return False, key
+        stamp = _now()
+        for key in keys:
+            conn.execute(_sql(
+                f"INSERT INTO {TABLE_ASK_USAGE} (day, usage_key, count, updated_at)"
+                " VALUES (?, ?, ?, ?)"
+                " ON CONFLICT (day, usage_key) DO UPDATE SET count = excluded.count,"
+                " updated_at = excluded.updated_at", backend),
+                (str(day), key, counts[key] + 1, stamp))
+        try:  # 오래된 날짜 정리(실패해도 카운트는 이미 반영됐다)
+            cutoff = (datetime.fromisoformat(str(day)) - timedelta(days=7)).date().isoformat()
+            conn.execute(_sql(f"DELETE FROM {TABLE_ASK_USAGE} WHERE day < ?", backend), (cutoff,))
+        except Exception as exc:
+            logger.warning("주식 질문 사용량 정리 실패: %s: %s", type(exc).__name__, str(exc)[:120])
+    return True, None
+
+
+def release_daily_usage(day: str, keys: list[str], db_path: str | None = None) -> None:
+    """차감한 사용 횟수를 되돌린다 — 종목을 못 찾은(404) 요청은 횟수를 쓰지 않게."""
+    keys = [str(key) for key in keys if str(key or "").strip()]
+    if not keys:
+        return
+    try:
+        with _connection(db_path, write=True) as (conn, backend):
+            for key in keys:
+                conn.execute(_sql(
+                    f"UPDATE {TABLE_ASK_USAGE} SET count = CASE WHEN count > 0 THEN count - 1 ELSE 0 END"
+                    " WHERE day = ? AND usage_key = ?", backend), (str(day), key))
+    except Exception as exc:
+        logger.warning("주식 질문 사용량 되돌리기 실패: %s: %s", type(exc).__name__, str(exc)[:120])
+
+
+# --- 계정 삭제 ----------------------------------------------------------------
+
+
+def _affected(cursor) -> int:
+    """DELETE/UPDATE가 건드린 행 수(SQLite·Postgres 공통, 모르면 0)."""
+    return int(getattr(cursor, "rowcount", 0) or 0)
+
+
+def account_owner(account_id: Any, db_path: str | None = None) -> dict | None:
+    """계좌 id → 그 계좌의 주인 — `{account_id, market_scope, user_id, nickname, is_admin}`.
+
+    계좌가 없으면 None. 관리자 판단은 `paper_users.is_admin`과 기본 관리자(1)를 함께 본다
+    (사용자 행이 없어도 기본 관리자 계좌는 관리자 계좌다).
+    """
+    try:
+        aid = normalize_account_id(account_id)
+    except ValueError:
+        return None
+    with _connection(db_path) as (conn, backend):
+        row = _row(conn.execute(_sql(f"SELECT * FROM {TABLE_ACCOUNT} WHERE id = ?", backend),
+                                (aid,)))
+        if not row:
+            return None
+        account = _normalize_account(row)
+        uid = int(account.get("user_id") or DEFAULT_USER_ID)
+        user = None
+        try:
+            user = _row(conn.execute(_sql(
+                f"SELECT id, nickname, is_admin FROM {TABLE_USERS} WHERE id = ?", backend), (uid,)))
+        except Exception as exc:  # 사용자 표가 아직 없으면 계좌 정보만으로 판단한다
+            logger.warning("계좌 주인 조회 실패: %s: %s", type(exc).__name__, str(exc)[:120])
+            user = None
+    return {
+        "account_id": int(account["id"]),
+        "market_scope": account["market_scope"],
+        "user_id": uid,
+        "nickname": str((user or {}).get("nickname") or ""),
+        "is_admin": bool((user or {}).get("is_admin")) or uid == DEFAULT_USER_ID,
+        "has_user_row": bool(user),
+    }
+
+
+def deleted_user_floor(db_path: str | None = None) -> int:
+    """지워진 유저 id의 최고값(`paper_settings.paper_deleted_user_id`) — 새 유저 id는 이보다 크다."""
+    try:
+        with _connection(db_path) as (conn, backend):
+            row = _row(conn.execute(_sql(
+                f"SELECT value FROM {TABLE_SETTINGS} WHERE key = ?", backend),
+                (DELETED_USER_SETTING,)))
+    except Exception:  # 설정 표가 아직 없으면 0
+        return 0
+    try:
+        return int(str((row or {}).get("value") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _bump_deleted_user_floor(conn, backend: str, user_id: int) -> None:
+    try:
+        row = _row(conn.execute(_sql(
+            f"SELECT value FROM {TABLE_SETTINGS} WHERE key = ?", backend),
+            (DELETED_USER_SETTING,)))
+        current = int(str((row or {}).get("value") or 0) or 0)
+        if current >= int(user_id):
+            return
+        conn.execute(_sql(
+            f"INSERT INTO {TABLE_SETTINGS} (key, value, updated_at) VALUES (?, ?, ?)"
+            " ON CONFLICT (key) DO UPDATE SET value = excluded.value,"
+            " updated_at = excluded.updated_at", backend),
+            (DELETED_USER_SETTING, str(int(user_id)), _now()))
+    except Exception as exc:  # 설정 표가 없으면 그냥 넘긴다(id 재사용 가능성만 남는다)
+        logger.warning("삭제 유저 id 기록 실패: %s: %s", type(exc).__name__, str(exc)[:120])
+
+
+def delete_user_accounts(user_id: int, db_path: str | None = None) -> dict:
+    """한 유저의 모의투자 계정을 **통째로** 지운다(연결 1회 트랜잭션).
+
+    카지막 계정 행뿐 아니라 그 계좌들에 붙은 보유·체결·수익률 스냅샷·FCM 기기 토큰과
+    `paper_users` 행까지 같은 트랜잭션에서 지운다. 사용자 행을 지우므로 리더보드·자동
+    매매 목록에서 다시 나타나지 않고, `_ensure_accounts`도 삭제된 유저의 계좌를 다시
+    만들지 않는다(토큰만 남은 기기는 401 - `user_not_found`).
+    중간에 하나라도 실패하면 전부 롤백된다.
+    """
+    uid = int(user_id)
+    with _connection(db_path, write=True) as (conn, backend):
+        account_ids = [int(row["id"]) for row in _rows(conn.execute(_sql(
+            f"SELECT id FROM {TABLE_ACCOUNT} WHERE user_id = ? ORDER BY id", backend), (uid,)))]
+        deleted = {"accounts": 0, "positions": 0, "trades": 0, "equity": 0,
+                   "fcm_tokens": 0, "users": 0}
+        if account_ids:
+            placeholders = ", ".join("?" for _ in account_ids)
+            for table, key in ((TABLE_POSITIONS, "positions"), (TABLE_TRADES, "trades"),
+                               (TABLE_EQUITY, "equity")):
+                deleted[key] = _affected(conn.execute(_sql(
+                    f"DELETE FROM {table} WHERE account_id IN ({placeholders})", backend),
+                    tuple(account_ids)))
+            deleted["accounts"] = _affected(conn.execute(
+                _sql(f"DELETE FROM {TABLE_ACCOUNT} WHERE user_id = ?", backend), (uid,)))
+        deleted["fcm_tokens"] = _affected(conn.execute(
+            _sql(f"DELETE FROM {TABLE_FCM_TOKENS} WHERE user_id = ?", backend), (uid,)))
+        try:
+            deleted["users"] = _affected(conn.execute(
+                _sql(f"DELETE FROM {TABLE_USERS} WHERE id = ?", backend), (uid,)))
+        except Exception as exc:  # 사용자 표가 없는 아주 오래된 저장소 — 계좌만 지운다
+            logger.warning("사용자 행 삭제 실패: %s: %s", type(exc).__name__, str(exc)[:120])
+        if deleted["users"]:
+            # 지운 유저 id를 다시 쓰지 않는다 — 남은 옛 토큰이 새 사람의 계정을 가리키지 않게.
+            _bump_deleted_user_floor(conn, backend, uid)
+    logger.info("모의투자 계정 삭제: #%s 계좌=%s 삭제=%s", uid, account_ids, deleted)
+    return {"user_id": uid, "account_ids": account_ids, "deleted": deleted}
 
 
 def _recent_per_account(conn, backend: str, table: str, order_column: str, limit: int,
@@ -1431,8 +1657,9 @@ def snapshot(limit_trades: int = 40, limit_equity: int = 180,
     with _connection(db_path, write=True) as (conn, backend):
         # 1) 그 유저의 두 계좌 행을 보장한다 — 한 문장으로 넣어 왕복을 한 번만 쓴다.
         accounts = _ensure_accounts(conn, backend, user_id)
+        if not accounts:
+            raise ValueError("user_not_found")
         account_ids = list(accounts)
-        accounts_raw = {aid: account for aid, account in accounts.items()}
 
         # 2) 보유 종목 — 그 유저의 두 계좌만(account_id로 나뉜다).
         positions: dict[int, list[dict]] = {aid: [] for aid in account_ids}

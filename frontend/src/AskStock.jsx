@@ -34,6 +34,22 @@ const fmtMargin = (value) => {
 const ACTION_CLASS = { 매수: "buy", 매도: "sell", 관망: "hold" };
 const ACTION_ICON = { 매수: "▲", 매도: "▼", 관망: "■" };
 
+// 질문 하나의 상한 — 서버가 10초 안쪽에 답하고, 무료 서버가 잠들어 있었어도 이 안에 깨어난다.
+const ASK_TIMEOUT_MS = 90_000;
+
+// 모의투자 로그인 세션(localStorage) — 있으면 관리자는 하루 제한 없이, 일반 사용자는 그 계정 기준으로 센다.
+const PAPER_SESSION_KEY = "paper:session:v1";
+
+const paperToken = () => {
+  try {
+    const raw = window.localStorage.getItem(PAPER_SESSION_KEY);
+    const parsed = raw ? JSON.parse(raw) : null;
+    return String(parsed?.token || "");
+  } catch {
+    return "";
+  }
+};
+
 /** 서버 오류 본문(`{detail:{code,message}}` 또는 `{detail:"문장"}`)에서 사람이 읽을 문장을 뽑는다. */
 const errorMessage = (status, detail) => {
   if (detail?.message) return detail.message;
@@ -224,7 +240,7 @@ function AskResult({ data, onPickCandidate }) {
                 key={row.ticker}
                 type="button"
                 className="ask-chip"
-                onClick={() => onPickCandidate(row.ticker)}
+                onClick={() => onPickCandidate(row)}
                 title={row.source ? `${row.source}에서 찾음` : undefined}
               >
                 {row.ticker}
@@ -237,7 +253,7 @@ function AskResult({ data, onPickCandidate }) {
 
       <p className="ask-foot">
         {data.analysis_source === "gemini" ? "AI 판단" : "정량 점수 기반 (AI 해설 미제공)"}
-        {data.analysis_cached ? " · 10분 내 같은 질문 재사용" : ""}
+        {data.analysis_cached ? " · 방금 같은 질문 재사용" : ""}
         {data.as_of ? ` · ${data.as_of.replace("T", " ").slice(0, 16)} 기준` : ""}
         {" · "}투자 판단과 책임은 본인에게 있습니다.
       </p>
@@ -250,24 +266,46 @@ export default function AskStockView() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [data, setData] = useState(null);
+  // 404(종목을 못 찾음) 응답의 후보 — 사용자가 칩으로 골라 바로 조회한다.
+  const [candidates, setCandidates] = useState([]);
   const [elapsed, setElapsed] = useState(0);
   const inputRef = useRef(null);
   const timerRef = useRef(null);
+  // 같은 틱에 두 번 제출해도 요청은 하나만 나가게(loading state는 같은 렌더 안에서 낡는다).
+  const busyRef = useRef(false);
+  const abortRef = useRef(null);
 
-  useEffect(() => () => clearInterval(timerRef.current), []);
+  useEffect(() => () => {
+    clearInterval(timerRef.current);
+    abortRef.current?.abort();
+  }, []);
 
   const ask = useCallback(async (payload) => {
-    if (loading) return;
+    if (busyRef.current) return;
+    busyRef.current = true;
     setError("");
+    setCandidates([]);
     setLoading(true);
     setElapsed(0);
     clearInterval(timerRef.current);
     timerRef.current = setInterval(() => setElapsed((n) => n + 1), 1000);
+    const controller = new AbortController();
+    abortRef.current = controller;
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, ASK_TIMEOUT_MS);
     try {
+      const token = paperToken();
       const response = await fetch(`${API_BASE}/api/stock/ask`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
         body: JSON.stringify(payload),
+        signal: controller.signal,
       });
       // 본문은 한 번만 읽는다 — response.json()을 두 번 부르면 body stream already read로 실패한다.
       const raw = await response.text();
@@ -278,12 +316,18 @@ export default function AskStockView() {
         body = null;
       }
       if (!response.ok) {
+        const rows = response.status === 404 ? body?.detail?.candidates || [] : [];
+        if (rows.length > 0) setCandidates(rows);
         throw new Error(errorMessage(response.status, body?.detail ?? null));
       }
       if (!body) throw new Error("서버가 빈 응답을 보냈어요. 잠시 뒤 다시 시도해 주세요.");
       setData(body);
     } catch (err) {
       setData(null);
+      if (err?.name === "AbortError" || timedOut) {
+        setError("응답이 너무 늦어요. 잠시 뒤 다시 시도해 주세요.");
+        return;
+      }
       const message = String(err?.message || "");
       // fetch 자체가 실패하면(네트워크·서버 재기동 중 연결 끊김) 브라우저는 "Failed to fetch"만 준다.
       const networkFailure = err instanceof TypeError || /failed to fetch|networkerror|load failed/i.test(message);
@@ -291,10 +335,12 @@ export default function AskStockView() {
         ? "서버에 연결하지 못했어요. 인터넷 연결을 확인하고 잠시 뒤 다시 시도해 주세요."
         : message || "분석하지 못했어요. 잠시 뒤 다시 시도해 주세요.");
     } finally {
+      clearTimeout(timeout);
       clearInterval(timerRef.current);
+      busyRef.current = false;
       setLoading(false);
     }
-  }, [loading]);
+  }, []);
 
   const submit = (event) => {
     event?.preventDefault();
@@ -310,6 +356,14 @@ export default function AskStockView() {
   const pick = (value) => {
     setQuery(value);
     ask({ query: value });
+  };
+
+  // 후보 칩 — 이전 질문(다른 종목 비교 등)을 그대로 보내지 않고 그 종목만 조회한다.
+  const pickCandidate = (row) => {
+    if (!row?.ticker) return;
+    const label = String(row.name || "").trim() || row.ticker;
+    setQuery(label);
+    ask({ query: label, ticker: row.ticker });
   };
 
   return (
@@ -345,7 +399,29 @@ export default function AskStockView() {
         ))}
       </div>
 
-      {error ? <div className="error">{error}</div> : null}
+      {error ? (
+        <div className="error">
+          {error}
+          {candidates.length > 0 ? (
+            <div className="ask-candidates">
+              <strong>이 중 하나인가요?</strong>
+              <div>
+                {candidates.slice(0, 5).map((row) => (
+                  <button
+                    key={row.ticker}
+                    type="button"
+                    className="ask-chip"
+                    onClick={() => pickCandidate(row)}
+                  >
+                    {row.ticker}
+                    {row.name && row.name !== row.ticker ? ` · ${row.name}` : ""}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       {loading ? (
         <div className="ask-loading">
@@ -357,7 +433,7 @@ export default function AskStockView() {
         </div>
       ) : null}
 
-      {!loading && data ? <AskResult data={data} onPickCandidate={(ticker) => ask({ query: data.query || ticker, ticker })} /> : null}
+      {!loading && data ? <AskResult data={data} onPickCandidate={pickCandidate} /> : null}
 
       {!loading && !data && !error ? (
         <div className="ask-empty">

@@ -1287,6 +1287,73 @@ def _paper_ai_call(prompt: str) -> str | None:
     return _gemini_text(prompt)
 
 
+# 주식 질문은 관리자만 하루 제한을 면제하고, 그 밖에는 하루 ASK_DAILY_LIMIT회(기본 1회)다.
+ASK_DAILY_LIMIT = max(1, int(os.environ.get("ASK_DAILY_LIMIT", "1")))
+ASK_DAILY_MESSAGE = "일반 사용자는 하루 1회만 주식 질문을 이용할 수 있어요. 내일 다시 이용해 주세요."
+
+
+def _ask_caller(request: Request) -> dict | None:
+    """`Authorization: Bearer <모의투자 세션 토큰>` → 유저(관리자 여부 포함). 없거나 틀리면 None.
+
+    로그인 화면이 없는 주식 질문도 **관리자만** 하루 1회 제한에서 빼 주기 위해 세션을 읽는다.
+    서명이 틀리거나 만료된 토큰은 로그인하지 않은 손님으로 본다(401로 막지 않는다).
+    """
+    raw = (request.headers.get("authorization") or "").strip()
+    token = raw[7:].strip() if raw.lower().startswith("bearer ") else ""
+    if not token:
+        token = (request.headers.get(paper_auth.HEADER_NAME) or "").strip()
+    if not token:
+        return None
+    payload = paper_auth.verify_token(token)
+    if not payload:
+        return None
+    return {"id": int(payload["user_id"]), "nickname": payload.get("nickname") or "",
+            "is_admin": bool(payload.get("is_admin"))}
+
+
+def _ask_usage_keys(request: Request, caller: dict | None) -> list[str]:
+    """일일 사용량 키 — 로그인 유저 키 + IP 키를 함께 본다(기기 변경·같은 IP 연타 모두 차단)."""
+    keys: list[str] = []
+    if caller:
+        keys.append(f"user:{int(caller['id'])}")
+    host = (request.client.host if request.client else "") or "unknown"
+    keys.append(f"ip:{host}")
+    return keys
+
+
+def _claim_ask_quota(request: Request, caller: dict | None) -> tuple[list[str] | None, str]:
+    """오늘 사용 횟수를 차감한다. 관리자는 면제(None). 한도 초과면 429.
+
+    DB 장애 등으로 카운트를 못 쓰면 **막지 않고 통과**시킨다(질문 기능이 저장소 때문에 죽지 않게).
+    반환: (되돌릴 때 쓸 키 목록 또는 None(면제), 오늘 날짜)
+    """
+    today = paper_store.kst_today_str()
+    if caller and caller.get("is_admin"):
+        return None, today
+    keys = _ask_usage_keys(request, caller)
+    try:
+        allowed, blocked_key = paper_store.claim_daily_usage(today, keys, ASK_DAILY_LIMIT)
+    except Exception as exc:
+        logger.warning("주식 질문 사용량 확인 실패(제한 없이 통과): %s: %s",
+                       type(exc).__name__, str(exc)[:160])
+        return None, today
+    if not allowed:
+        logger.info("주식 질문 일일 제한: %s (key=%s)", caller.get("nickname") if caller else "비로그인",
+                    blocked_key)
+        raise HTTPException(status_code=429, detail={
+            "code": "ask_daily_limit",
+            "message": ASK_DAILY_MESSAGE,
+            "limit": ASK_DAILY_LIMIT,
+        })
+    return keys, today
+
+
+def _release_ask_quota(keys: list[str] | None, today: str) -> None:
+    """차감한 횟수를 되돌린다(404·실패한 요청은 오늘 횟수를 쓰지 않는다)."""
+    if keys:
+        paper_store.release_daily_usage(today, keys)
+
+
 @app.post("/api/stock/ask")
 def ask_stock(req: AskStockRequest, request: Request):
     """🔍 주식 질문 — 종목명·티커·자연어 질문 하나로 실제 수치 + AI 판단 카드를 만든다.
@@ -1306,9 +1373,14 @@ def ask_stock(req: AskStockRequest, request: Request):
             "code": "query_required",
             "message": "종목 이름이나 티커, 또는 질문을 입력해 주세요.",
         })
+    # 관리자는 무제한, 일반 사용자·비로그인은 하루 ASK_DAILY_LIMIT회(KST 날짜 기준, DB 영속).
+    # 입력 오류(400)나 종목 미발견(404)·실패(503)는 횟수를 쓰지 않는다(아래에서 되돌린다).
+    caller = _ask_caller(request)
+    quota_keys, today = _claim_ask_quota(request, caller)
     try:
         result = stock_ask.answer(query, ai_call=_gemini_text, ticker=ticker or None)
     except Exception as exc:  # 새 기능 하나가 500으로 죽지 않게 — 정량 폴백과 같은 안내를 준다
+        _release_ask_quota(quota_keys, today)
         logger.exception("주식 질문 처리 실패: %s", exc)
         _record_error(uuid.uuid4().hex[:8], "POST /api/stock/ask", exc)
         raise HTTPException(status_code=503, detail={
@@ -1316,6 +1388,7 @@ def ask_stock(req: AskStockRequest, request: Request):
             "message": "지금은 분석하지 못했어요. 잠시 뒤 다시 시도해 주세요.",
         })
     if not result.get("found"):
+        _release_ask_quota(quota_keys, today)
         raise HTTPException(status_code=404, detail={
             "code": "ticker_not_found",
             "message": "질문에서 종목을 찾지 못했어요. 종목 이름이나 티커를 함께 적어 주세요.",
@@ -1348,6 +1421,39 @@ def _paper_user(request: Request) -> dict:
     # 서명이 확인된 토큰의 값만 쓴다 — 요청마다 DB를 열지 않아 status가 빨라진다.
     return {"id": payload["user_id"], "nickname": payload["nickname"],
             "is_admin": payload["is_admin"]}
+
+
+def _paper_value_error(exc: ValueError) -> HTTPException:
+    """모의투자 ValueError → HTTP 오류. 지워진 계정의 토큰은 401로 돌려보낸다."""
+    if str(exc) == "user_not_found":
+        return HTTPException(status_code=401, detail={
+            "code": "paper_token_invalid",
+            "message": "이 계정은 삭제됐어요. 닉네임과 PIN으로 다시 로그인해 주세요.",
+        })
+    return HTTPException(status_code=400, detail=str(exc))
+
+
+def _paper_target(me: dict, *, user_id: int | None = None,
+                  account_id: int | None = None) -> tuple[int, bool]:
+    """설정·조회 대상 유저 id와 본인 여부.
+
+    대상을 지정하지 않으면 본인이다. 다른 유저(또는 다른 유저의 계좌)를 지정하면 관리자만
+    허용하고 비관리자면 403이다. 없는 계좌를 지정하면 404다.
+    """
+    target = int(me["id"])
+    if account_id is not None:
+        owner = paper_store.account_owner(account_id)
+        if not owner:
+            raise HTTPException(status_code=404, detail={
+                "code": "account_not_found", "message": "그 계좌를 찾지 못했어요."})
+        target = int(owner["user_id"])
+    elif user_id is not None:
+        target = int(user_id)
+    is_self = target == int(me["id"])
+    if not is_self and not me.get("is_admin"):
+        raise HTTPException(status_code=403, detail={
+            "code": "admin_only", "message": "다른 계정은 관리자만 볼 수 있어요."})
+    return target, is_self
 
 
 def _paper_admin(request: Request, message: str | None = None) -> dict:
@@ -1405,6 +1511,110 @@ def paper_auth_login(req: PaperAuthRequest, request: Request):
             "user": paper_auth.public_user(user), "created": created}
 
 
+def _paper_auth_error(exc: paper_auth.AuthError) -> HTTPException:
+    """`AuthError` → HTTP 응답(상태·`code`·사람이 읽는 문장). PIN 원문은 담지 않는다."""
+    status = {"pin_mismatch": 401, "too_many_attempts": 429, "nickname_taken": 409,
+              "admin_pin_required": 403, "current_pin_required": 400,
+              "user_not_found": 404}.get(exc.code, 400)
+    return HTTPException(status_code=status, detail={"code": exc.code, "message": exc.message})
+
+
+class PaperPasswordRequest(BaseModel):
+    """`POST /api/paper/password` — 본인 PIN 변경 또는 (관리자만) 다른 계정 PIN 재설정.
+
+    - 본인: `current_pin` + `new_pin`. 현재 PIN이 틀리면 401이다.
+    - 관리자: `user_id`(또는 `account_id`·`nickname`)로 대상을 지정하고 `new_pin`만 보낸다.
+    """
+
+    current_pin: str | None = None
+    new_pin: str | None = None
+    user_id: int | None = None
+    account_id: int | None = None
+    nickname: str | None = None
+
+
+@app.post("/api/paper/password")
+def paper_password(req: PaperPasswordRequest, request: Request):
+    """PIN 변경(본인) / PIN 재설정(관리자가 다른 계정).
+
+    대상 계정을 지정하지 않으면 **자기 PIN**을 바꾸는 것이다(현재 PIN 필수). 다른 계정을
+    지정하려면 관리자 세션이 필요하다(미인증 401 · 비관리자 403). 관리자 본인 계정은
+    본인 변경 경로로만 바꿀 수 있다.
+    """
+    me = _paper_user(request)
+    target_id = int(me["id"])
+    target_nick: str | None = None
+    if req.account_id is not None:
+        owner = paper_store.account_owner(req.account_id)
+        if not owner:
+            raise HTTPException(status_code=404, detail={
+                "code": "account_not_found", "message": "그 계좌를 찾지 못했어요."})
+        target_id, target_nick = int(owner["user_id"]), owner["nickname"] or None
+    elif req.user_id is not None:
+        target_id = int(req.user_id)
+    elif (req.nickname or "").strip():
+        found = paper_auth.get_user_by_nickname(req.nickname)
+        if not found:
+            raise HTTPException(status_code=404, detail={
+                "code": "user_not_found", "message": "그 닉네임을 찾지 못했어요."})
+        target_id, target_nick = int(found["id"]), found.get("nickname")
+
+    is_self = target_id == int(me["id"])
+    if not is_self and not me.get("is_admin"):
+        raise HTTPException(status_code=403, detail={
+            "code": "admin_only", "message": "다른 계정의 PIN은 관리자만 바꿀 수 있어요."})
+    try:
+        if is_self:
+            user = paper_auth.change_pin(target_id, req.current_pin, req.new_pin or "")
+        else:
+            user = paper_auth.reset_user_pin(target_id, req.new_pin or "")
+    except paper_auth.AuthError as exc:
+        raise _paper_auth_error(exc) from exc
+    except Exception as exc:
+        logger.exception("PIN 변경 실패: %s", exc)
+        raise HTTPException(status_code=503, detail={
+            "code": "auth_storage_unavailable",
+            "message": "PIN을 바꾸지 못했어요. 잠시 뒤 다시 시도해 주세요."})
+    logger.info("모의투자 PIN %s: #%s (요청자 #%s)", "변경" if is_self else "재설정(관리자)",
+                target_id, me["id"])
+    return {"ok": True, "changed": True, "self": is_self,
+            "user": paper_auth.public_user(user),
+            "target": {"user_id": target_id,
+                       "nickname": (user or {}).get("nickname") or target_nick}}
+
+
+@app.delete("/api/paper/accounts/{account_id}")
+def paper_delete_account(account_id: str, request: Request):
+    """관리자가 다른 지인의 모의투자 계정을 **통째로** 삭제한다(되돌릴 수 없음).
+
+    `account_id`는 미국·한국 어느 쪽 계좌든 된다 — 그 주인의 계정 전체(두 계좌·보유·체결·
+    수익률 스냅샷·FCM 기기 토큰·사용자 행)를 한 트랜잭션으로 지운다. 관리자 계정(본인 포함)은
+    지울 수 없다. 미인증 401 · 비관리자 403 · 없는 계좌 404 · 관리자 계정 400(`cannot_delete_admin`).
+    """
+    admin = _paper_admin(request, "계정 삭제는 관리자 계정에서만 할 수 있어요.")
+    owner = paper_store.account_owner(account_id)
+    if not owner:
+        raise HTTPException(status_code=404, detail={
+            "code": "account_not_found", "message": "그 계좌를 찾지 못했어요."})
+    if owner.get("is_admin") or int(owner["user_id"]) == int(admin["id"]):
+        raise HTTPException(status_code=400, detail={
+            "code": "cannot_delete_admin", "message": "관리자 계정은 삭제할 수 없어요."})
+    try:
+        result = paper_store.delete_user_accounts(owner["user_id"])
+    except Exception as exc:
+        logger.exception("모의투자 계정 삭제 실패: %s", exc)
+        raise HTTPException(status_code=503, detail={
+            "code": "paper_storage_unavailable",
+            "message": "계정을 삭제하지 못했어요. 잠시 뒤 다시 시도해 주세요."})
+    paper_trading.clear_caches()   # 랭킹·상태 캐시에서 지운 계정을 바로 빼낸다
+    logger.info("모의투자 계정 삭제: #%s %s (관리자 #%s)",
+                owner["user_id"], owner.get("nickname") or "", admin["id"])
+    return {"ok": True, "deleted_user_id": int(owner["user_id"]),
+            "nickname": owner.get("nickname") or "",
+            "account_ids": result.get("account_ids") or [],
+            "deleted": result.get("deleted") or {}}
+
+
 @app.get("/api/paper/leaderboard")
 def paper_leaderboard(request: Request, fresh: bool = False):
     """🏆 지인 수익률 랭킹 — 닉네임·미장/국장/합산 수익률 순위(PIN·토큰은 절대 포함하지 않는다).
@@ -1439,6 +1649,11 @@ class PaperConfigureRequest(BaseModel):
     strategy: str | None = None
     auto_enabled: bool | None = None
     reset: bool = False
+    # 계좌별 맞춤 AI 전략(공백 정리 후 1,500자). 빈 문자열이면 끈다. None이면 건드리지 않는다.
+    custom_prompt: str | None = None
+    # 관리자만 — 다른 지인의 계좌를 설정/조회할 때 그 유저 id(또는 account_id).
+    user_id: int | None = None
+    account_id: int | None = None
 
 
 class PaperRunRequest(BaseModel):
@@ -1456,7 +1671,7 @@ class PaperRunRequest(BaseModel):
 
 @app.get("/api/paper/status")
 def paper_status(request: Request, trades: int = 40, history: int = 180, market: str = "US",
-                 fresh: bool = False):
+                 fresh: bool = False, user_id: int | None = None):
     """한 계좌의 요약·보유·체결·수익률 + 미국·한국 두 계좌 비교 요약(`accounts`).
 
     `X-Paper-User-Token`의 그 유저 두 계좌만 본다(토큰이 없으면 401).
@@ -1465,12 +1680,15 @@ def paper_status(request: Request, trades: int = 40, history: int = 180, market:
     건너뛰고 새로 계산한다(진단용). 매매·설정 직후엔 캐시가 자동으로 버려진다.
     """
     user = _paper_user(request)
+    # 다른 지인의 계좌를 지정하면 관리자만(본인·관리자일 때만 맞춤 전략 원문을 함께 준다).
+    target, is_self = _paper_target(user, user_id=user_id)
     try:
         return paper_trading.status(limit_trades=trades, limit_equity=history, market=market,
-                                    use_cache=False if fresh else None, user_id=user["id"],
-                                    include_broker=bool(user.get("is_admin")))
+                                    use_cache=False if fresh else None, user_id=target,
+                                    include_broker=bool(user.get("is_admin")),
+                                    include_custom_prompt=bool(is_self or user.get("is_admin")))
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise _paper_value_error(exc) from exc
     except Exception as exc:
         logger.exception("모의투자 상태 조회 실패: %s", exc)
         raise HTTPException(status_code=503, detail="paper_storage_unavailable")
@@ -1478,8 +1696,13 @@ def paper_status(request: Request, trades: int = 40, history: int = 180, market:
 
 @app.post("/api/paper/configure")
 def paper_configure(req: PaperConfigureRequest, request: Request):
-    """시드머니 설정·계좌 리셋·전략·자동 실행 설정(지정한 시장 계좌만)."""
+    """시드머니 설정·계좌 리셋·전략·자동 실행·맞춤 AI 전략 설정(지정한 시장 계좌만).
+
+    기본 대상은 본인 계좌다. `user_id`/`account_id`로 다른 지인의 계좌를 지정하면 **관리자만**
+    허용된다(비관리자 403). `custom_prompt`(최대 1,500자)는 그 계좌의 AI 매매 지침이다.
+    """
     user = _paper_user(request)
+    target, is_self = _paper_target(user, user_id=req.user_id, account_id=req.account_id)
     market = req.market or req.markets or "US"
     try:
         result = paper_trading.configure(
@@ -1489,17 +1712,27 @@ def paper_configure(req: PaperConfigureRequest, request: Request):
             strategy=req.strategy,
             auto_enabled=req.auto_enabled,
             reset=req.reset,
-            user_id=user["id"],
+            user_id=target,
+            custom_prompt=req.custom_prompt,
         )
     except ValueError as exc:
+        if str(exc) == "user_not_found":
+            raise _paper_value_error(exc) from exc
+        if str(exc) == "custom_prompt_too_long":
+            raise HTTPException(status_code=400, detail={
+                "code": "custom_prompt_too_long",
+                "message": f"맞춤 전략은 {paper_store.MAX_CUSTOM_PROMPT}자까지 쓸 수 있어요.",
+            }) from exc
         raise HTTPException(status_code=409 if str(exc) == "run_in_progress" else 400,
                             detail=str(exc))
     except Exception as exc:
         logger.exception("모의투자 설정 실패: %s", exc)
         raise HTTPException(status_code=503, detail="paper_storage_unavailable")
     return {"ok": True, **result,
-            "status": paper_trading.status(market=market, use_cache=False, user_id=user["id"],
-                                           include_broker=bool(user.get("is_admin")))}
+            "status": paper_trading.status(
+                market=market, use_cache=False, user_id=target,
+                include_broker=bool(user.get("is_admin")),
+                include_custom_prompt=bool(is_self or user.get("is_admin")))}
 
 
 @app.post("/api/paper/run")
@@ -1516,7 +1749,7 @@ def paper_run(request: Request, req: PaperRunRequest | None = None):
         result = paper_trading.run(market=market, force=payload.force,
                                    trigger="manual", ai_call=_paper_ai_call, user_id=user["id"])
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise _paper_value_error(exc) from exc
     except Exception as exc:
         logger.exception("모의투자 실행 실패: %s", exc)
         raise HTTPException(status_code=503, detail="paper_run_failed")

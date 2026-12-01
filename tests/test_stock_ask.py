@@ -308,6 +308,11 @@ class EndpointTests(unittest.TestCase):
 
     def setUp(self):
         reset_state()
+        # 이 클래스는 HTTP 표면(상태 코드·응답 키)을 본다 — 일일 1회 제한은
+        # tests/test_stock_ask_daily_limit.py가 따로 검증하므로 여기서는 넉넉히 둔다.
+        limit = patch.object(self.api, "ASK_DAILY_LIMIT", 10_000)
+        limit.start()
+        self.addCleanup(limit.stop)
 
     def test_empty_body_is_400(self):
         response = self.client.post("/api/stock/ask", json={"query": "  "})
@@ -388,6 +393,125 @@ class ProviderParsingTests(unittest.TestCase):
         stock_ask._store_judgment(("T", "q"), {"action": "관망"}, None)
         stock_ask.clear_cache()
         self.assertIsNone(stock_ask._cached_judgment(("T", "q")))
+
+
+class CandidateChipTests(unittest.TestCase):
+    """후보 칩(티커 지정) — 이전 질문 문장이 AI·캐시에 섮지 않는다(M1)."""
+
+    def setUp(self):
+        reset_state()
+
+    def _run(self, query, ticker, row=None, ai=GOOD_AI, prompts=None):
+        row = row if row is not None else metrics_row(
+            ticker="AAPL", name="Apple", currency="USD", price=195.5)
+
+        def call(prompt):
+            if prompts is not None:
+                prompts.append(prompt)
+            return ai(prompt)
+        with patch.object(stock_ask, "load_metrics", return_value=row), \
+                patch.object(stock_ask, "_levels_and_change",
+                             return_value={"support20": 180.0, "resistance20": 200.0,
+                                           "support60": 170.0, "resistance60": 210.0,
+                                           "change_pct": 0.8}), \
+                patch.object(stock_ask.naver_finance, "get_fundamentals", return_value={}):
+            return stock_ask.answer(query, ai_call=call, ticker=ticker)
+
+    def test_previous_comparison_question_is_not_passed_to_ai(self):
+        prompts = []
+        result = self._run("테슬라 애플 비교", "AAPL", prompts=prompts)
+        self.assertTrue(result["found"])
+        self.assertEqual(len(prompts), 1)
+        prompt = prompts[0]
+        self.assertNotIn("테슬라", prompt)
+        self.assertNotIn("비교", prompt)
+        self.assertIn("단일 종목", prompt)
+        self.assertIn("AAPL", prompt)
+        # 응답의 질문도 선택한 종목으로 바뀌어 화면에 남은 다른 종목 이름이 사라진다.
+        self.assertEqual(result["query"], "Apple")
+
+    def test_chip_cache_key_does_not_mix_with_previous_question(self):
+        calls = []
+
+        def ai(prompt):
+            calls.append(prompt)
+            return GOOD_AI
+        with patch.object(stock_ask, "load_metrics",
+                          return_value=metrics_row(ticker="AAPL", name="Apple",
+                                                   currency="USD", price=195.5)), \
+                patch.object(stock_ask, "_levels_and_change",
+                             return_value={"support20": None, "resistance20": None,
+                                           "support60": None, "resistance60": None,
+                                           "change_pct": None}), \
+                patch.object(stock_ask.naver_finance, "get_fundamentals", return_value={}):
+            self._run("테슬라 애플 비교", "AAPL", ai=ai)
+            second = self._run("NVDA 어때", "AAPL", ai=ai)
+        self.assertEqual(len(calls), 1, "같은 종목·같은 가격대면 질문이 달라도 한 번만 부른다")
+        self.assertTrue(second["analysis_cached"])
+
+    def test_plain_question_is_focused_on_the_chosen_symbol(self):
+        prompts = []
+        result = self._run("애플 지금 사도 돼?", "AAPL", prompts=prompts)
+        # 칩 경로는 질문을 선택 종목으로 고정한다(전략·의도는 점수 계산에만 쓰인다).
+        self.assertEqual(result["query"], "Apple")
+        self.assertIn("[분석 대상] AAPL Apple", prompts[0])
+
+
+class NumericGuardTests(unittest.TestCase):
+    """비정상 일봉·0점이 결함이 되지 않는다(M4·S1)."""
+
+    def setUp(self):
+        reset_state()
+
+    def test_levels_survive_garbage_close_column(self):
+        pd = stock_ask.pd
+        frame = pd.DataFrame({
+            "Close": ["아마존", None, float("nan"), "100", 101.5, 103.0],
+            "High": ["x", None, float("nan"), 105.0, 106.0, 107.0],
+            "Low": [None, "y", float("nan"), 98.0, 99.0, 100.0],
+        })
+        with patch.object(stock_ask.stock_tools, "get_history", return_value=frame):
+            levels = stock_ask._levels_and_change("005930.KS", 103.0)
+        self.assertIsInstance(levels, dict)
+        self.assertIsNone(levels["support20"])  # 20일치가 안 되면 비워 둔다
+        self.assertIn("probabilities", levels)
+
+    def test_levels_survive_an_unusable_frame(self):
+        pd = stock_ask.pd
+        frame = pd.DataFrame({"Close": ["abc", "def"], "High": ["x", "y"], "Low": ["p", "q"]})
+        with patch.object(stock_ask.stock_tools, "get_history", return_value=frame):
+            levels = stock_ask._levels_and_change("X", None)
+        self.assertIsNone(levels["change_pct"])
+        self.assertIsInstance(levels["probabilities"], dict)
+
+    def test_garbage_history_does_not_turn_the_card_into_503(self):
+        pd = stock_ask.pd
+        frame = pd.DataFrame({"Close": ["나", "쓰"]})
+        with patch.object(stock_ask, "load_metrics", return_value=metrics_row()), \
+                patch.object(stock_ask.stock_tools, "get_history", return_value=frame), \
+                patch.object(stock_ask.naver_finance, "get_fundamentals", return_value={}):
+            result = stock_ask.answer("삼성전자 어때?", ai_call=lambda p: GOOD_AI)
+        self.assertTrue(result["found"])
+        self.assertIn(result["action"], stock_ask.ACTIONS)
+
+    def test_zero_quant_score_stays_zero(self):
+        payload = {"ticker": "X", "name": "X", "quant_score": 0.0, "signals": [],
+                   "indicators": {}, "probabilities": {}}
+        judgment = stock_ask.fallback_judgment(payload)
+        self.assertEqual(judgment["score"], 0)
+        self.assertEqual(judgment["action"], "매도")
+        self.assertIn("0점", judgment["summary"])
+        cleaned = stock_ask.clean_judgment({"summary": "요약"}, payload)
+        self.assertEqual(cleaned["score"], 0)
+
+    def test_cache_ttl_is_short_enough(self):
+        self.assertGreater(stock_ask.ASK_CACHE_TTL, 0)
+        self.assertLessEqual(stock_ask.ASK_CACHE_TTL, 300)
+
+    def test_price_bucket_splits_a_moved_price(self):
+        self.assertNotEqual(stock_ask._price_bucket(100.0), stock_ask._price_bucket(120.0))
+        self.assertEqual(stock_ask._price_bucket(100.01), stock_ask._price_bucket(100.02))
+        self.assertIsNone(stock_ask._price_bucket(None))
 
 
 if __name__ == "__main__":

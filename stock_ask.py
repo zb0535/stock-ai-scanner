@@ -14,8 +14,11 @@
 - **지어내지 않는다**: AI에는 서버가 조회한 값만 넘기고, 없는 값은 null로 남긴다.
 - **500으로 죽지 않는다**: 티커 해석·시세·재무·AI 어느 단계가 실패해도 정량 점수 기반
   폴백 카드를 200으로 돌려준다(티커를 끝내 못 찾은 경우만 404).
-- **비용을 아낀다**: 같은 (티커, 질문)의 AI 판단은 `ASK_CACHE_TTL`(기본 10분) 동안 재사용하고,
+- **비용을 아낀다**: 같은 (티커, 질문, 현재가 구간)의 AI 판단은 `ASK_CACHE_TTL`(기본 4분) 동안 재사용한다.
+  캐시 키에 현재가 구간을 넣어 가격이 크게 움직이면 옛 가격 문장을 다시 쓰지 않고,
   정적 이름 목록(코스피 200 내장 + 별칭)으로 먼저 찾아 네이버·Yahoo 호출을 줄인다.
+- **후보 칩(티커 지정)은 그 종목만 본다**: 이전 질문 문장(다른 종목 비교 등)을 AI 프롬프트에
+  섞지 않고, 선택된 종목명을 질문으로 고정해 판단·캐시가 섞이지 않게 한다.
 """
 from __future__ import annotations
 
@@ -26,6 +29,8 @@ import os
 import re
 import threading
 import time
+
+import pandas as pd
 
 import naver_finance
 import prob_stats
@@ -40,7 +45,8 @@ MAX_CANDIDATES = 5
 RESOLVE_SEARCH_TIMEOUT = 6.0
 
 # AI 판단 캐시 — 같은 질문을 다시 눌렀을 때 Gemini를 또 부르지 않는다(수치는 매번 새로 조회).
-ASK_CACHE_TTL = max(0, int(os.environ.get("ASK_CACHE_TTL", "600")))
+# 600초(10분)는 화면의 새 현재가와 어긋난 옛 가격 문장을 너무 오래 재사용해 240초(4분)로 줄였다.
+ASK_CACHE_TTL = max(0, int(os.environ.get("ASK_CACHE_TTL", "240")))
 _ASK_CACHE: dict[tuple, tuple[float, dict, str | None]] = {}
 _ASK_LOCK = threading.Lock()
 
@@ -373,7 +379,11 @@ def load_metrics(ticker: str) -> dict | None:
 
 
 def _levels_and_change(ticker: str, price: float | None) -> dict:
-    """20·60일 지지/저항과 전일 대비 등락률 — 지표 조회가 이미 받아 둔 6개월 일봉을 재사용한다."""
+    """20·60일 지지/저항과 전일 대비 등락률 — 지표 조회가 이미 받아 둔 6개월 일봉을 재사용한다.
+
+    일봉에 문자열·빈 값·NaN이 섞여도 예외를 올리지 않는다(지표는 있는 것만 쓰고 나머지는 None).
+    이 함수가 예외를 올리면 카드 전체가 503이 되므로, 모듈 원칙(500·503으로 죽지 않는다)을 지킨다.
+    """
     out = {"support20": None, "resistance20": None, "support60": None, "resistance60": None,
            "change_pct": None, "probabilities": prob_stats.empty()}
     try:
@@ -383,21 +393,44 @@ def _levels_and_change(ticker: str, price: float | None) -> dict:
     if hist is None or getattr(hist, "empty", True) or "Close" not in getattr(hist, "columns", []):
         return out
     # 최근 6개월 실측 확률·기대값 — 같은 일봉(이미 지표 조회가 받아 둔 캐시)으로 계산한다(추가 네트워크 0회).
-    out["probabilities"] = prob_stats.analyze(hist, price=price)
-    close = hist["Close"].astype("float64").dropna()
-    if len(close) < 2:
+    try:
+        out["probabilities"] = prob_stats.analyze(hist, price=price)
+    except Exception as exc:  # 비정상 일봉 — 확률만 비우고 지지/저항은 계속
+        logger.warning("%s: 실측 확률 계산 실패 → %s: %s", ticker, type(exc).__name__, str(exc)[:120])
+        out["probabilities"] = prob_stats.empty()
+    close = _numeric_series(hist["Close"])
+    if close is None or len(close) < 2:
         return out
-    highs = hist["High"].astype("float64") if "High" in hist.columns else close
-    lows = hist["Low"].astype("float64") if "Low" in hist.columns else close
+    highs = _numeric_series(hist["High"]) if "High" in hist.columns else None
+    lows = _numeric_series(hist["Low"]) if "Low" in hist.columns else None
+    highs = close if highs is None else highs
+    lows = close if lows is None else lows
     for window, key in ((20, "20"), (60, "60")):
         if len(close) >= window:
-            out[f"support{key}"] = _round(lows.tail(window).min())
-            out[f"resistance{key}"] = _round(highs.tail(window).max())
+            if len(lows):
+                out[f"support{key}"] = _round(lows.tail(window).min())
+            if len(highs):
+                out[f"resistance{key}"] = _round(highs.tail(window).max())
     last = _num(price) or _num(close.iloc[-1])
     prev = _num(close.iloc[-2])
     if last and prev:
         out["change_pct"] = _round((last - prev) / prev * 100.0)
     return out
+
+
+def _numeric_series(values):
+    """일봉 한 열 → 숫자 Series(문자열·NaN은 버림). 다 숫자가 아니면 None. 예외를 올리지 않는다."""
+    try:
+        series = pd.to_numeric(values, errors="coerce").dropna()
+    except Exception as exc:  # DataFrame이 아닌 이상한 값이 들어온 경우
+        logger.warning("일봉 숫자 변환 실패: %s: %s", type(exc).__name__, str(exc)[:120])
+        return None
+    try:
+        if series.empty:
+            return None
+    except Exception:
+        return None
+    return series
 
 
 def _supplement_financials(sym: str, financials: dict) -> None:
@@ -423,15 +456,33 @@ def _supplement_financials(sym: str, financials: dict) -> None:
             financials[key] = _round(fund[key], 4)
 
 
+def _display_name(candidate: dict, row: dict) -> str:
+    """카드에 보일 종목명 — 후보 이름이 티커와 같으면 지표 행의 실제 이름을 쓴다."""
+    sym = str(candidate.get("ticker") or "").strip()
+    for value in (candidate.get("name"), row.get("name")):
+        text = str(value or "").strip()
+        if text and text.upper() != sym.upper():
+            return text
+    return sym
+
+
 def build_payload(query: str, candidate: dict, row: dict, strategy: str,
-                  intents: list[str], probabilities: dict | None = None) -> dict:
+                  intents: list[str], probabilities: dict | None = None,
+                  explicit_ticker: bool = False) -> dict:
     """지표 행 + 정량 점수 → AI에 넘기고 화면에 그릴 카드 dict.
 
     `probabilities`를 주면 그 값을 쓰고, 없으면 지지/저항 계산이 같은 일봉으로 방금 센 값을 쓴다.
+    `explicit_ticker`는 후보 칩처럼 티커가 직접 지정된 요청 — 프롬프트가 그 종목만 보게 한다.
     """
     sym = candidate["ticker"]
     price = _round(row.get("price"))
-    levels = _levels_and_change(sym, price)
+    try:
+        levels = _levels_and_change(sym, price)
+    except Exception as exc:  # 일봉이 비정상이어도 카드는 만든다(503 대신 지지/저항 없이)
+        logger.warning("%s: 지지·저항 계산 실패 → 기본값: %s: %s",
+                       sym, type(exc).__name__, str(exc)[:160])
+        levels = {"support20": None, "resistance20": None, "support60": None,
+                  "resistance60": None, "change_pct": None, "probabilities": prob_stats.empty()}
     if probabilities is None:
         probabilities = levels.get("probabilities") or prob_stats.empty()
     quant_score, signals = scoring.score_stock(row, strategy, intents=intents)
@@ -468,7 +519,8 @@ def build_payload(query: str, candidate: dict, row: dict, strategy: str,
     return {
         "query": query,
         "ticker": sym,
-        "name": (candidate.get("name") or row.get("name") or sym),
+        "explicit_ticker": bool(explicit_ticker),
+        "name": _display_name(candidate, row),
         "exchange": candidate.get("exchange") or "",
         # 응답의 currency는 지표 행이 준 시장 통화를 최우선으로 신뢰한다(미국 ETF 오분류 방지).
         "currency": (row.get("currency") or candidate.get("currency") or "USD"),
@@ -507,6 +559,7 @@ def build_prompt(payload: dict) -> str:
         "조회한 최신 값이다. 여기에 없는 수치·뉴스·목표주가를 절대 지어내지 마라. null이면 "
         "'자료 없음'으로 취급해라.\n"
         f"[사용자 질문] {payload['query'][:300]}\n"
+        f"{_focus_line(payload)}"
         f"[실제 데이터] {json.dumps(data, ensure_ascii=False)}\n"
         "[지침]\n"
         "- action은 \"매수\"·\"매도\"·\"관망\" 중 하나. 질문이 단기/장기 중 무엇을 묻는지 보고 판단해라.\n"
@@ -580,11 +633,23 @@ def _string_list(value, limit: int) -> list[str]:
     return out
 
 
+def _focus_line(payload: dict) -> str:
+    """후보 칩으로 티커가 지정된 요청 — 이 종목 하나만 보라고 프롬프트에 못박는다(M1).
+
+    질문 문장에 다른 종목이 남아 있어도(예: \"테슬라 애플 비교\"에서 애플 칩) AI가 두 회사를
+    함께 다루거나 비교하지 않게 한다.
+    """
+    if not payload.get("explicit_ticker"):
+        return ""
+    return (f"[분석 대상] {payload['ticker']} {payload.get('name') or ''} **단일 종목**만 분석해라. "
+            "질문 문장에 다른 종목이 있어도 무시하고 이 종목의 수치만 근거로 써라.\n")
+
+
 def clean_judgment(data, payload: dict) -> dict | None:
     """모델 JSON을 화면 계약(action·score·summary·reasons·risks)으로 정규화한다."""
     if not isinstance(data, dict):
         return None
-    quant = int(round(_num(payload.get("quant_score")) or 50))
+    quant = _quant_of(payload)
     score_num = _num(data.get("score"))
     score = int(round(score_num)) if score_num is not None else quant
     score = max(0, min(100, score))
@@ -611,7 +676,7 @@ def clean_judgment(data, payload: dict) -> dict | None:
 
 def fallback_judgment(payload: dict) -> dict:
     """Gemini를 못 썼을 때 — 서버가 계산한 점수·신호만으로 만드는 카드(지어낸 내용 없음)."""
-    quant = int(round(_num(payload.get("quant_score")) or 50))
+    quant = _quant_of(payload)
     action = _action_from_score(quant)
     indicators = payload.get("indicators") or {}
     bits = []
@@ -644,6 +709,12 @@ def fallback_judgment(payload: dict) -> dict:
             "reasons": reasons[:4], "risks": risks[:2]}
 
 
+def _quant_of(payload: dict) -> int:
+    """정량 점수(0~100) — **0점은 0점**이다. `or 50`으로 0을 50으로 바꾸지 않는다(S1)."""
+    value = _num(payload.get("quant_score"))
+    return 50 if value is None else int(round(value))
+
+
 def _cached_judgment(key: tuple) -> tuple[dict, str | None] | None:
     if ASK_CACHE_TTL <= 0:
         return None
@@ -670,10 +741,19 @@ def _store_judgment(key: tuple, judgment: dict, model: str | None) -> None:
         _ASK_CACHE[key] = (time.time(), dict(judgment), model)
 
 
+def _price_bucket(price) -> int | None:
+    """AI 판단 캐시 키에 붙이는 현재가 구간 — 같은 가격대에서만 옛 문장을 재사용한다(M3)."""
+    value = _num(price)
+    if not value or value <= 0:
+        return None
+    digits = 2 if value < 10 else 1 if value < 100 else 0
+    return int(round(value, digits) * (10 ** digits))
+
+
 def judge(payload: dict, ai_call) -> tuple[dict, str, bool]:
     """AI 판단(캐시 우선). 반환: (judgment, analysis_source, cached)."""
     question = re.sub(r"\s+", " ", str(payload.get("query") or "")).strip().lower()[:200]
-    key = (payload["ticker"], question)
+    key = (payload["ticker"], question, _price_bucket(payload.get("price")))
     cached = _cached_judgment(key)
     if cached:
         return cached[0], "gemini", True
@@ -698,17 +778,20 @@ def answer(query: str, ai_call=None, ticker: str | None = None) -> dict:
     """질문 하나 → 분석 카드 dict. 종목을 못 찾으면 `{"found": False, ...}`.
 
     `ticker`를 직접 주면 해석 단계를 건너뛴다(웹·앱의 후보 선택 칩이 쓰는 경로).
+    이때는 **그 종목만** 본다: 이전 질문 문장은 프롬프트·캐시 키에서 뺀다(다른 종목 비교
+    문장이 섞여 AI가 엉뚱한 회사를 근거로 쓰는 것을 막는다).
     """
     raw = str(query or "").strip()
-    if not raw and not (ticker or "").strip():
+    explicit = str(ticker or "").strip()
+    if not raw and not explicit:
         return {"found": False, "query": raw, "reason": "query_required", "candidates": []}
     if len(raw) > MAX_QUERY_LEN:
         raw = raw[:MAX_QUERY_LEN]
     if not raw:  # 티커만 온 경우(후보 칩) — 질문 자리에 티커를 넣는다
-        raw = _ticker_of(ticker)
+        raw = _ticker_of(explicit)
 
-    if ticker:
-        candidates = [_candidate(ticker, source="explicit")]
+    if explicit:
+        candidates = [_candidate(explicit, source="explicit")]
     else:
         try:
             candidates = resolve(raw, ai_call=ai_call)
@@ -734,7 +817,13 @@ def answer(query: str, ai_call=None, ticker: str | None = None) -> dict:
     parsed = scoring.parse_criteria(raw)
     strategy = parsed.get("strategy") or "balanced"
     intents = parsed.get("intents") or []
-    payload = build_payload(raw, chosen, row, strategy, intents)
+    focus_query = raw
+    if explicit:
+        # 칩으로 고른 종목 — 이전 질문 대신 선택한 종목명을 질문으로 고정한다.
+        # (전략·의도는 위에서 원래 문장으로 이미 계산했다 — 점수에는 반영되고 프롬프트에는 안 섞인다)
+        focus_query = _display_name(chosen, row)
+    payload = build_payload(focus_query, chosen, row, strategy, intents,
+                            explicit_ticker=bool(explicit))
     judgment, analysis_source, cached = judge(payload, ai_call)
     payload.update(judgment)
     payload.update({

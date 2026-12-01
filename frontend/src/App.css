@@ -976,6 +976,18 @@ th { color: #94a3b8; font-weight: 600; }
 
 .paper-form em { font-style: normal; font-size: 11px; color: #64748b; }
 
+.paper-form textarea {
+  padding: 10px 12px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: #f8fafc;
+  font-family: inherit;
+  resize: vertical;
+  min-height: 82px;
+}
+
+.paper-form label.paper-custom-prompt { grid-column: 1 / -1; }
+
 .paper-form select {
   padding: 10px 12px;
   font-size: 13px;
@@ -1261,6 +1273,10 @@ th { color: #94a3b8; font-weight: 600; }
 .paper-rank-table tr.me { background: rgba(56, 189, 248, 0.1); }
 .paper-rank-table tr.me td { color: #e2e8f0; }
 .paper-rank-table .mini-tag { margin-left: 6px; }
+.paper-rank-actions { display: flex; gap: 6px; justify-content: flex-end; white-space: nowrap; }
+.paper-rank-actions button { padding: 5px 10px; font-size: 11.5px; }
+.paper-user-actions { display: flex; align-items: center; gap: 8px; }
+.paper-user-actions button { padding: 7px 12px; font-size: 12px; }
 
 @media (max-width: 720px) {
   .paper-auth-form { grid-template-columns: 1fr; }
