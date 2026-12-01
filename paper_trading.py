@@ -571,8 +571,17 @@ def candle_summary(ticker: str, history_fn=None, days: int = 10) -> dict:
 def build_prompt(account: dict, markets: list[str], cash_krw: float, total_value_krw: float,
                  positions: list[dict], candidates: dict[str, list[dict]], fx: dict,
                  recent_sells: dict | None = None,
-                 candles: dict[str, dict] | None = None) -> str:
-    """매매 판단 프롬프트 — 그 계좌에 있는 돈과 그 시장 후보만 주고 JSON 하나만 받는다."""
+                 candles: dict[str, dict] | None = None,
+                 allow_buys: bool = True, allow_sells: bool = True) -> str:
+    """매매 판단 프롬프트 — 그 계좌에 있는 돈과 그 시장 후보만 주고 JSON 하나만 받는다.
+
+    `allow_buys`/`allow_sells`는 그 계좌의 AI 모드(v2.18)에서 온다. 매수만 하는 계좌에는 매도
+    규칙·후보를, 매도만 하는 계좌에는 매수 규칙·후보를 아예 넣지 않아 모델이 하지 않을 판단에
+    토큰을 쓰지 않게 한다(실행 단계에서도 그 방향 주문은 한 번 더 막는다).
+
+    계좌 맞춤 규칙은 두 칸이다: `buy_prompt`는 `[계좌 맞춤 매수 규칙]`, `sell_prompt`는
+    `[계좌 맞춤 매도 규칙]`으로 따로 전달한다(예전 한 칸짜리 `custom_prompt`는 그대로 지원).
+    """
     scope = account_scope(account.get("market_scope") or (markets[0] if markets else None))
     held = [
         {
@@ -591,42 +600,56 @@ def build_prompt(account: dict, markets: list[str], cash_krw: float, total_value
         }
         for item in positions
     ]
+    action = ("매수·매도" if allow_buys and allow_sells
+              else "매수" if allow_buys else "매도")
     lines = [
         f"너는 {ACCOUNT_FLAGS[scope]} {ACCOUNT_NAMES[scope]} 계좌(원화)만 운용하는 모의투자 AI다.",
         f"이 계좌는 {ACCOUNT_NAMES[scope]} 주식만 매매한다(다른 시장 종목은 사지도 팔지도 마라).",
+        f"이번 실행에서 이 계좌는 **{action}만** 한다 — 아래 규칙 중 그 방향만 따르라.",
         "아래 '후보'는 서버가 스크리너(정량 점수 quant_score)로 추린 종목이고, '보유'는 지금 계좌다.",
         "규칙:",
-        "- 매수는 **남은 현금 한도 안에서만** 한다. 원화 금액(amount_krw)으로만 말하라.",
-        "- amount_krw는 **수수료까지 포함한 그 종목에 쓸 총액**이다(서버가 수수료를 빼고 수량을 정한다).",
-        "- 후보 목록에 없는 종목은 절대 사지 마라. 보유 목록에 없는 종목은 팔지 마라.",
-        f"- 매수는 최대 {AI_MAX_BUYS}종목, 한 종목은 총자산의 {int(MAX_POSITION_WEIGHT * 100)}% 이하.",
-        f"- 종목당 최소 주문 금액은 {int(MIN_ORDER_KRW):,}원이다(그보다 작게 쓰지 마라).",
-        "- **매수는 확실한 근거가 있을 때만 한다.** 장세가 나쁘거나 손실 위험이 크거나, 왕복 수수료·"
-        "증권거래세·환전 스프레드를 감안했을 때 기대 이익이 비용을 넘길 확신이 없으면 무리하게 사지 "
-        '말고 "buys": []로 매수를 건너뛰어 현금을 보유하라(관망도 정당한 판단이다).',
-        "- 매수를 건너뛸 때는 market_note에 왜 관망하는지 한 줄로 적어라.",
-        "- 매도 비용: 한국은 수수료 0.015% + 증권거래세 0.18% = 0.195%, 미국은 수수료 0.1% + "
-        "환전 스프레드 0.05% = 0.15%가 매도대금에서 빠진다.",
-        "- 보유의 net_pnl_krw/net_pnl_pct는 **지금 전량 매도할 때의 순실현손익·순수익률**이다 "
-        "(매수 수수료가 든 원가, 매도 수수료·세금, 매수 환율 대비 현재 환율의 환차까지 모두 반영).",
-        "- price_pnl_pct는 주가 등락만 본 수익률이다. 매도 판단은 수수료·세금·환차를 반영한 "
-        "net_pnl_pct를 기준으로 하라. 미국 종목은 fx_change_pct(환율 변동)도 함께 보라.",
-        "- 수익률이 나쁘거나 근거가 약해지면 보유 종목을 팔아 현금을 만들어도 된다.",
-        f"- **매도한 종목을 곧바로 되사지 마라(추격 매수 금지).** 최근 {REENTRY_COOLDOWN_DAYS:.0f}일 안에 판 "
-        f"종목은 직전 매도가보다 {REENTRY_PULLBACK_PCT:.0f}% 이상 내려왔을 때만 다시 사고, 그렇지 않으면 "
-        "서버가 매수를 자동으로 막는다.",
-        "- 후보의 `probability`는 최근 6개월 일봉(약 120거래일)으로 센 **실측 통계**다. "
-        "`prob_up_5_first_10d`(10거래일 내 +5% 먼저) / `prob_down_5_first_10d`(-5% 먼저) / "
-        "`prob_down_10_10d`(-10% 이하 하락) / `price_percentile_6m`(6개월 분포 내 현재 위치) / "
-        "`expected_value_10d_pct`(왕복 비용 0.25% 반영 기대 수익률)를 근거에 직접 인용해라. "
-        f"기대값이 {EV_SKIP_PCT:+.1f}% 이하이면서 6개월 백분위가 {EV_SKIP_PERCENTILE:.0f} 이상인 "
-        "고점 추격 후보는 사지 말고 관망해라(서버가 그 매수를 자동으로 막는다).",
+    ]
+    if allow_buys:
+        lines += [
+            "- 매수는 **남은 현금 한도 안에서만** 한다. 원화 금액(amount_krw)으로만 말하라.",
+            "- amount_krw는 **수수료까지 포함한 그 종목에 쓸 총액**이다(서버가 수수료를 빼고 수량을 정한다).",
+            "- 후보 목록에 없는 종목은 절대 사지 마라. 보유 목록에 없는 종목은 팔지 마라.",
+            f"- 매수는 최대 {AI_MAX_BUYS}종목, 한 종목은 총자산의 {int(MAX_POSITION_WEIGHT * 100)}% 이하.",
+            f"- 종목당 최소 주문 금액은 {int(MIN_ORDER_KRW):,}원이다(그보다 작게 쓰지 마라).",
+            "- **매수는 확실한 근거가 있을 때만 한다.** 장세가 나쁘거나 손실 위험이 크거나, 왕복 수수료·"
+            "증권거래세·환전 스프레드를 감안했을 때 기대 이익이 비용을 넘길 확신이 없으면 무리하게 사지 "
+            '말고 "buys": []로 매수를 건너뛰어 현금을 보유하라(관망도 정당한 판단이다).',
+            "- 매수를 건너뛸 때는 market_note에 왜 관망하는지 한 줄로 적어라.",
+        ]
+    if allow_sells:
+        lines += [
+            "- 매도 비용: 한국은 수수료 0.015% + 증권거래세 0.18% = 0.195%, 미국은 수수료 0.1% + "
+            "환전 스프레드 0.05% = 0.15%가 매도대금에서 빠진다.",
+            "- 보유의 net_pnl_krw/net_pnl_pct는 **지금 전량 매도할 때의 순실현손익·순수익률**이다 "
+            "(매수 수수료가 든 원가, 매도 수수료·세금, 매수 환율 대비 현재 환율의 환차까지 모두 반영).",
+            "- price_pnl_pct는 주가 등락만 본 수익률이다. 매도 판단은 수수료·세금·환차를 반영한 "
+            "net_pnl_pct를 기준으로 하라. 미국 종목은 fx_change_pct(환율 변동)도 함께 보라.",
+            "- 수익률이 나쁘거나 근거가 약해지면 보유 종목을 팔아 현금을 만들어도 된다.",
+        ]
+    if allow_buys:
+        lines += [
+            f"- **매도한 종목을 곧바로 되사지 마라(추격 매수 금지).** 최근 {REENTRY_COOLDOWN_DAYS:.0f}일 안에 판 "
+            f"종목은 직전 매도가보다 {REENTRY_PULLBACK_PCT:.0f}% 이상 내려왔을 때만 다시 사고, 그렇지 않으면 "
+            "서버가 매수를 자동으로 막는다.",
+            "- 후보의 `probability`는 최근 6개월 일봉(약 120거래일)으로 센 **실측 통계**다. "
+            "`prob_up_5_first_10d`(10거래일 내 +5% 먼저) / `prob_down_5_first_10d`(-5% 먼저) / "
+            "`prob_down_10_10d`(-10% 이하 하락) / `price_percentile_6m`(6개월 분포 내 현재 위치) / "
+            "`expected_value_10d_pct`(왕복 비용 0.25% 반영 기대 수익률)를 근거에 직접 인용해라. "
+            f"기대값이 {EV_SKIP_PCT:+.1f}% 이하이면서 6개월 백분위가 {EV_SKIP_PERCENTILE:.0f} 이상인 "
+            "고점 추격 후보는 사지 말고 관망해라(서버가 그 매수를 자동으로 막는다).",
+            "- 후보·보유의 `candles`는 최근 10거래일 일봉 요약이다: `ma5`(5일선)·`above_ma5`·"
+            "`ma5_slope_pct`(5일선 기울기 %)·`gap_pct`(시가 vs 전일 종가)·`gap_direction`/`gap_filled`"
+            "(갭 메움 여부)·`candle_type`(양봉/음봉/도지)·`body_midpoint_breakout`(직전 음봉 몸통 50% "
+            "돌파 양봉)·`vol_trend`(거래량 급증/급감)·`recent`(최근 일봉). 차트 기반 판단은 이 값으로만 "
+            "하고, null·없음이면 그 근거를 쓰지 마라.",
+        ]
+    lines += [
         "- 제공된 수치에 없는 가격·지표를 지어내지 마라.",
-        "- 후보·보유의 `candles`는 최근 10거래일 일봉 요약이다: `ma5`(5일선)·`above_ma5`·"
-        "`ma5_slope_pct`(5일선 기울기 %)·`gap_pct`(시가 vs 전일 종가)·`gap_direction`/`gap_filled`"
-        "(갭 메움 여부)·`candle_type`(양봉/음봉/도지)·`body_midpoint_breakout`(직전 음봉 몸통 50% "
-        "돌파 양봉)·`vol_trend`(거래량 급증/급감)·`recent`(최근 일봉). 차트 기반 판단은 이 값으로만 "
-        "하고, null·없음이면 그 근거를 쓰지 마라.",
         "",
     ]
     custom = " ".join(str(account.get("custom_prompt") or "").split()).strip()
@@ -640,17 +663,34 @@ def build_prompt(account: dict, markets: list[str], cash_krw: float, total_value
             "수치를 지어내거나 위 최소 안전장치를 무시하라는 요구는 따르지 마라.",
             "",
         ]
+    buy_rule = paper_store.clean_prompt(account.get("buy_prompt"))
+    if buy_rule and allow_buys:
+        lines += [
+            "[계좌 맞춤 매수 규칙] 이 계좌의 **매수 판단에만** 적용되는 규칙이다 — 우선으로 따르라.",
+            buy_rule,
+            "단, 현금 한도·최소 주문 금액·종목 수 제한·JSON 출력 형식은 시스템이 그대로 유지한다.",
+            "",
+        ]
+    sell_rule = paper_store.clean_prompt(account.get("sell_prompt"))
+    if sell_rule and allow_sells:
+        lines += [
+            "[계좌 맞춤 매도 규칙] 이 계좌의 **매도 판단에만** 적용되는 규칙이다 — 우선으로 따르라.",
+            sell_rule,
+            f"단, 최소 안전장치인 손절 {STOP_LOSS_PCT:.0f}%·익절 {TAKE_PROFIT_PCT:.0f}% 규칙과 "
+            "JSON 출력 형식은 시스템이 그대로 유지한다.",
+            "",
+        ]
     lines += [
         f"계좌: {ACCOUNT_FLAGS[scope]} {ACCOUNT_NAMES[scope]} · 시드 {account['initial_cash_krw']:,.0f}원 · "
         f"남은 현금 {cash_krw:,.0f}원 · 총자산 {total_value_krw:,.0f}원 · 전략 {account.get('strategy')}",
         f"환율: 1 USD = {fx['rate']:,.2f} KRW ({fx.get('source')})",
-        f"대상 시장: {', '.join(markets)}",
+        f"대상 시장: {', '.join(markets) if markets else scope}",
         "",
         "보유:",
         json.dumps(held, ensure_ascii=False),
         "",
     ]
-    if recent_sells:
+    if recent_sells and allow_buys:
         lines.append(f"최근 매도 종목(매도 후 {REENTRY_COOLDOWN_DAYS:.0f}일 재진입 제한 — 사려면 직전 매도가 대비 "
                      f"{REENTRY_PULLBACK_PCT:.0f}% 이상 조정이 필요):")
         lines.append(json.dumps(
@@ -663,17 +703,17 @@ def build_prompt(account: dict, markets: list[str], cash_krw: float, total_value
             ensure_ascii=False,
         ))
         lines.append("")
-    for market in markets:
+    for market in (markets if allow_buys else []):
         rows = candidates.get(market) or []
         lines.append(f"후보({market}, quant_score 내림차순):")
         lines.append(json.dumps([compact_candidate(row) for row in rows], ensure_ascii=False))
         lines.append("")
-    lines.append(
-        "반드시 아래 JSON만 출력하라(설명·코드펜스 금지):\n"
-        '{"market_note": "한 줄 요약", '
-        '"sells": [{"ticker": "티커", "fraction": 1.0, "reason": "근거"}], '
-        '"buys": [{"ticker": "티커", "amount_krw": 0, "reason": "근거"}]}'
-    )
+    shape = ['"market_note": "한 줄 요약"']
+    if allow_sells:
+        shape.append('"sells": [{"ticker": "티커", "fraction": 1.0, "reason": "근거"}]')
+    if allow_buys:
+        shape.append('"buys": [{"ticker": "티커", "amount_krw": 0, "reason": "근거"}]')
+    lines.append("반드시 아래 JSON만 출력하라(설명·코드펜스 금지):\n{" + ", ".join(shape) + "}")
     return "\n".join(lines)
 
 
@@ -1570,8 +1610,20 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
         }
     account = paper_store.init_store(db_path, account_id, user_id=uid)
     targets = [scope]
+    # AI 매수/매도 모드 4분할(v2.18) — off면 아예 돌지 않고, buy_only/sell_only는 한 방향만 한다.
+    mode = paper_store.normalize_auto_mode(account.get("auto_mode"), account.get("auto_enabled"))
+    allow_buys = mode in ("both", "buy_only")
+    allow_sells = mode in ("both", "sell_only")
 
     today = paper_store.kst_today_str()
+    if mode == "off":
+        return {
+            "ok": True, "skipped": "ai_off", "market": scope, "markets": targets,
+            "user_id": uid, "auto_mode": mode,
+            "message": (f"{account_label(scope)} 계좌의 AI 자동매매가 꺼져 있어(모드: 끄기) "
+                        "이번 실행을 건너뛰었습니다. 전략 설정에서 AI 모드를 바꿀 수 있습니다."),
+            "ran_at": paper_store._now(),
+        }
     if not force and (account.get(f"last_run_{scope.lower()}_date") or "") == today:
         return {
             "ok": True, "skipped": "already_ran_today", "market": scope, "markets": targets,
@@ -1603,9 +1655,9 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
     skipped: list[dict] = []
     notes: list[str] = []
 
-    # --- 1) 후보 수집(그 계좌의 시장만) ---
+    # --- 1) 후보 수집(그 계좌의 시장만) — 매도를 하지 않는 계좌(sell_only)는 후보가 필요 없다 ---
     candidates: dict[str, list[dict]] = {}
-    for market in targets:
+    for market in (targets if allow_buys else []):
         try:
             candidates[market] = candidate_fn(market, criteria) or []
         except Exception as exc:
@@ -1640,7 +1692,7 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
     # --- 2) 매도 판단: 규칙(손절·익절) 먼저 — 수수료·세금·환차를 반영한 순손익으로 본다 ---
     rule_sells: list[dict] = []
     ai_sells: list[dict] = []
-    for position in positions:
+    for position in (positions if allow_sells else []):
         view = view_by_ticker.get(position["ticker"])
         if not view or view["current_price"] <= 0:
             continue
@@ -1672,13 +1724,14 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
     decision = None
     has_candidates = any(candidates.get(market) for market in targets)
     if ai_call is not None and (has_candidates or positions):
-        prompt = build_prompt(account, targets, cash, total_value,
+        prompt = build_prompt(account, targets if allow_buys else [], cash, total_value,
                               list(view_by_ticker.values()), candidates, fx,
-                              recent_sells=recent_sells, candles=candles)
+                              recent_sells=recent_sells, candles=candles,
+                              allow_buys=allow_buys, allow_sells=allow_sells)
         decision, ai_source = _ai_decide(prompt, ai_call)
         if decision:
             notes.append(str(decision.get("market_note") or "")[:300])
-            for item in decision.get("sells") or []:
+            for item in decision.get("sells") or [] if allow_sells else []:
                 if isinstance(item, dict) and item.get("ticker"):
                     ai_sells.append(item)
 
@@ -1699,7 +1752,7 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
         data["source"] = item_source
         sell_plan[symbol] = data
 
-    for symbol, item in sell_plan.items():
+    for symbol, item in (sell_plan.items() if allow_sells else []):
         position = held[symbol]
         view = view_by_ticker.get(symbol) or {}
         price = _num(view.get("current_price")) or 0.0
@@ -1734,8 +1787,11 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
     # 정량 폴백은 AI 미설정·호출 예외·JSON 파싱 실패로 decision이 None일 때만 쓴다.
     # (예전에는 빈 buys가 else로 빠져 정량 상위 종목을 무조건 사 버렸다 — 의도한 관망이 무시됐다.)
     buy_plan: list[dict] = []
-    ai_buys = [item for item in (decision or {}).get("buys") or [] if isinstance(item, dict)]
-    if decision is not None and not ai_buys:
+    ai_buys = ([item for item in (decision or {}).get("buys") or [] if isinstance(item, dict)]
+               if allow_buys else [])
+    if not allow_buys:
+        pass  # 매도만 하는 계좌 — 매수 판단 자체를 하지 않는다(후보 수집도 생략했다)
+    elif decision is not None and not ai_buys:
         # market_note는 3)단계에서 이미 notes에 들어갔으므로 여기서는 스킵 사실만 덧붙인다.
         notes.append("AI가 매수를 건너뛰었습니다(관망·현금 보유) — 정량 폴백으로 사지 않습니다.")
     if ai_buys:
@@ -1759,7 +1815,7 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
             buy_plan.append({"ticker": symbol, "amount_krw": amount,
                              "reason": str(item.get("reason") or "AI 판단 매수")[:300],
                              "row": row, "source": ai_source})
-    elif decision is None:
+    elif allow_buys and decision is None:
         combined = [row for market in targets for row in candidates.get(market) or []]
         held_now = {p["ticker"] for p in paper_store.list_positions(db_path, account_id)}
         # 재진입 제한으로 뺸 종목은 이유를 남긴다(조용히 사라지면 화면에서 왜 안 샀는지 알 수 없다).
@@ -1824,6 +1880,13 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
             logger.warning("체결 푸시 생략(%s: %s)", type(exc).__name__, str(exc)[:200])
             push = {"sent": 0, "failed": 0, "error": "push_failed"}
 
+    # --- 6.5-1) 관망 판단 — AI가 정상 응답을 줬는데도 아무것도 사고팔지 않았을 때만 True.
+    # (모드가 꺼졌거나·오늘 이미 돌았거나·실계좌 모드처럼 **판단 자체가 없던** 실행은 False다.)
+    ai_note = " ".join(str((decision or {}).get("market_note") or "").split()).strip()
+    hold = bool(decision is not None and not sells and not buys)
+    hold_reason = (ai_note or " ".join(next((note for note in notes if str(note).strip()), "").split())
+                   ).strip()
+
     # --- 7) 스냅샷·실행 기록(그 계좌만) ---
     final_positions = paper_store.list_positions(db_path, account_id)
     final_views = _position_views(final_positions, price_fn, fx_rate)
@@ -1846,6 +1909,12 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
         "account": {"id": account_id, "market": scope, "label": account_label(scope)},
         "markets": targets,
         "strategy": strategy,
+        "auto_mode": mode,
+        "auto_mode_label": paper_store.AUTO_MODE_LABELS.get(mode, mode),
+        # AI가 실제로 보고도 사고팔지 않은 경우(관망) — 자동 실행이 이 값으로 관망 푸시를 보낸다.
+        "ai_note": ai_note,
+        "hold": hold,
+        "hold_reason": hold_reason,
         "ai_source": ai_source,
         "fx": fx,
         "fee_policy": fee_policy(),
@@ -1902,6 +1971,56 @@ def invalidate_status_cache(db_path: str | None = None) -> None:
             for key in [k for k in _STATUS_CACHE if k == db_path or k.startswith(prefix)]:
                 _STATUS_CACHE.pop(key, None)
             _RANK_CACHE.pop(str(db_path), None)
+
+
+def _patch_cached_account(db_path: str | None, user_id: int | None, account: dict) -> bool:
+    """설정 변경을 **캐시된 평가**에 바로 반영한다 — 시세·환율을 다시 받지 않고 응답하려고.
+
+    v2.18: `POST /api/paper/configure`가 0.1~0.2초에 끝나야 한다. 설정만 바뀠 경우(초기화 아님)에는
+    상태 캐시를 버리지 않고 계좌 값(시드·현금·전략·AI 모드·규칙)만 갈아 끼우고 TTL을 새로 준다.
+    캐시가 없으면 False → 호출부가 평소대로 캐시를 비고 다음 조회에서 새로 만든다.
+    """
+    try:
+        aid = int((account or {}).get("id") or 0)
+    except (TypeError, ValueError):
+        return False
+    if not aid:
+        return False
+    key = _cache_key(db_path, user_id)
+    with _STATUS_LOCK:
+        item = _STATUS_CACHE.get(key)
+        if not item:
+            return False
+        snapshot = item.get("snapshot") or {}
+        accounts = snapshot.get("accounts") or {}
+        if aid not in accounts:
+            return False
+        merged = dict(accounts[aid])
+        for field in ("initial_cash_krw", "cash_krw", "strategy", "custom_prompt",
+                      "auto_mode", "auto_mode_label", "auto_enabled", "buy_prompt",
+                      "sell_prompt", "user_id", "market_scope", "updated_at",
+                      "last_run_date", "last_run_us_date", "last_run_kr_date"):
+            if field in account:
+                merged[field] = account[field]
+        accounts[aid] = merged
+        scope = merged.get("market_scope")
+        row = (snapshot.get("rows") or {}).get(scope)
+        view = (snapshot.get("views") or {}).get(aid) or {}
+        if isinstance(row, dict):
+            summary = _summary(merged, float(merged.get("cash_krw") or 0.0),
+                               float(view.get("stock_value_krw") or 0.0))
+            row.update({**summary,
+                        "account_id": aid,
+                        "market": scope,
+                        "label": account_label(scope),
+                        "strategy": merged.get("strategy"),
+                        "strategy_label": paper_store.STRATEGY_LABELS.get(
+                            merged.get("strategy"), merged.get("strategy")),
+                        "auto_enabled": merged.get("auto_enabled"),
+                        "auto_mode": merged.get("auto_mode"),
+                        "auto_mode_label": merged.get("auto_mode_label")})
+        item["ts"] = time.time()   # 방금 맞춤 값을 넣었으니 TTL을 새로 준다
+        return True
 
 
 def _timed_call(fn, *args) -> tuple[object, Exception | None, float]:
@@ -1981,6 +2100,7 @@ def _build_snapshot(db_path: str | None = None, price_fn=None, fx_fn=None,
             "strategy_label": paper_store.STRATEGY_LABELS.get(account["strategy"],
                                                               account["strategy"]),
             "auto_enabled": account["auto_enabled"],
+            "auto_mode": account.get("auto_mode") or paper_store.DEFAULT_AUTO_MODE,
             "last_run_date": account.get(f"last_run_{mkt.lower()}_date"),
         }
 
@@ -2154,7 +2274,8 @@ def start_status_warm(delay: float | None = None, interval: float | None = None)
 def status(db_path: str | None = None, price_fn=None, fx_fn=None,
            limit_trades: int = 40, limit_equity: int = 180, market: str | None = None,
            use_cache: bool | None = None, user_id: int | None = None,
-           include_broker: bool | None = None, include_custom_prompt: bool = True) -> dict:
+           include_broker: bool | None = None, include_custom_prompt: bool = True,
+           refresh: bool = False) -> dict:
     """한 계좌의 상세(보유·체결·수익률) + **그 유저의 두 계좌를 나란히 비교하는 요약**.
 
     반환: `market`이 지정한 계좌(기본 미국)의 `account`·`positions`·`trades`·`equity_history`와
@@ -2170,6 +2291,14 @@ def status(db_path: str | None = None, price_fn=None, fx_fn=None,
     user = paper_auth.get_user(uid, db_path) or {
         "id": uid, "nickname": "", "is_admin": uid == paper_store.DEFAULT_USER_ID}
     account_id = paper_store.account_id_for(uid, scope, db_path)
+    if refresh:
+        # 🔄 현재가 새로고침 — 실시간 시세 캐시(12초)까지 비우고 이번 요청에서 새로 받는다.
+        try:
+            realtime_quotes.clear_cache()
+        except Exception as exc:  # 시세 계층 정리 실패는 치명적이지 않다
+            logger.warning("현재가 새로고침용 시세 캐시 정리 실패: %s: %s",
+                           type(exc).__name__, str(exc)[:120])
+        use_cache = False
     if use_cache is None:
         use_cache = _status_cache_enabled() and price_fn is None and fx_fn is None
     snapshot, cache_hit, cache_age = _snapshot(
@@ -2206,6 +2335,13 @@ def status(db_path: str | None = None, price_fn=None, fx_fn=None,
                                                               account["strategy"]),
             # 맞춤 AI 전략은 본인(또는 관리자가 보는 대상)에게만 — 공개 응답에는 넣지 않는다.
             "custom_prompt": (account.get("custom_prompt") or "") if include_custom_prompt else None,
+            # AI 매수/매도 모드 4분할 + 매수·매도 규칙 2칸(v2.18). 규칙 원문도 본인·관리자에게만.
+            "auto_mode": account.get("auto_mode") or paper_store.DEFAULT_AUTO_MODE,
+            "auto_mode_label": paper_store.AUTO_MODE_LABELS.get(
+                account.get("auto_mode") or paper_store.DEFAULT_AUTO_MODE,
+                account.get("auto_mode") or paper_store.DEFAULT_AUTO_MODE),
+            "buy_prompt": (account.get("buy_prompt") or "") if include_custom_prompt else None,
+            "sell_prompt": (account.get("sell_prompt") or "") if include_custom_prompt else None,
             "auto_enabled": account["auto_enabled"],
             "last_run_date": account.get("last_run_date"),
             "last_run_us_date": account.get("last_run_us_date"),
@@ -2268,13 +2404,18 @@ def next_auto_info(account: dict, now: datetime | None = None) -> dict:
 
 def configure(account: str | None = None, initial_cash_krw=None, markets=None, strategy=None,
               auto_enabled=None, reset: bool = False, db_path: str | None = None,
-              user_id: int | None = None, custom_prompt=None) -> dict:
-    """한 계좌(미국/한국)의 시드머니·전략·자동 실행·맞춤 AI 전략 설정. `reset=True`면 그 계좌만 초기화한다.
+              user_id: int | None = None, custom_prompt=None,
+              auto_mode=None, buy_prompt=None, sell_prompt=None) -> dict:
+    """한 계좌(미국/한국)의 시드머니·전략·AI 모드·매수/매도 규칙 설정. `reset=True`면 그 계좌만 초기화한다.
 
-    검증: 시드머니 10만~10억 원, 전략 4종, 맞춤 전략은 공백 정리 후 1,500자 이하.
+    검증: 시드머니 10만~10억 원, 전략 4종, AI 모드 4분할, 맞춤 전략 1,500자·매수/매도 규칙 각 1,000자.
     `reset=False`에서 시드머니를 줄이면 현금에서 차감한다. 보유 종목에 이미 들어간 돈은
     건드리지 않으므로, 현금보다 큰 폭으로 줄이면 400(`cash_below_zero`)으로 거절한다.
-    `custom_prompt`는 그 계좌의 AI 매매 지침(친구끼리 전략 대결)이다 — 비우면 끈다.
+    `custom_prompt`는 그 계좌의 AI 매매 지침(친구끼리 전략 대결)이고, `buy_prompt`/`sell_prompt`는
+    그중 **매수 판단·매도 판단에만** 붙는 규칙 두 칸이다 — 비우면 끄고, 원문은 본인·관리자만 본다.
+
+    `auto_mode`는 `both`(매수·매도) | `buy_only` | `sell_only` | `off`이고, `auto_enabled`는
+    예전 클라이언트용 하위 호환이다(True→`both`, False→`off`).
 
     `market`: 설정할 계좌(`US`/`KR`). `markets`는 예전 클라이언트가 보내는 값을 받아만 두고
     무시한다 — 계좌의 시장은 계좌가 정한다(미국 계좌는 미국 종목만 산다).
@@ -2305,6 +2446,26 @@ def configure(account: str | None = None, initial_cash_krw=None, markets=None, s
         if len(custom_value) > paper_store.MAX_CUSTOM_PROMPT:
             raise ValueError("custom_prompt_too_long")
 
+    # AI 모드 4분할 — 지정하지 않으면 예전 `auto_enabled`(True→both, False→off)를 따른다.
+    mode_value = None
+    if auto_mode is not None:
+        token = str(auto_mode).strip().lower()
+        if token not in paper_store.AUTO_MODES:
+            raise ValueError("auto_mode_invalid")
+        mode_value = token
+    elif auto_enabled is not None:
+        mode_value = "both" if auto_enabled else "off"
+
+    # 매수·매도 규칙 두 칸(각 1,000자) — 빈 문자열은 '규칙 없음'(끄기).
+    rules: dict[str, str] = {}
+    for field, value in (("buy_prompt", buy_prompt), ("sell_prompt", sell_prompt)):
+        if value is None:
+            continue
+        cleaned = " ".join(str(value).split()).strip()
+        if len(cleaned) > paper_store.MAX_AI_RULE_PROMPT:
+            raise ValueError(f"{field}_too_long")
+        rules[field] = cleaned
+
     if reset:
         # 초기화는 매매 실행과 겹치면 안 된다. 겹치면 리셋이 끼어든 뒤 진행 중이던 실행이
         # 포지션·체결·스냅샷을 다시 써서 "현금만 초기값인" 반쪽 계좌가 남는다(F5).
@@ -2316,10 +2477,14 @@ def configure(account: str | None = None, initial_cash_krw=None, markets=None, s
             patch: dict = {}
             if strategy_value:
                 patch["strategy"] = strategy_value
-            if auto_enabled is not None:
+            if mode_value:
+                patch["auto_mode"] = mode_value
+                patch["auto_enabled"] = 0 if mode_value == "off" else 1
+            elif auto_enabled is not None:
                 patch["auto_enabled"] = 1 if auto_enabled else 0
             if custom_value is not None:
                 patch["custom_prompt"] = custom_value
+            patch.update(rules)
             if patch:
                 updated = paper_store.update_account(patch, db_path, account_id)
             invalidate_status_cache(db_path)  # 초기화 직후 탭은 초기 상태를 보여야 한다
@@ -2337,13 +2502,22 @@ def configure(account: str | None = None, initial_cash_krw=None, markets=None, s
         patch["cash_krw"] = round(new_cash, 2)
     if strategy_value:
         patch["strategy"] = strategy_value
-    if auto_enabled is not None:
+    if mode_value:
+        patch["auto_mode"] = mode_value
+        patch["auto_enabled"] = 0 if mode_value == "off" else 1
+    elif auto_enabled is not None:
         patch["auto_enabled"] = 1 if auto_enabled else 0
     if custom_value is not None:
         patch["custom_prompt"] = custom_value
+    patch.update(rules)
     updated = paper_store.update_account(patch, db_path, account_id) if patch else current
-    invalidate_status_cache(db_path)  # 설정 변경(시드·전략·자동 실행)도 즉시 반영
-    return {"ok": True, "reset": False, "market": scope, "account": updated}
+    # 단순 설정 변경은 **캐시된 평가를 그대로 쓰고 계좌 값만 갈아 끼운다** — 실시간 시세 재조회·
+    # 랠킹 재계산을 하지 않아 0.1~0.2초에 응답한다(v2.18). 캐시가 없으면 평소대로 비운다.
+    quick = _patch_cached_account(db_path, uid, updated)
+    if not quick:
+        invalidate_status_cache(db_path)
+    return {"ok": True, "reset": False, "market": scope, "account": updated,
+            "quick": quick, "auto_mode": updated.get("auto_mode")}
 
 
 # --- 자동 실행 ---------------------------------------------------------------
@@ -2435,7 +2609,24 @@ def _failure_key(user_id: int, market: str, today: str | None = None) -> tuple:
     return (f"u{int(user_id)}", market, day)
 
 
-def _auto_tick(ai_call=None, now: datetime | None = None) -> dict | None:
+def _is_hold_run(result: dict | None) -> bool:
+    """자동 실행 결과가 **진짜 관망 판단**인가 — 아니면 관망 푸시를 보내지 않는다.
+
+    - `off`·오늘 이미 실행·실계좌 모드처럼 `skipped`로 끝난 실행은 판단이 없었다 → False
+    - AI 응답이 없어 정량 폴백이 아무것도 못 산 경우도 `hold`가 False다(그건 판단이 아니라 실패)
+    """
+    if not isinstance(result, dict) or not result.get("ok"):
+        return False
+    if result.get("skipped"):
+        return False
+    if str(result.get("auto_mode") or "").strip().lower() == "off":
+        return False
+    if result.get("sells") or result.get("buys"):
+        return False
+    return bool(result.get("hold"))
+
+
+def _auto_tick(ai_call=None, now: datetime | None = None, hold_fn=None) -> dict | None:
     """하루 1회씩 밀린 계좌를 **순서대로** 실행한다.
 
     같은 실행 안에서 같은 `(시장, 전략)`의 스크리너 후보는 한 번만 수집해 모든 유저가 나눠 쓴다
@@ -2470,6 +2661,16 @@ def _auto_tick(ai_call=None, now: datetime | None = None) -> dict | None:
             result = run(market=market, force=False, trigger="auto", ai_call=ai_call,
                          candidate_fn=memo_candidates, user_id=uid)
             results.append(result)
+            # 🤖 관망 알림 — AI가 시장을 보고도 사고팔지 않았을 때만, 짧은 사유와 함께 1건 보낸다.
+            if _is_hold_run(result):
+                notify = hold_fn or fcm.notify_hold
+                try:
+                    result["push_hold"] = notify(
+                        market=result.get("market") or market,
+                        reason=result.get("hold_reason") or "", user_id=uid)
+                except Exception as exc:  # 알림 실패가 매매·기록을 막지 않는다
+                    logger.warning("관망 푸시 생략(%s: %s)", type(exc).__name__, str(exc)[:200])
+                    result["push_hold"] = {"sent": 0, "failed": 0, "error": "push_failed"}
             AUTO_STATE["last_run"] = {"user_id": uid, "market": market,
                                       "label": account_label(market),
                                       "at": paper_store._now(),
@@ -2536,7 +2737,27 @@ def auto_status() -> dict:
     }
 
 
-def leaderboard(db_path: str | None = None, price_fn=None, fx_fn=None) -> dict:
+def merged_ai_mode(modes) -> str:
+    """두 계좌의 AI 모드를 랭킹 배지 하나로 줄인다(`both`/`buy_only`/`sell_only`/`off`).
+
+    둘 다 끄면 `off`, 남은 계좌가 모두 같은 한 방향이면 그 방향, 섞여 있으면 `both`(매수·매도 둘 다).
+    """
+    values = [str(mode or "").strip().lower() for mode in modes or []
+              if str(mode or "").strip().lower() in paper_store.AUTO_MODES]
+    if not values:
+        return paper_store.DEFAULT_AUTO_MODE
+    active = [mode for mode in values if mode != "off"]
+    if not active:
+        return "off"
+    if all(mode == "buy_only" for mode in active):
+        return "buy_only"
+    if all(mode == "sell_only" for mode in active):
+        return "sell_only"
+    return "both"
+
+
+def leaderboard(db_path: str | None = None, price_fn=None, fx_fn=None,
+                fresh: bool = False) -> dict:
     """지인 수익률 랭킹 — 모든 유저의 미국·한국 계좌를 한 번에 평가해 합산 수익률 순으로 돌려준다.
 
     시세·환율은 **한 번만** 조회해 모든 유저의 보유 종목을 한꺼번에 평가한다(유저마다 부르면
@@ -2544,6 +2765,14 @@ def leaderboard(db_path: str | None = None, price_fn=None, fx_fn=None) -> dict:
     비밀값은 절대 넣지 않는다. `PAPER_RANK_TTL`(기본 30초) 동안 결과를 재사용한다.
     """
     cache_key = str(db_path or "default")
+    if fresh:
+        # 🔄 현재가 새로고침 — 랭킹 캐시와 실시간 시세 캐시를 비우고 지금 다시 평가한다.
+        _RANK_CACHE.pop(cache_key, None)
+        try:
+            realtime_quotes.clear_cache()
+        except Exception as exc:
+            logger.warning("랭킬 새로고침용 시세 캐시 정리 실패: %s: %s",
+                           type(exc).__name__, str(exc)[:120])
     if price_fn is None and fx_fn is None:
         cached = _RANK_CACHE.get(cache_key)
         if cached and time.time() - float(cached.get("ts") or 0.0) < RANK_TTL:
@@ -2589,21 +2818,28 @@ def leaderboard(db_path: str | None = None, price_fn=None, fx_fn=None) -> dict:
         total_value = 0.0
         total_initial = 0.0
         positions_count = 0
+        modes: list[str] = []
         for aid, account in (accounts.get(uid) or {}).items():
             mkt = account["market_scope"]
             view = _valuation(positions.get(aid, []), prices, sources, fx_rate)
             summary = _summary(account, account["cash_krw"], view["stock_value_krw"])
             per[mkt] = {**summary, "account_id": aid,
                         "label": account_label(mkt),
-                        "positions_count": len(positions.get(aid, []))}
+                        "positions_count": len(positions.get(aid, [])),
+                        "auto_enabled": account["auto_enabled"],
+                        "ai_mode": account.get("auto_mode") or paper_store.DEFAULT_AUTO_MODE}
             total_value += summary["total_value_krw"]
             total_initial += summary["initial_cash_krw"]
             positions_count += len(positions.get(aid, []))
+            modes.append(account.get("auto_mode") or paper_store.DEFAULT_AUTO_MODE)
         pnl = total_value - total_initial
         rows.append({
             "user_id": uid,
             "nickname": user.get("nickname") or "",
             "is_admin": bool(user.get("is_admin")),
+            # AI 모드 배지(v2.18) — 행에서는 두 계좌를 합쳐 한 값으로 보여 준다.
+            "ai_mode": merged_ai_mode(modes),
+            "ai_mode_label": paper_store.AUTO_MODE_LABELS.get(merged_ai_mode(modes)),
             "total_value_krw": round(total_value, 2),
             "total_pnl_krw": round(pnl, 2),
             "total_return_pct": (round(pnl / total_initial * 100, 2)
@@ -2630,6 +2866,106 @@ def leaderboard(db_path: str | None = None, price_fn=None, fx_fn=None) -> dict:
     if price_fn is None and fx_fn is None:
         _RANK_CACHE[cache_key] = {"ts": time.time(), "data": body}
     return body
+
+
+def leaderboard_profile(user_id: int, db_path: str | None = None, price_fn=None,
+                        fx_fn=None) -> dict | None:
+    """🏆 친구 계좌 관전 팝업 — 그 유저의 두 계좌 요약과 **보유 종목**만 공개한다.
+
+    공개 범위: 총자산·현금·수익률·AI 모드 + 보유 종목(종목명·티커·수량·수익률).
+    절대 넣지 않는 것: `buy_prompt`·`sell_prompt`·`custom_prompt` 원문, PIN·해시·세션 토큰.
+    없는 유저면 None(호출부가 404). 시세·환율은 한 번만 받아 두 계좌를 함께 평가한다.
+    """
+    uid = int(user_id)
+    user = paper_auth.get_user(uid, db_path)
+    if not user:
+        return None
+    try:
+        data = paper_store.snapshot(limit_trades=1, limit_equity=1, db_path=db_path, user_id=uid)
+    except ValueError:      # 계정이 지워졌거나 계좌를 만들 수 없는 상태
+        return None
+    accounts = data.get("accounts") or {}
+    if not accounts:
+        return None
+
+    tickers: list[str] = []
+    for aid in accounts:
+        for row in data["positions"][aid]:
+            if row["ticker"] not in tickers:
+                tickers.append(row["ticker"])
+
+    fx: object = None
+    prices: dict = {}
+    sources: dict = {}
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="paper-profile") as pool:
+        fx_future = pool.submit(_timed_call, fx_fn or get_usd_krw)
+        price_future = (pool.submit(_timed_call, price_fn or default_prices, tickers)
+                        if tickers else None)
+        fx, fx_error, _ = fx_future.result()
+        if fx_error is not None:
+            logger.warning("팔로우 프로필 환율 조회 실패: %s: %s",
+                           type(fx_error).__name__, str(fx_error)[:160])
+        if price_future is not None:
+            got, price_error, _ = price_future.result()
+            if isinstance(got, tuple) and len(got) == 2:
+                prices, sources = got[0] or {}, got[1] or {}
+            if price_error is not None:
+                logger.warning("팔로우 프로필 시세 조회 실패: %s: %s",
+                               type(price_error).__name__, str(price_error)[:160])
+    if not isinstance(fx, dict) or not _num(fx.get("rate")):
+        fx = {"rate": DEFAULT_USD_KRW, "source": "fixed_fallback"}
+    fx_rate = float(fx["rate"])
+
+    per: dict[str, dict] = {}
+    modes: list[str] = []
+    total_value = 0.0
+    total_initial = 0.0
+    holdings_count = 0
+    for aid, account in accounts.items():
+        mkt = account["market_scope"]
+        view = _valuation(data["positions"][aid], prices, sources, fx_rate)
+        summary = _summary(account, account["cash_krw"], view["stock_value_krw"])
+        holdings = [
+            {"ticker": row["ticker"], "name": row["name"], "market": row["market"],
+             "currency": row["currency"], "shares": row["shares"],
+             "avg_price": row["avg_price"], "current_price": row["current_price"],
+             "market_value_krw": row["market_value_krw"], "pnl_krw": row["pnl_krw"],
+             "pnl_pct": row["pnl_pct"], "net_pnl_pct": row["net_pnl_pct"]}
+            for row in view["positions"]
+        ]
+        mode = account.get("auto_mode") or paper_store.DEFAULT_AUTO_MODE
+        per[mkt] = {
+            **summary,
+            "account_id": aid,
+            "market": mkt,
+            "label": account_label(mkt),
+            "positions_count": len(holdings),
+            "ai_mode": mode,
+            "ai_mode_label": paper_store.AUTO_MODE_LABELS.get(mode, mode),
+            "holdings": holdings,
+        }
+        modes.append(mode)
+        total_value += summary["total_value_krw"]
+        total_initial += summary["initial_cash_krw"]
+        holdings_count += len(holdings)
+    merged = merged_ai_mode(modes)
+    pnl = total_value - total_initial
+    return {
+        "ok": True,
+        "user_id": uid,
+        "nickname": str(user.get("nickname") or ""),
+        "ai_mode": merged,
+        "ai_mode_label": paper_store.AUTO_MODE_LABELS.get(merged, merged),
+        "total_value_krw": round(total_value, 2),
+        "total_pnl_krw": round(pnl, 2),
+        "total_return_pct": (round(pnl / total_initial * 100, 2) if total_initial > 0 else None),
+        "positions_count": holdings_count,
+        "us": per.get("US"),
+        "kr": per.get("KR"),
+        "fx_rate": round(fx_rate, 2),
+        "fx_source": fx.get("source"),
+        "as_of": paper_store._now(),
+    }
 
 
 def clear_caches() -> None:

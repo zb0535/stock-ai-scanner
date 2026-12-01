@@ -72,8 +72,20 @@ DEFAULT_MARKETS = "US"
 
 STRATEGIES = ("momentum", "value", "oversold", "balanced")
 DEFAULT_STRATEGY = "balanced"
+# AI 매수/매도 모드 4분할(v2.18) — 둘 다 / 매수만 / 매도만 / 끄기.
+# `auto_mode == "off"`는 예전 `auto_enabled == False`와 같은 뜻이고, 나머지 셋은 자동 실행이 켜진 상태다.
+AUTO_MODES = ("both", "buy_only", "sell_only", "off")
+DEFAULT_AUTO_MODE = "both"
+AUTO_MODE_LABELS = {
+    "both": "AI 전체(매수·매도)",
+    "buy_only": "매수만",
+    "sell_only": "매도만",
+    "off": "끄기",
+}
 # 계좌별 맞춤 AI 전략(custom_prompt) 최대 길이 — 차트 전략을 길게 적을 수 있게 1,500자.
 MAX_CUSTOM_PROMPT = int(os.environ.get("PAPER_MAX_CUSTOM_PROMPT", "1500"))
+# 매수 규칙·매도 규칙(buy_prompt·sell_prompt)은 한 칸씩 짧게 쓴다 — 각 1,000자.
+MAX_AI_RULE_PROMPT = int(os.environ.get("PAPER_MAX_AI_RULE_PROMPT", "1000"))
 STRATEGY_LABELS = {
     "momentum": "모멘텀(상승 추세)",
     "value": "가치(저PER)",
@@ -91,6 +103,9 @@ CREATE TABLE IF NOT EXISTS {TABLE_ACCOUNT} (
     markets          TEXT    NOT NULL DEFAULT 'US',
     strategy         TEXT    NOT NULL DEFAULT 'balanced',
     custom_prompt    TEXT    NOT NULL DEFAULT '',
+    auto_mode        TEXT    NOT NULL DEFAULT 'both',
+    buy_prompt       TEXT    NOT NULL DEFAULT '',
+    sell_prompt      TEXT    NOT NULL DEFAULT '',
     auto_enabled     INTEGER NOT NULL DEFAULT 1,
     last_run_date    TEXT,
     last_run_us_date TEXT,
@@ -176,6 +191,9 @@ CREATE TABLE IF NOT EXISTS {TABLE_ACCOUNT} (
     markets          TEXT    NOT NULL DEFAULT 'US',
     strategy         TEXT    NOT NULL DEFAULT 'balanced',
     custom_prompt    TEXT    NOT NULL DEFAULT '',
+    auto_mode        TEXT    NOT NULL DEFAULT 'both',
+    buy_prompt       TEXT    NOT NULL DEFAULT '',
+    sell_prompt      TEXT    NOT NULL DEFAULT '',
     auto_enabled     INTEGER NOT NULL DEFAULT 1,
     last_run_date    TEXT,
     last_run_us_date TEXT,
@@ -330,6 +348,19 @@ def _ensure_pg_schema(conn, key: str) -> None:
         # 계좌별 맞춤 AI 전략(친구끼리 전략 대결) — 기존 계좌는 빈 문자열.
         conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN IF NOT EXISTS custom_prompt "
                      "TEXT NOT NULL DEFAULT ''")
+        # AI 매수/매도 모드 4분할 + 매수·매도 규칙 2칸(v2.18) — 기존 계좌는 'both'·빈 규칙.
+        conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN IF NOT EXISTS auto_mode "
+                     "TEXT NOT NULL DEFAULT 'both'")
+        conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN IF NOT EXISTS buy_prompt "
+                     "TEXT NOT NULL DEFAULT ''")
+        conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN IF NOT EXISTS sell_prompt "
+                     "TEXT NOT NULL DEFAULT ''")
+        # 예전에 자동 실행을 꺼 둔 계좌(auto_enabled=0)는 새 컬럼 기본값('both')이 아니라 'off'다.
+        conn.execute(f"UPDATE {TABLE_ACCOUNT} SET auto_mode = 'off'"
+                     " WHERE auto_enabled = 0 AND auto_mode = 'both'")
+        conn.execute(f"UPDATE {TABLE_ACCOUNT} SET auto_enabled = 0 WHERE auto_mode = 'off'")
+        conn.execute(f"UPDATE {TABLE_ACCOUNT} SET auto_enabled = 1"
+                     " WHERE auto_mode IN ('both', 'buy_only', 'sell_only') AND auto_enabled = 0")
         # 닉네임·PIN 멀티 유저 — 기존 계좌·기기 토큰은 모두 기본 관리자(user 1) 소유로 둔다.
         conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN IF NOT EXISTS user_id "
                      "INTEGER NOT NULL DEFAULT 1")
@@ -411,6 +442,17 @@ def _ensure_sqlite_schema(conn, key: str) -> None:
         # 5) 계좌별 맞춤 AI 전략 — 기존 계좌는 빈 문자열(기본 동작 그대로).
         if "custom_prompt" not in _sqlite_columns(conn, TABLE_ACCOUNT):
             conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN custom_prompt TEXT NOT NULL DEFAULT ''")
+        # 6) AI 매수/매도 모드 4분할 + 매수·매도 규칙 2칸(v2.18).
+        if "auto_mode" not in _sqlite_columns(conn, TABLE_ACCOUNT):
+            conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN auto_mode TEXT NOT NULL DEFAULT 'both'")
+            # 새 컬럼 기본값('both')이 예전에 꺼 둔 계좌를 켜 버리지 않게 auto_enabled를 따라간다.
+            conn.execute(f"UPDATE {TABLE_ACCOUNT} SET auto_mode = 'off' WHERE auto_enabled = 0")
+        if "buy_prompt" not in _sqlite_columns(conn, TABLE_ACCOUNT):
+            conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN buy_prompt TEXT NOT NULL DEFAULT ''")
+        if "sell_prompt" not in _sqlite_columns(conn, TABLE_ACCOUNT):
+            conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN sell_prompt TEXT NOT NULL DEFAULT ''")
+        conn.execute(f"UPDATE {TABLE_ACCOUNT} SET auto_mode = 'off'"
+                     " WHERE auto_enabled = 0 AND auto_mode = 'both'")
         conn.execute(f"UPDATE {TABLE_ACCOUNT}"
                      " SET market_scope = CASE WHEN id = 2 THEN 'KR' ELSE 'US' END"
                      " WHERE market_scope IS NULL OR market_scope = ''")
@@ -614,6 +656,9 @@ def _default_account(account_id: int = ACCOUNT_US, seed: float | None = None,
         "markets": scope,
         "strategy": DEFAULT_STRATEGY,
         "custom_prompt": "",
+        "auto_mode": DEFAULT_AUTO_MODE,
+        "buy_prompt": "",
+        "sell_prompt": "",
         "auto_enabled": 1,
         "last_run_date": None,
         "last_run_us_date": None,
@@ -639,12 +684,15 @@ def get_account(account_id: Any = ACCOUNT_US, db_path: str | None = None,
         if _row(cur) is None:
             conn.execute(
                 _sql(f"INSERT INTO {TABLE_ACCOUNT} (id, user_id, market_scope, initial_cash_krw,"
-                     " cash_krw, markets, strategy, custom_prompt, auto_enabled, last_run_date,"
-                     " last_run_us_date, last_run_kr_date, created_at, updated_at)"
-                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", backend),
+                     " cash_krw, markets, strategy, custom_prompt, auto_mode, buy_prompt,"
+                     " sell_prompt, auto_enabled, last_run_date, last_run_us_date,"
+                     " last_run_kr_date, created_at, updated_at)"
+                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", backend),
                 (aid, account["user_id"], account["market_scope"], account["initial_cash_krw"],
                  account["cash_krw"], account["markets"], account["strategy"],
-                 account.get("custom_prompt") or "", account["auto_enabled"], None, None, None,
+                 account.get("custom_prompt") or "", account.get("auto_mode") or DEFAULT_AUTO_MODE,
+                 account.get("buy_prompt") or "", account.get("sell_prompt") or "",
+                 account["auto_enabled"], None, None, None,
                  account["created_at"], account["updated_at"]),
             )
         cur = conn.execute(_sql(f"SELECT * FROM {TABLE_ACCOUNT} WHERE id = ?", backend), (aid,))
@@ -670,8 +718,34 @@ def _normalize_account(row: dict) -> dict:
     if out["strategy"] not in STRATEGIES:
         out["strategy"] = DEFAULT_STRATEGY
     out["custom_prompt"] = str(out.get("custom_prompt") or "")[:MAX_CUSTOM_PROMPT]
-    out["auto_enabled"] = bool(out.get("auto_enabled", 1))
+    # AI 매수/매도 모드 — auto_mode가 진실이고, auto_enabled는 하위 호환이 된다('off' ↔ False).
+    mode = normalize_auto_mode(out.get("auto_mode"), out.get("auto_enabled"))
+    out["auto_mode"] = mode
+    out["auto_mode_label"] = AUTO_MODE_LABELS[mode]
+    out["auto_enabled"] = mode != "off"
+    out["buy_prompt"] = clean_prompt(out.get("buy_prompt"))
+    out["sell_prompt"] = clean_prompt(out.get("sell_prompt"))
     return out
+
+
+def normalize_auto_mode(value: Any = None, auto_enabled: Any = None) -> str:
+    """AI 모드 4분할 정규화 — 모르는 값은 `auto_enabled`(있으면) 또는 'both'로 돌아간다.
+
+    v2.17 이하 계좌(`auto_mode` 컬럼이 없거나 비었던 행)는 `auto_enabled`만 보고 정해진다:
+    켜져 있었으면 'both'(예전과 같은 매수·매도 둘 다), 꺼져 있었으면 'off'.
+    """
+    token = str(value or "").strip().lower()
+    if token in AUTO_MODES:
+        return token
+    if auto_enabled is not None:
+        return "both" if bool(auto_enabled) else "off"
+    return DEFAULT_AUTO_MODE
+
+
+def clean_prompt(value: Any, limit: int | None = None) -> str:
+    """매수·매도 규칙 한 칸 — 줄바꿈·연속 공백을 정리해 한 줄로 만들고 길이를 제한한다."""
+    text = " ".join(str(value or "").split()).strip()
+    return text[:int(limit or MAX_AI_RULE_PROMPT)]
 
 
 def update_account(fields: dict, db_path: str | None = None,
@@ -680,11 +754,23 @@ def update_account(fields: dict, db_path: str | None = None,
     aid = normalize_account_id(account_id)
     get_account(aid, db_path)  # 행이 없으면 기본값으로 만들어 둔다(UPDATE 0건 방지)
     allowed = {"initial_cash_krw", "cash_krw", "markets", "strategy", "custom_prompt",
+               "auto_mode", "buy_prompt", "sell_prompt",
                "auto_enabled", "last_run_date", "last_run_us_date", "last_run_kr_date"}
     payload = {k: v for k, v in (fields or {}).items() if k in allowed}
     if not payload:
         return get_account(aid, db_path)
     payload.pop("markets", None)  # 계좌의 시장은 계좌 id가 정한다
+    # AI 모드는 `auto_mode`가 진실이다 — 한쪽만 온 쓰기를 서로 맞춘다(하위 호환).
+    if "auto_mode" in payload:
+        mode = normalize_auto_mode(payload["auto_mode"])
+        payload["auto_mode"] = mode
+        payload["auto_enabled"] = 0 if mode == "off" else 1
+    elif "auto_enabled" in payload:
+        payload["auto_mode"] = "both" if bool(payload["auto_enabled"]) else "off"
+        payload["auto_enabled"] = 1 if bool(payload["auto_enabled"]) else 0
+    for field in ("buy_prompt", "sell_prompt"):
+        if field in payload:
+            payload[field] = clean_prompt(payload[field])
     payload["updated_at"] = _now()
     assignments = ", ".join(f"{name} = ?" for name in payload)
     with _connection(db_path, write=True) as (conn, backend):
@@ -1326,7 +1412,8 @@ def _ensure_accounts(conn, backend: str, user_id: int | None = None) -> dict[int
     """
     uid = int(user_id or DEFAULT_USER_ID)
     columns = ("id", "user_id", "market_scope", "initial_cash_krw", "cash_krw", "markets",
-               "strategy", "custom_prompt", "auto_enabled", "last_run_date", "last_run_us_date",
+               "strategy", "custom_prompt", "auto_mode", "buy_prompt", "sell_prompt",
+               "auto_enabled", "last_run_date", "last_run_us_date",
                "last_run_kr_date", "created_at", "updated_at")
     if uid == DEFAULT_USER_ID:
         # 하위 호환: 예전 계좌 두 행을 그대로(user 1 소유로) 보장한다.

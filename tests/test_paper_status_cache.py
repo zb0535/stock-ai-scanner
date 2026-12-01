@@ -324,13 +324,26 @@ class CacheTests(StatusCase):
 
 
 class InvalidationTests(StatusCase):
-    def test_configure_invalidates_status_cache(self):
+    def test_configure_patches_status_cache_without_rebuild(self):
+        """설정 변경은 상태 캐시를 버리지 않고 계좌 값만 갈아 끼운다(v2.18 — 0.1~0.2초 응답).
+
+        캐시를 지우면 다음 조회가 시세·환율을 다시 받아 몇 초가 걸린다. 설정만 바뀌었으므로
+        이미 평가한 보유·수익률은 그대로 두고 시드·현금·전략·AI 모드만 바로 반영한다.
+        """
         paper_trading.status(db_path=self.db_path)
         self.assertIsNotNone(paper_trading._cached_snapshot(self.db_path))
-        paper_trading.configure(account="KR", initial_cash_krw=2_000_000, db_path=self.db_path)
-        self.assertIsNone(paper_trading._cached_snapshot(self.db_path))
-        body = paper_trading.status(db_path=self.db_path, market="KR")
+        with patch.object(paper_trading, "_build_snapshot",
+                          side_effect=AssertionError("설정 변경은 재계산하면 안 된다")):
+            out = paper_trading.configure(account="KR", initial_cash_krw=2_000_000,
+                                          db_path=self.db_path)
+            self.assertTrue(out["quick"])
+            body = paper_trading.status(db_path=self.db_path, market="KR")
+        cached = paper_trading._cached_snapshot(self.db_path)
+        self.assertIsNotNone(cached)
+        self.assertEqual(cached["snapshot"]["accounts"][2]["cash_krw"], 2_000_000)
+        self.assertEqual(cached["snapshot"]["rows"]["KR"]["total_value_krw"], 2_000_000)
         self.assertEqual(body["account"]["cash_krw"], 2_000_000)
+        self.assertEqual(body["account"]["initial_cash_krw"], 2_000_000)
 
     def test_reset_invalidates_status_cache(self):
         paper_store.add_position("AAPL", "US", "USD", 1.0, 100.0, 1300.0, 130_000.0, account_id=1)

@@ -1672,11 +1672,33 @@ def paper_leaderboard(request: Request, fresh: bool = False):
     """
     user = _paper_user(request)
     try:
-        body = paper_trading.leaderboard()
+        body = paper_trading.leaderboard(fresh=bool(fresh))
     except Exception as exc:
         logger.exception("모의투자 랭킹 계산 실패: %s", exc)
         raise HTTPException(status_code=503, detail="paper_storage_unavailable")
     body["me"] = user["id"]
+    return body
+
+
+@app.get("/api/paper/leaderboard/{user_id}/profile")
+def paper_leaderboard_profile(user_id: int, request: Request):
+    """🏆 랭킹 행 클릭 — 그 지인의 두 계좌 요약 + **보유 종목**만 공개한다.
+
+    공개: 총자산·현금·수익률·AI 모드 + 보유 종목(종목명·티커·수량·수익률).
+    비공개: `buy_prompt`·`sell_prompt`·`custom_prompt` 원문, PIN·세션 토큰 — 응답에 아예 없다.
+    로그인 토큰 필수(401), 없는 유저는 404(`user_not_found`).
+    """
+    _paper_user(request)   # 로그인 확인용 — 응답에 요청자 정보는 넣지 않는다
+    try:
+        body = paper_trading.leaderboard_profile(user_id)
+    except ValueError as exc:
+        raise _paper_value_error(exc) from exc
+    except Exception as exc:
+        logger.exception("모의투자 랭킹 프로필 실패(user %s): %s", user_id, exc)
+        raise HTTPException(status_code=503, detail="paper_storage_unavailable") from exc
+    if not body:
+        raise HTTPException(status_code=404, detail={
+            "code": "user_not_found", "message": "그 지인의 계좌를 찾지 못했어요."})
     return body
 
 
@@ -1687,6 +1709,8 @@ class PaperConfigureRequest(BaseModel):
     - `initial_cash_krw`: 원화 시드머니(10만~10억). `reset` 없이 바꾸면 현금에서 차감/추가된다.
     - `strategy`: momentum | value | oversold | balanced.
     - `auto_enabled`: 매일 1회 자동 매매(한국 계좌 15:40 · 미국 계좌 06:20 KST).
+    - `auto_mode`: AI 모드 4분할 — `both`(매수·매도) | `buy_only` | `sell_only` | `off`.
+    - `buy_prompt` / `sell_prompt`: 매수·매도 판단에만 붙는 규칙(각 1,000자, 비우면 끄기).
     - `reset`: true면 그 계좌의 보유·체결·스냅샷을 지우고 새 시드머니로 다시 시작.
     - `markets`: 예전 클라이언트가 보내는 값 — 받아만 두고 무시한다(계좌는 시장이 고정).
     """
@@ -1696,9 +1720,14 @@ class PaperConfigureRequest(BaseModel):
     markets: str | None = None
     strategy: str | None = None
     auto_enabled: bool | None = None
+    # AI 매수/매도 모드 4분할(v2.18) — "both" | "buy_only" | "sell_only" | "off". None이면 건드리지 않는다.
+    auto_mode: str | None = None
     reset: bool = False
     # 계좌별 맞춤 AI 전략(공백 정리 후 1,500자). 빈 문자열이면 끈다. None이면 건드리지 않는다.
     custom_prompt: str | None = None
+    # 매수·매도 규칙 2칸(각 1,000자) — 그 방향 판단에만 붙는다. 빈 문자열이면 끈다.
+    buy_prompt: str | None = None
+    sell_prompt: str | None = None
     # 관리자만 — 다른 지인의 계좌를 설정/조회할 때 그 유저 id(또는 account_id).
     user_id: int | None = None
     account_id: int | None = None
@@ -1719,13 +1748,15 @@ class PaperRunRequest(BaseModel):
 
 @app.get("/api/paper/status")
 def paper_status(request: Request, trades: int = 40, history: int = 180, market: str = "US",
-                 fresh: bool = False, user_id: int | None = None):
+                 fresh: bool = False, refresh: bool = False, user_id: int | None = None):
     """한 계좌의 요약·보유·체결·수익률 + 미국·한국 두 계좌 비교 요약(`accounts`).
 
     `X-Paper-User-Token`의 그 유저 두 계좌만 본다(토큰이 없으면 401).
     두 계좌 평가를 한 벌로 계산해 `PAPER_STATUS_TTL`(기본 25초) 동안 재사용한다 — 앱이
     미국↔한국 탭을 오가도 시세·DB를 다시 부르지 않아 바로 응답한다. `fresh=true`면 캐시를
-    건너뛰고 새로 계산한다(진단용). 매매·설정 직후엔 캐시가 자동으로 버려진다.
+    건너뛰고 새로 계산한다(진단용). `refresh=1`은 🔄 **현재가 새로고침** — 실시간 시세 캐시
+    (12초)까지 비우고 이번 요청에서 새 현재가를 받아 평가손익·랭킹을 다시 계산한다.
+    매매·설정 직후엔 캐시가 자동으로 버려진다(설정 변경은 캐시한 평가에 값만 바로 반영).
     """
     user = _paper_user(request)
     # 다른 지인의 계좌를 지정하면 관리자만(본인·관리자일 때만 맞춤 전략 원문을 함께 준다).
@@ -1734,7 +1765,8 @@ def paper_status(request: Request, trades: int = 40, history: int = 180, market:
         return paper_trading.status(limit_trades=trades, limit_equity=history, market=market,
                                     use_cache=False if fresh else None, user_id=target,
                                     include_broker=bool(user.get("is_admin")),
-                                    include_custom_prompt=bool(is_self or user.get("is_admin")))
+                                    include_custom_prompt=bool(is_self or user.get("is_admin")),
+                                    refresh=bool(refresh))
     except ValueError as exc:
         raise _paper_value_error(exc) from exc
     except Exception as exc:
@@ -1744,10 +1776,15 @@ def paper_status(request: Request, trades: int = 40, history: int = 180, market:
 
 @app.post("/api/paper/configure")
 def paper_configure(req: PaperConfigureRequest, request: Request):
-    """시드머니 설정·계좌 리셋·전략·자동 실행·맞춤 AI 전략 설정(지정한 시장 계좌만).
+    """시드머니 설정·계좌 리셋·전략·AI 모드·매수/매도 규칙 설정(지정한 시장 계좌만).
 
     기본 대상은 본인 계좌다. `user_id`/`account_id`로 다른 지인의 계좌를 지정하면 **관리자만**
-    허용된다(비관리자 403). `custom_prompt`(최대 1,500자)는 그 계좌의 AI 매매 지침이다.
+    허용된다(비관리자 403). `custom_prompt`(최대 1,500자)는 그 계좌의 AI 매매 지침이고,
+    `buy_prompt`/`sell_prompt`(각 1,000자)는 매수·매도 판단에만 붙는 규칙이다.
+    `auto_mode`는 `both`|`buy_only`|`sell_only`|`off`이며 `auto_enabled`는 하위 호환이다.
+
+    단순 설정 변경(초기화 아님)은 실시간 시세 재조회·랭킹 재계산을 건너뛰고 **캐시된 평가에 값만
+    바로 반영**해 0.1~0.2초에 응답한다(v2.18). `status`에도 그 값이 곧바로 보인다.
     """
     user = _paper_user(request)
     target, is_self = _paper_target(user, user_id=req.user_id, account_id=req.account_id)
@@ -1759,9 +1796,12 @@ def paper_configure(req: PaperConfigureRequest, request: Request):
             markets=req.markets,
             strategy=req.strategy,
             auto_enabled=req.auto_enabled,
+            auto_mode=req.auto_mode,
             reset=req.reset,
             user_id=target,
             custom_prompt=req.custom_prompt,
+            buy_prompt=req.buy_prompt,
+            sell_prompt=req.sell_prompt,
         )
     except ValueError as exc:
         if str(exc) == "user_not_found":
@@ -1771,14 +1811,26 @@ def paper_configure(req: PaperConfigureRequest, request: Request):
                 "code": "custom_prompt_too_long",
                 "message": f"맞춤 전략은 {paper_store.MAX_CUSTOM_PROMPT}자까지 쓸 수 있어요.",
             }) from exc
+        if str(exc) in ("buy_prompt_too_long", "sell_prompt_too_long"):
+            raise HTTPException(status_code=400, detail={
+                "code": str(exc),
+                "message": f"매수·매도 규칙은 각각 {paper_store.MAX_AI_RULE_PROMPT}자까지 쓸 수 있어요.",
+            }) from exc
+        if str(exc) == "auto_mode_invalid":
+            raise HTTPException(status_code=400, detail={
+                "code": "auto_mode_invalid",
+                "message": "AI 모드는 both · buy_only · sell_only · off 중 하나예요.",
+            }) from exc
         raise HTTPException(status_code=409 if str(exc) == "run_in_progress" else 400,
                             detail=str(exc))
     except Exception as exc:
         logger.exception("모의투자 설정 실패: %s", exc)
         raise HTTPException(status_code=503, detail="paper_storage_unavailable")
+    # 초기화는 캐시를 버렸으니 새로 그린다. 단순 설정 변경은 캐시된 평가를 그대로 쓴다(빠름).
+    quick = bool(result.get("quick")) and not result.get("reset")
     return {"ok": True, **result,
             "status": paper_trading.status(
-                market=market, use_cache=False, user_id=target,
+                market=market, use_cache=True if quick else False, user_id=target,
                 include_broker=bool(user.get("is_admin")),
                 include_custom_prompt=bool(is_self or user.get("is_admin")))}
 

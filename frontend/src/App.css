@@ -1521,3 +1521,268 @@ th { color: #94a3b8; font-weight: 600; }
   .paper-order-form { grid-template-columns: 1fr; }
   .paper-order-side { width: 100%; }
 }
+
+/* --- 🤖 모의투자 v2.18 — 깔끔화·아코디언·AI 모드 칩·팝업 --------------------- */
+.paper-hero-head { margin-bottom: 12px; }
+.paper-hero-badge {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+}
+.paper-hero-badge .sub { font-style: normal; font-size: 10.5px; color: #64748b; }
+
+/* AI 모드 4분할 */
+.paper-ai-mode {
+  margin: 4px 0 14px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: rgba(11, 17, 32, 0.6);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+}
+.paper-ai-mode-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 9px;
+}
+.paper-ai-mode-head span {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: #94a3b8;
+}
+.paper-ai-mode-head em {
+  font-style: normal;
+  font-size: 10.5px;
+  color: #64748b;
+  text-align: right;
+}
+.paper-ai-chips {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 7px;
+}
+.paper-ai-chips.compact { grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 10px 0 0; }
+.ai-chip {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 9px 6px;
+  border-radius: 12px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #cbd5e1;
+  background: rgba(30, 41, 59, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+.ai-chip b { font-size: 12.5px; font-weight: 700; }
+.ai-chip small { font-size: 9.5px; font-weight: 500; color: #64748b; }
+.ai-chip:hover:not(:disabled) { border-color: rgba(56, 189, 248, 0.5); color: #f8fafc; }
+.ai-chip:disabled { opacity: 0.6; cursor: wait; }
+.ai-chip.active {
+  color: #04121f;
+  background: linear-gradient(135deg, #38bdf8, #34d399);
+  border-color: transparent;
+  box-shadow: 0 6px 16px rgba(56, 189, 248, 0.22);
+}
+.ai-chip.active small { color: rgba(4, 18, 31, 0.72); }
+.ai-chip.active.buy_only { background: linear-gradient(135deg, #34d399, #6ee7b7); box-shadow: 0 6px 16px rgba(52, 211, 153, 0.22); }
+.ai-chip.active.sell_only { background: linear-gradient(135deg, #fb923c, #f87171); box-shadow: 0 6px 16px rgba(248, 113, 113, 0.22); color: #2b0710; }
+.ai-chip.active.off { background: linear-gradient(135deg, #94a3b8, #cbd5e1); color: #0b1120; box-shadow: none; }
+
+/* 강조 버튼 줄 — 새로고침 / 매수·매도 / AI 매매 */
+.paper-hero-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.paper-hero-actions .refresh-btn { flex: 0 0 auto; }
+.paper-hero-actions .run-btn { flex: 1 1 150px; }
+.run-btn.order-cta {
+  color: #04121f;
+  background: linear-gradient(135deg, #fbbf24, #f59e0b);
+  box-shadow: 0 6px 18px rgba(251, 191, 36, 0.26);
+}
+.run-btn.run-ai {
+  color: #04121f;
+  background: linear-gradient(135deg, #34d399, #38bdf8);
+}
+
+/* AI 모드 배지 */
+.ai-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  color: #7dd3fc;
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.32);
+}
+.ai-badge.buy_only { color: #6ee7b7; background: rgba(52, 211, 153, 0.12); border-color: rgba(52, 211, 153, 0.34); }
+.ai-badge.sell_only { color: #fdba74; background: rgba(251, 146, 60, 0.12); border-color: rgba(251, 146, 60, 0.34); }
+.ai-badge.off { color: #94a3b8; background: rgba(148, 163, 184, 0.12); border-color: rgba(148, 163, 184, 0.3); }
+
+/* 접기(아코디언) */
+.paper-accordion { padding: 0; overflow: hidden; }
+.paper-accordion-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 15px 18px;
+  text-align: left;
+  background: transparent;
+  color: #e2e8f0;
+}
+.paper-accordion-head:hover { background: rgba(30, 41, 59, 0.5); }
+.paper-accordion.open .paper-accordion-head { border-bottom: 1px solid rgba(148, 163, 184, 0.14); }
+.paper-accordion-icon { font-size: 16px; line-height: 1; }
+.paper-accordion-text { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
+.paper-accordion-text strong { font-size: 14px; font-weight: 800; color: #f1f5f9; letter-spacing: -0.01em; }
+.paper-accordion-text em {
+  font-style: normal;
+  font-size: 10.5px;
+  color: #64748b;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.paper-accordion-badge {
+  flex: 0 0 auto;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #94a3b8;
+  background: rgba(148, 163, 184, 0.12);
+  border: 1px solid rgba(148, 163, 184, 0.2);
+}
+.paper-accordion-arrow {
+  flex: 0 0 auto;
+  font-size: 12px;
+  color: #64748b;
+  transition: transform 0.18s ease;
+}
+.paper-accordion-arrow.up { transform: rotate(180deg); }
+.paper-accordion-body { padding: 4px 18px 18px; }
+.paper-accordion-body .score-sub { margin-bottom: 12px; line-height: 1.6; }
+
+/* 규칙 2칸 */
+.paper-form label.paper-rule-field { grid-column: 1 / -1; }
+.paper-form label.paper-rule-field textarea { min-height: 64px; }
+
+/* 팝업(모달) — 수동 주문 · 친구 보유 종목 */
+.paper-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 55;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding: 0 8px;
+  background: rgba(2, 6, 23, 0.74);
+  backdrop-filter: blur(3px);
+}
+.paper-modal {
+  width: min(680px, 100%);
+  max-height: 90vh;
+  overflow-y: auto;
+  padding: 18px 20px 24px;
+  background: #0b1120;
+  border: 1px solid rgba(148, 163, 184, 0.26);
+  border-radius: 18px 18px 0 0;
+  box-shadow: 0 -14px 44px rgba(0, 0, 0, 0.5);
+}
+.paper-modal-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.paper-modal-head h3 { margin: 0 0 4px; font-size: 16px; font-weight: 800; color: #f8fafc; }
+.paper-modal-head p { margin: 0; font-size: 11.5px; color: #94a3b8; line-height: 1.5; }
+.paper-modal .paper-order { margin: 0; padding: 0; background: transparent; border: none; }
+.paper-modal .paper-order > .score-head { display: none; }
+.paper-modal-foot { margin: 14px 0 0; font-size: 10.5px; color: #64748b; line-height: 1.5; }
+
+.paper-profile-modal .profile-account {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: rgba(15, 23, 42, 0.85);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+}
+.profile-account-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.profile-account-head b { font-size: 13px; color: #f1f5f9; }
+.profile-account-head .ret { margin-left: auto; }
+.paper-profile-modal .profile-account .sub { font-style: normal; font-size: 10.5px; color: #64748b; margin: 4px 0 0; }
+.paper-profile-table { font-size: 12px; }
+.paper-profile-table th, .paper-profile-table td { padding: 7px 8px; white-space: nowrap; }
+.paper-profile-table .mini-tag { margin-left: 6px; }
+
+.paper-rank-hint { margin-bottom: 10px; }
+.paper-rank-table tr.rank-clickable { cursor: pointer; }
+.paper-rank-table tr.rank-clickable:hover { background: rgba(56, 189, 248, 0.08); }
+.paper-note.hold { color: #fbbf24; }
+
+@media (min-width: 720px) {
+  .paper-modal-backdrop { align-items: center; padding: 20px; }
+  .paper-modal { border-radius: 18px; }
+}
+@media (max-width: 560px) {
+  .paper-ai-chips { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .paper-hero-actions .run-btn { flex: 1 1 100%; }
+  .paper-hero-actions .refresh-btn { flex: 1 1 100%; }
+  .paper-accordion-head { padding: 13px 14px; }
+  .paper-accordion-body { padding: 4px 14px 16px; }
+}
+
+.paper-caption {
+  margin: 12px 0 6px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: #94a3b8;
+}
+.paper-modal .paper-form-actions .run-btn { width: 100%; }
+.paper-modal .paper-form-actions { margin-top: 14px; }
+
+/* 모바일 보정 — 지표 카드는 세로 스택(라벨/값/설명), 팝업 닫기 버튼은 줄바꿈 없이 */
+@media (max-width: 720px) {
+  .paper-metrics { grid-template-columns: 1fr; }
+  .paper-metrics .metric {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 3px;
+  }
+  .paper-metrics .metric em { margin-left: 0; }
+  .paper-modal-head .ghost { flex: 0 0 auto; white-space: nowrap; align-self: flex-start; }
+  .paper-hero-badge { align-items: flex-start; }
+}
+
+/* textarea — 전역 input 스타일이 없어 기본 흰 배경으로 보이던 것을 다크 테마에 맞춘다 */
+textarea {
+  background: rgba(11, 17, 32, 0.92);
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  border-radius: 12px;
+  color: #f8fafc;
+  font-family: inherit;
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
+}
+textarea::placeholder { color: #64748b; }
+textarea:focus {
+  outline: none;
+  border-color: #38bdf8;
+  box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.18);
+}

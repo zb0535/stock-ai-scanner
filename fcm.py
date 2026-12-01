@@ -39,6 +39,9 @@ ENV_PATH = "FIREBASE_CREDENTIALS_PATH"
 SEND_TIMEOUT_SEC = 12.0
 # FCM 메시지 수명 — 30분이 지난 체결 알림은 늦게 와도 의미가 없다.
 MESSAGE_TTL_MINUTES = 30
+# 관망 알림 사유 한 줄 상한(글자) — 긴 시장 해설을 알림 본문에 그대로 넣지 않는다.
+HOLD_REASON_MAX = 80
+HOLD_DEFAULT_REASON = "매수·매도 조건 미충족으로 현금 보유"
 
 _LOCK = threading.Lock()
 _APP = None
@@ -283,6 +286,26 @@ def build_fill_message(sells: list[dict] | None, buys: list[dict] | None) -> dic
             "body": account_text + body, "data": data}
 
 
+def build_hold_message(market: str, reason: str | None) -> dict:
+    """AI가 **관망(현금 보유)** 판단으로 끝난 실행 → FCM 알림 제목·본문·data.
+
+    체결 알림과 달리 “아무것도 사지도 팔지도 않았다”는 사실과 그 짧은 사유를 전한다 — 사유는
+    한 줄 80자 안으로 다듬고, 없으면 기본 문장을 쓴다(알림이 비어 보이지 않게).
+    """
+    scope = str(market or "").strip().upper()
+    scope = scope if scope in ("US", "KR") else "US"
+    label = {"US": "미국", "KR": "한국"}[scope]
+    text = " ".join(str(reason or "").split()).strip()
+    if len(text) > HOLD_REASON_MAX:
+        text = text[:HOLD_REASON_MAX - 1].rstrip() + "…"
+    body = f"{label} 계좌 · {text or HOLD_DEFAULT_REASON}"
+    return {
+        "title": f"🤖 [{label}] AI 관망",
+        "body": body,
+        "data": {"screen": "paper", "market": scope, "count": "0", "action": "hold"},
+    }
+
+
 # --- 발송 ---------------------------------------------------------------------
 
 
@@ -412,6 +435,21 @@ def notify_fills(sells: list[dict] | None, buys: list[dict] | None,
         return _dispatch(message["title"], message["body"], message["data"], db_path, user_id)
     except Exception as exc:  # 발송은 부가 기능 — 매매 결과를 깨지 않는다
         logger.warning("체결 푸시 처리 실패: %s: %s", type(exc).__name__, str(exc)[:200])
+        return {"configured": False, "sent": 0, "failed": 0, "removed": 0, "tokens": 0,
+                "error": "push_failed"}
+
+
+def notify_hold(market: str, reason: str | None = None, db_path: str | None = None,
+                user_id: int | None = None) -> dict:
+    """AI가 **관망**으로 끝난 실행 직후 호출 — 그 유저의 기기로만 보낸다(예외는 밖으로 던지지 않는다).
+
+    알림 설정을 꺼 두었거나 등록된 기기가 없으면 `sent: 0`으로 조용히 끝난다.
+    """
+    try:
+        message = build_hold_message(market, reason)
+        return _dispatch(message["title"], message["body"], message["data"], db_path, user_id)
+    except Exception as exc:  # 관망 알림도 부가 기능 — 매매 결과를 깨지 않는다
+        logger.warning("관망 푸시 처리 실패: %s: %s", type(exc).__name__, str(exc)[:200])
         return {"configured": False, "sent": 0, "failed": 0, "removed": 0, "tokens": 0,
                 "error": "push_failed"}
 
