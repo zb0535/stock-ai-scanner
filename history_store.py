@@ -391,15 +391,19 @@ def _ensure_pg_schema(conn, key: str) -> None:
         if key in _PG_SCHEMA_READY:
             return
         conn.execute(PG_SCHEMA)
-        # 기존 테이블에는 user_id가 없다 — 컬럼·유니크 제약을 멱등하게 맞춘다(기존 행은 1).
-        try:
-            conn.execute(PG_ALTER_USER_ID)
-            conn.execute(PG_DROP_OLD_UNIQUE)
-            conn.execute(PG_ADD_UNIQUE_USER)
-        except Exception as exc:  # 권한·잠금 문제로 못 바꿔도 저장은 계속(경고만)
-            logger.warning("추천 이력 user_id 마이그레이션 실패(계속 진행): %s: %s",
-                           type(exc).__name__, str(exc)[:200])
-            conn.rollback()
+        # 기존 테이블에는 user_id가 없다 — 컬럼·유니크 제약을 **하나씩** 멱등하게 맞춘다.
+        # 한 문장이 실패해도 앞의 변경(특히 user_id 컬럼)이 되돌아가지 않게 각각 커밋한다:
+        # 컬럼이 없으면 이후 INSERT가 통째로 실패하지만, 유니크 제약이 없으면 저장은 계속된다.
+        for label, ddl in (("user_id 컬럼", PG_ALTER_USER_ID),
+                           ("옛 유니크 제약 제거", PG_DROP_OLD_UNIQUE),
+                           ("계정별 유니크 제약", PG_ADD_UNIQUE_USER)):
+            try:
+                conn.execute(ddl)
+                conn.commit()
+            except Exception as exc:  # 권한·잠금·중복 문제 → 그 문장만 건너뛴다
+                logger.warning("추천 이력 %s 마이그레이션 실패(계속 진행): %s: %s",
+                               label, type(exc).__name__, str(exc)[:200])
+                conn.rollback()
         conn.execute(PG_DATE_INDEX)
         conn.commit()
         _PG_SCHEMA_READY.add(key)
