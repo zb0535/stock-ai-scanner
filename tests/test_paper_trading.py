@@ -1337,6 +1337,18 @@ class PostgresSqlTests(unittest.TestCase):
         self.assertIn("DROP CONSTRAINT", joined)
         self.assertNotIn("?::regclass", joined)
 
+    def test_pg_schema_adds_the_partial_take_profit_column(self):
+        """기존 실서버 포지션 표에도 분할 익절 표시 컬럼이 추가된다(지우지 않고 컬럼만)."""
+        key = "pg-partial-tp-test"
+        paper_store._PG_READY.discard(key)
+        self.addCleanup(paper_store._PG_READY.discard, key)
+        conn = self._Conn()
+        paper_store._ensure_pg_schema(conn, key)
+        joined = "\n".join(query for query, _ in conn.queries)
+        self.assertIn("ADD COLUMN IF NOT EXISTS partial_tp_at", joined)
+        self.assertIn("CREATE TABLE IF NOT EXISTS paper_positions", joined)
+        self.assertNotIn("?", joined)
+
 
 # ---------------------------------------------------------------------------
 # 11. 환율 폴백
