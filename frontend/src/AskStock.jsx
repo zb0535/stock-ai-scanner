@@ -284,7 +284,12 @@ export default function AskStockView() {
       setData(body);
     } catch (err) {
       setData(null);
-      setError(err?.message || "분석하지 못했어요. 잠시 뒤 다시 시도해 주세요.");
+      const message = String(err?.message || "");
+      // fetch 자체가 실패하면(네트워크·서버 재기동 중 연결 끊김) 브라우저는 "Failed to fetch"만 준다.
+      const networkFailure = err instanceof TypeError || /failed to fetch|networkerror|load failed/i.test(message);
+      setError(networkFailure
+        ? "서버에 연결하지 못했어요. 인터넷 연결을 확인하고 잠시 뒤 다시 시도해 주세요."
+        : message || "분석하지 못했어요. 잠시 뒤 다시 시도해 주세요.");
     } finally {
       clearInterval(timerRef.current);
       setLoading(false);
