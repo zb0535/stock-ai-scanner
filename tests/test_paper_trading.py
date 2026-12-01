@@ -868,23 +868,28 @@ class FeeTests(PaperCase):
         self.assertIn("다른 시장 종목은 사지도 팔지도 마라", prompt)
 
     def test_prompt_tells_the_ai_to_split_entry_not_wait_for_perfect(self):
-        """매수 지침은 관망 일변도가 아니라 '양호한 후보면 1~3종목 분할 진입'으로 균형을 잡는다."""
+        """매수 지침은 기대값이 소폭 마이너스여도 기준선 위면 1~2종목(여럿이면 2~3종목) 분할 진입을 지시한다."""
         prompt = paper_trading.build_prompt(
             paper_store.get_account("US"), ["US"], 740_000, 996_000, [],
             {"US": [us("MSFT", 100)]}, {"rate": 1280.0, "source": "test"})
-        self.assertIn("1~3종목", prompt)
+        self.assertIn("1~2종목(후보가 여럿이면 2~3종목)", prompt)
         self.assertIn("expected_value_10d_pct", prompt)
-        self.assertIn("완벽한 조건만 기다리지 말고", prompt)
-        # 서버가 강제하는 고점 추격 차단·관망 예외는 그대로 남긴다.
+        self.assertIn("완벽한 조건이나 기대값 플러스만 기다리지 말고", prompt)
+        # 기대값이 플러스여야만 산다는 예전 조건과 관망을 권하는 문구는 더 이상 없다.
+        self.assertNotIn("기대값(expected_value_10d_pct)이 플러스이고", prompt)
+        self.assertNotIn("관망도 정당한 판단이다", prompt)
+        # 서버가 강제하는 고점 추격 차단·예외적 관망 조건은 그대로 남긴다.
         self.assertIn("고점 추격", prompt)
         self.assertIn("뚜렷한 하락장", prompt)
+        self.assertIn("예외적으로만", prompt)
+        self.assertIn(f"{paper_trading.EV_SKIP_PCT:+.1f}%보다는 위", prompt)
 
     def test_prompt_skips_buy_rules_for_sell_only_account(self):
         prompt = paper_trading.build_prompt(
             paper_store.get_account("US"), ["US"], 740_000, 996_000, [],
             {"US": [us("MSFT", 100)]}, {"rate": 1280.0, "source": "test"},
             allow_buys=False)
-        self.assertNotIn("1~3종목", prompt)
+        self.assertNotIn("1~2종목", prompt)
 
     def test_status_exposes_fee_policy(self):
         body = paper_trading.status(price_fn=self.prices({}), fx_fn=self.fx())
