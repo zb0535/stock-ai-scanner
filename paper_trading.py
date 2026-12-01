@@ -65,6 +65,7 @@ import memory_guard
 import naver_finance
 import paper_auth
 import paper_store
+import prob_stats
 import realtime_quotes
 import scoring
 import sector_pe
@@ -85,6 +86,12 @@ PARTIAL_TAKE_PROFIT_FRACTION = float(os.environ.get("PAPER_PARTIAL_TAKE_PROFIT_F
 # 매도 후 추격 매수 금지: 최근에 판 종목은 직전 매도가보다 이만큼은 내려와야 다시 살 수 있다.
 REENTRY_COOLDOWN_DAYS = float(os.environ.get("PAPER_REENTRY_COOLDOWN_DAYS", "5"))
 REENTRY_PULLBACK_PCT = float(os.environ.get("PAPER_REENTRY_PULLBACK_PCT", "5"))
+# 실측 확률·기대값 필터 — 최근 6개월 같은 자리에서 진입했을 때 10거래일 기대 수익(왕복 비용 0.25%
+# 반영)이 마이너스이고 6개월 분포 상위(고점 과열)라면 추격 매수를 거른다. 기대값이 음수인 매수를
+# 하지 않는다는 규칙이라 기본값은 켜짐이고, PAPER_PROB_FILTER=0으로 끌 수 있다.
+PROB_FILTER_ENABLED = os.environ.get("PAPER_PROB_FILTER", "1") not in ("0", "false", "False")
+EV_SKIP_PCT = float(os.environ.get("PAPER_EV_SKIP_PCT", "-1.5"))
+EV_SKIP_PERCENTILE = float(os.environ.get("PAPER_EV_SKIP_PERCENTILE", "90"))
 MAX_POSITIONS = int(os.environ.get("PAPER_MAX_POSITIONS", "8"))
 # 한 종목이 총자산에서 차지할 수 있는 비중 상한(AI가 몰빵하는 것을 막는 안전장치).
 MAX_POSITION_WEIGHT = float(os.environ.get("PAPER_MAX_POSITION_WEIGHT", "0.30"))
@@ -391,8 +398,17 @@ def default_candidates(market: str, criteria: str, top_n: int = CANDIDATES_PER_M
     rows = stock_tools.apply_realtime_prices(rows, quotes=quotes)
     rows = sector_pe.fill_sector_pe(rows)
     ranked, _ = scoring.rank_stocks(rows, criteria=criteria)
-    return [row for row in ranked if isinstance(row, dict) and not row.get("error")
-            and _num(row.get("price"))]
+    out: list[dict] = []
+    for row in ranked:
+        if not isinstance(row, dict) or row.get("error") or not _num(row.get("price")):
+            continue
+        row = dict(row)
+        # 최근 6개월 실측 확률·기대값 — 지표 조회가 이미 받아 둔 일봉 캐시를 쓰므로 추가 네트워크가 없다.
+        # 이 값은 프롬프트(compact_candidate)와 매수 필터(_prob_block_reason)에 함께 쓰인다.
+        row["probability"] = prob_stats.analyze_ticker(
+            str(row.get("ticker") or ""), price=_num(row.get("price")))
+        out.append(row)
+    return out
 
 
 def compact_candidate(row: dict) -> dict:
@@ -400,7 +416,7 @@ def compact_candidate(row: dict) -> dict:
     keys = ("ticker", "name", "currency", "price", "price_source", "rsi14", "trend",
             "trailing_pe", "forward_pe", "revenue_growth", "operating_margins",
             "debt_to_equity", "sector", "industry_pe", "quant_score", "signals",
-            "drawdown_from_high_pct", "volume_ratio")
+            "drawdown_from_high_pct", "volume_ratio", "probability")
     return {key: row[key] for key in keys if key in row}
 
 
@@ -451,6 +467,12 @@ def build_prompt(account: dict, markets: list[str], cash_krw: float, total_value
         f"- **매도한 종목을 곧바로 되사지 마라(추격 매수 금지).** 최근 {REENTRY_COOLDOWN_DAYS:.0f}일 안에 판 "
         f"종목은 직전 매도가보다 {REENTRY_PULLBACK_PCT:.0f}% 이상 내려왔을 때만 다시 사고, 그렇지 않으면 "
         "서버가 매수를 자동으로 막는다.",
+        "- 후보의 `probability`는 최근 6개월 일봉(약 120거래일)으로 센 **실측 통계**다. "
+        "`prob_up_5_first_10d`(10거래일 내 +5% 먼저) / `prob_down_5_first_10d`(-5% 먼저) / "
+        "`prob_down_10_10d`(-10% 이하 하락) / `price_percentile_6m`(6개월 분포 내 현재 위치) / "
+        "`expected_value_10d_pct`(왕복 비용 0.25% 반영 기대 수익률)를 근거에 직접 인용해라. "
+        f"기대값이 {EV_SKIP_PCT:+.1f}% 이하이면서 6개월 백분위가 {EV_SKIP_PERCENTILE:.0f} 이상인 "
+        "고점 추격 후보는 사지 말고 관망해라(서버가 그 매수를 자동으로 막는다).",
         "- 제공된 수치에 없는 가격·지표를 지어내지 마라.",
         "",
         f"계좌: {ACCOUNT_FLAGS[scope]} {ACCOUNT_NAMES[scope]} · 시드 {account['initial_cash_krw']:,.0f}원 · "
@@ -593,6 +615,32 @@ def _reentry_reason(symbol: str, price, recent_sells: dict | None) -> str | None
         return (f"매도 후 추격 매수 금지 — {row.get('trade_date')} 매도가 {last_price:,.2f} 대비 {gap:+.1f}%로 "
                 f"조정이 기준(매도가에서 {REENTRY_PULLBACK_PCT:.0f}% 아래)에 못 미침 "
                 f"(매도 후 {REENTRY_COOLDOWN_DAYS:.0f}일 재진입 제한)")
+    return None
+
+
+def _prob_block_reason(row: dict) -> str | None:
+    """실측 기대값 필터 — 막아야 하면 `skipped` 사유, 아니면 None.
+
+    최근 6개월 같은 자리에서 진입했을 때의 10거래일 기대 수익(`expected_value_10d_pct`, 왕복 비용
+    0.25% 반영)이 `EV_SKIP_PCT`(기본 -1.5%) 이하이면서 현재가가 6개월 분포 상위
+    `EV_SKIP_PERCENTILE`(기본 90%)에 있으면 **기대값이 음수인 고점 추격 매수**로 보고 건너뛴다.
+    값이 없으면(데이터 부족) 막지 않는다 — 통계를 못 낸 종목까지 매수 금지가 되면 안 된다.
+    `PAPER_PROB_FILTER=0`으로 끌 수 있다.
+    """
+    if not PROB_FILTER_ENABLED:
+        return None
+    prob = row.get("probability") if isinstance(row, dict) else None
+    if not isinstance(prob, dict):
+        return None
+    ev = _num(prob.get("expected_value_10d_pct"))
+    percentile = _num(prob.get("price_percentile_6m"))
+    if ev is None or percentile is None:
+        return None
+    if ev <= EV_SKIP_PCT and percentile >= EV_SKIP_PERCENTILE:
+        samples = prob.get("samples")
+        sample_note = f", 표본 {samples}일" if samples else ""
+        return (f"실측 기대값 {ev:+.2f}%·6개월 상위 {percentile:.0f}% 구간 — 기대 수익이 마이너스인 "
+                f"고점 추격 매수 보류(최근 6개월 통계{sample_note})")
     return None
 
 
@@ -1146,6 +1194,10 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
             continue
         if reentry_blocks.get(symbol):
             skipped.append({"ticker": symbol, "reason": reentry_blocks[symbol]})
+            continue
+        prob_block = _prob_block_reason(row)
+        if prob_block:
+            skipped.append({"ticker": symbol, "reason": prob_block})
             continue
         views_now = _position_views(positions_now, price_fn, fx_rate)
         total_now = cash_now + views_now["stock_value_krw"]

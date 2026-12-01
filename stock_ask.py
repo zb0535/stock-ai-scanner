@@ -28,6 +28,7 @@ import threading
 import time
 
 import naver_finance
+import prob_stats
 import realtime_quotes
 import scoring
 import stock_tools
@@ -374,13 +375,15 @@ def load_metrics(ticker: str) -> dict | None:
 def _levels_and_change(ticker: str, price: float | None) -> dict:
     """20·60일 지지/저항과 전일 대비 등락률 — 지표 조회가 이미 받아 둔 6개월 일봉을 재사용한다."""
     out = {"support20": None, "resistance20": None, "support60": None, "resistance60": None,
-           "change_pct": None}
+           "change_pct": None, "probabilities": prob_stats.empty()}
     try:
         hist = stock_tools.get_history(_ticker_of(ticker), "6mo")
     except Exception:
         hist = None
     if hist is None or getattr(hist, "empty", True) or "Close" not in getattr(hist, "columns", []):
         return out
+    # 최근 6개월 실측 확률·기대값 — 같은 일봉(이미 지표 조회가 받아 둔 캐시)으로 계산한다(추가 네트워크 0회).
+    out["probabilities"] = prob_stats.analyze(hist, price=price)
     close = hist["Close"].astype("float64").dropna()
     if len(close) < 2:
         return out
@@ -421,11 +424,16 @@ def _supplement_financials(sym: str, financials: dict) -> None:
 
 
 def build_payload(query: str, candidate: dict, row: dict, strategy: str,
-                  intents: list[str]) -> dict:
-    """지표 행 + 정량 점수 → AI에 넘기고 화면에 그릴 카드 dict."""
+                  intents: list[str], probabilities: dict | None = None) -> dict:
+    """지표 행 + 정량 점수 → AI에 넘기고 화면에 그릴 카드 dict.
+
+    `probabilities`를 주면 그 값을 쓰고, 없으면 지지/저항 계산이 같은 일봉으로 방금 센 값을 쓴다.
+    """
     sym = candidate["ticker"]
     price = _round(row.get("price"))
     levels = _levels_and_change(sym, price)
+    if probabilities is None:
+        probabilities = levels.get("probabilities") or prob_stats.empty()
     quant_score, signals = scoring.score_stock(row, strategy, intents=intents)
     indicators = {
         "rsi14": _round(row.get("rsi14")),
@@ -474,6 +482,7 @@ def build_payload(query: str, candidate: dict, row: dict, strategy: str,
         "strategy": strategy,
         "indicators": indicators,
         "financials": financials,
+        "probabilities": probabilities,
     }
 
 
@@ -491,6 +500,7 @@ def build_prompt(payload: dict) -> str:
         "signals": payload["signals"],
         "indicators": payload["indicators"],
         "financials": payload["financials"],
+        "probabilities_6m": payload.get("probabilities"),
     }
     return (
         "너는 개인 투자자의 주식 질문에 답하는 분석 보조다. 아래 [실제 데이터]는 서버가 방금 "
@@ -504,6 +514,11 @@ def build_prompt(payload: dict) -> str:
         "과열(RSI 70↑)·역배열·고평가 리스크는 낮춰라.\n"
         "- summary는 1~2문장 결론(핵심 수치 포함). reasons 2~4개, risks 1~2개, 각 항목 한 문장.\n"
         "- 통화 표기는 currency를 따른다(KRW → ₩65,400 / USD → $352.45). 환산하지 마라.\n"
+        "- probabilities_6m은 서버가 최근 6개월 일봉(약 120거래일)을 되감아 센 **실측 통계**다. "
+        "prob_up_5_first_10d / prob_down_5_first_10d(10거래일 내 +5% 먼저 vs -5% 먼저), "
+        "expected_value_10d_pct(왕복 비용 0.25% 반영 기대 수익률)를 판단에 직접 인용해라. "
+        "기대값이 마이너스면 매수 근거를 약화시키고, price_percentile_6m이 90 이상인데 기대값도 "
+        "마이너스면 '고점 추격 매수' 리스크로 명시해라. 표본(samples)이 작으면 단정하지 마라.\n"
         "- 확정적 수익 약속·과장은 금지. 투자 판단의 책임은 사용자에게 있다는 전제로 써라.\n"
         "반드시 아래 JSON만 출력해라:\n"
         "{\"action\": \"관망\", \"score\": 60, \"summary\": \"...\", \"reasons\": [\"...\", \"...\"], "
@@ -609,6 +624,13 @@ def fallback_judgment(payload: dict) -> dict:
     summary = (f"서버 정량 점수 {quant}점 기준 {action} 의견입니다"
                + (f" — {', '.join(bits)}." if bits else "."))
     reasons = [str(s) for s in (payload.get("signals") or [])][:4]
+    prob = payload.get("probabilities") or {}
+    ev = _num(prob.get("expected_value_10d_pct"))
+    prob_up = _num(prob.get("prob_up_5_first_10d"))
+    prob_down = _num(prob.get("prob_down_5_first_10d"))
+    if ev is not None and prob_up is not None and prob_down is not None:
+        reasons.insert(0, f"최근 6개월 같은 자리 진입 시 10거래일 기대값 {ev:+.2f}% "
+                          f"(상승 먼저 {prob_up:.0f}% / 하락 먼저 {prob_down:.0f}%)")
     if len(reasons) < 2:
         reasons.append(f"추세: {indicators.get('trend') or '판단불가'}")
     risks = []

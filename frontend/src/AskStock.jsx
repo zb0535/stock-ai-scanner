@@ -45,6 +45,52 @@ const errorMessage = (status, detail) => {
   return `분석에 실패했어요 (${status})`;
 };
 
+function ProbabilityBlock({ probabilities }) {
+  const prob = probabilities || {};
+  const pct = (v) => (v === null || v === undefined || Number.isNaN(Number(v)) ? "-" : `${Number(v).toFixed(1)}%`);
+  const ev = prob.expected_value_10d_pct;
+  const evValue = ev === null || ev === undefined || Number.isNaN(Number(ev)) ? null : Number(ev);
+  const evLabel = evValue === null ? "-" : `${evValue > 0 ? "+" : ""}${evValue.toFixed(2)}%`;
+  const percentile = prob.price_percentile_6m;
+  const percentileWidth = percentile === null || percentile === undefined ? 0 : Math.max(0, Math.min(100, Number(percentile)));
+  const samples = prob.samples;
+
+  return (
+    <div className="ask-prob">
+      <div className="ask-prob-head">
+        <strong>실측 확률 · 최근 6개월</strong>
+        <span>{samples ? `표본 ${samples}일 · 10거래일 기준` : "표본 부족으로 계산 불가"}</span>
+      </div>
+      <div className="ask-prob-grid">
+        <div className="ask-prob-cell">
+          <span>6개월 위치</span>
+          <strong>{pct(percentile)}</strong>
+          <div className="ask-prob-bar">
+            <i style={{ width: `${percentileWidth}%` }} />
+          </div>
+        </div>
+        <div className="ask-prob-cell up">
+          <span>10일 +5% 먼저</span>
+          <strong>{pct(prob.prob_up_5_first_10d)}</strong>
+        </div>
+        <div className="ask-prob-cell down">
+          <span>10일 -5% 먼저</span>
+          <strong>{pct(prob.prob_down_5_first_10d)}</strong>
+        </div>
+        <div className="ask-prob-cell down">
+          <span>-10% 이하 하락</span>
+          <strong>{pct(prob.prob_down_10_10d)}</strong>
+        </div>
+        <div className={`ask-prob-cell ev ${evValue !== null && evValue < 0 ? "down" : "up"}`}>
+          <span>10일 기대값 (EV)</span>
+          <strong>{evLabel}</strong>
+          <em>왕복 비용 0.25% 반영</em>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function IndicatorRow({ label, value, hint }) {
   return (
     <div className="ask-cell">
@@ -98,6 +144,8 @@ function AskResult({ data, onPickCandidate }) {
       </div>
 
       {data.summary ? <p className="ask-summary">{data.summary}</p> : null}
+
+      <ProbabilityBlock probabilities={data.probabilities} />
 
       <div className="ask-columns">
         <div className="ask-block good">
