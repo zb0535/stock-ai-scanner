@@ -269,16 +269,18 @@ export default function AskStockView() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      let detail = null;
+      // 본문은 한 번만 읽는다 — response.json()을 두 번 부르면 body stream already read로 실패한다.
+      const raw = await response.text();
+      let body = null;
       try {
-        detail = (await response.json()).detail ?? null;
+        body = raw ? JSON.parse(raw) : null;
       } catch {
-        detail = null;
+        body = null;
       }
       if (!response.ok) {
-        throw new Error(errorMessage(response.status, detail));
+        throw new Error(errorMessage(response.status, body?.detail ?? null));
       }
-      const body = await response.json();
+      if (!body) throw new Error("서버가 빈 응답을 보냈어요. 잠시 뒤 다시 시도해 주세요.");
       setData(body);
     } catch (err) {
       setData(null);
