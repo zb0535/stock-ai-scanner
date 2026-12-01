@@ -465,6 +465,23 @@ def _closes_of(frame) -> list[dict]:
         return []
 
 
+def candle_series(ticker: str, points: int = 60, history_fn=None) -> list[dict]:
+    """보유 종목 상세 그래프용 종가 시계열 — `[{"date": "2026-11-28", "close": 71_200.0}, ...]`.
+
+    이미 캐시된 일봉(`stock_tools.get_history`, 30분)을 쓰므로 상세 창을 열 때 추가 다운로드가
+    거의 없다. 조회에 실패하면 빈 목록을 돌려준다 — 그래프만 비고 주문·평가는 그대로 동작한다.
+    """
+    history_fn = history_fn or stock_tools.get_history
+    try:
+        frame = history_fn(str(ticker or "").strip().upper(), "3mo")
+    except Exception as exc:
+        logger.warning("%s: 종가 시계열 조회 실패 → %s: %s", ticker, type(exc).__name__, str(exc)[:120])
+        return []
+    limit = max(1, int(points or 60))
+    return [{"date": row["date"], "close": round(float(row["close"]), 4)}
+            for row in _closes_of(frame)[-limit:]]
+
+
 def candle_summary(ticker: str, history_fn=None, days: int = 10) -> dict:
     """최근 10거래일 일봉 요약 — 5일선 추세·갭·개움·캔들 모양·직전 음봉 몸통 돌파·거래량 추세.
 
@@ -1056,6 +1073,14 @@ def _order_won(value) -> str:
         return "₩0"
 
 
+def _order_money(value, currency: str) -> str:
+    """주문 안내문용 금액 — 계좌 통화 그대로(한국 ₩·미국 $)."""
+    amount = _num(value) or 0.0
+    if currency == "KRW":
+        return _order_won(amount)
+    return f"${amount:,.2f}"
+
+
 def _resolve_order_symbol(query: str, scope: str, resolve_fn) -> tuple[str, str, list[dict]]:
     """종목명·티커·코드 → (티커, 이름, 후보 목록). 못 찾으면 404, 여럿이면 404(고르게)."""
     text = str(query or "").strip()
@@ -1097,13 +1122,15 @@ def _clean_symbol(value) -> str:
 
 
 def manual_order(side, user_id: int | None = None, market=None, ticker=None, query=None,
-                 shares=None, amount=None, db_path: str | None = None, price_fn=None,
+                 shares=None, amount=None, ratio=None, db_path: str | None = None, price_fn=None,
                  fx_fn=None, resolve_fn=None) -> dict:
-    """🛒 직접 매수·매도 — 한 계좌에서 종목·수량(또는 매수 금액)을 받아 현재가로 체결한다.
+    """🛒 직접 매수·매도 — 한 계좌에서 종목·수량(또는 금액)을 받아 현재가로 체결한다.
 
     - 계좌는 `market`("US"/"KR")으로 고르고, 그 유저의 계좌에만 기록한다(`user_id`).
     - 종목은 `ticker`(예: `NVDA`, `005930.KS`) 또는 `query`(종목명·코드·자연어)로 받는다.
-    - 매수: `shares` 또는 `amount`(원화, 수수료 포함). 매도: `shares`(비우면 전량).
+    - 매수: `shares` 또는 `amount`(수수료 포함). 매도: `shares`(비우면 전량)·`amount`·`ratio`(보유 비율 0~1).
+    - **`amount`는 계좌 통화 그대로다** — 한국 계좌는 원(KRW), 미국 계좌는 달러(USD).
+      (내부 회계는 원화라 미국 계좌의 달러 금액은 조회한 환율로 환산해 예산·현금을 본다.)
     - 체결 회계·수량 단위·현금 방어선은 자동 매매와 **같은 함수**를 쓴다(`_execute_buy`/`_execute_sell`).
     - 실행 락(`_RUN_LOCK`)을 잡고 체결하므로 AI 매매와 겹쳐 현금을 넘겨 사는 일이 없다.
 
@@ -1175,7 +1202,7 @@ def manual_order(side, user_id: int | None = None, market=None, ticker=None, que
                                        reason_head, run_id, db_path, account_id)
         else:
             filled, note = _manual_sell(symbol, scope, name, currency, price, rate, shares,
-                                        reason_head, run_id, db_path, account_id)
+                                        amount, ratio, reason_head, run_id, db_path, account_id)
     finally:
         # 체결 직후 탭·앱은 최신 잔고를 봐야 한다.
         invalidate_status_cache(db_path)
@@ -1202,6 +1229,8 @@ def manual_order(side, user_id: int | None = None, market=None, ticker=None, que
         "fx_rate": round(float(rate), 2) if currency == "USD" else 1.0,
         "shares": actual_shares,
         "amount_krw": filled_amount,
+        # 계좌 통화 기준 체결 금액 — 미국 계좌 화면이 달러로 바로 보여 줄 수 있게 함께 준다.
+        "amount_native": round(float(filled_amount or 0) / (float(rate) if currency != "KRW" else 1.0), 4),
         "fee_krw": trade.get("fee_krw"),
         "settle_krw": trade.get("settle_krw"),
         "realized_pnl_krw": trade.get("realized_pnl_krw"),
@@ -1210,6 +1239,60 @@ def manual_order(side, user_id: int | None = None, market=None, ticker=None, que
         "message": message,
         "ran_at": paper_store._now(),
         "trade": trade,
+    }
+
+
+def position_detail(user_id: int | None = None, market=None, ticker=None,
+                    db_path: str | None = None, price_fn=None, fx_fn=None,
+                    history_fn=None, points: int = 60) -> dict:
+    """📈 보유 종목 상세 — 그 포지션의 평가 행과 최근 종가 시계열(그래프)을 함께 준다.
+
+    보유 종목 카드를 누르면 이 값을 쓴다. 시세를 못 받아도 저장된 평단가로 평가한 행을
+    돌려주고(그래프만 빔), 보유하지 않은 종목은 404(`no_position`)로 알린다.
+    """
+    scope = account_scope(market)
+    uid = int(user_id or paper_store.DEFAULT_USER_ID)
+    account_id = paper_store.account_id_for(uid, scope, db_path)
+    symbol = _clean_symbol(ticker)
+    if not symbol:
+        raise OrderError("symbol_invalid", "종목 티커를 확인해 주세요.")
+    if market_of(symbol) != scope:
+        other = "한국" if market_of(symbol) == "KR" else "미국"
+        raise OrderError("market_mismatch",
+                         f"{symbol}은(는) {other} 종목이라 {account_label(scope)} 계좌에서 볼 수 없어요.",
+                         400, ticker=symbol, market=market_of(symbol))
+    position = paper_store.get_position(symbol, db_path, account_id)
+    if not position:
+        raise OrderError("no_position", f"{symbol}은(는) 이 계좌에 보유하고 있지 않아요.", 404,
+                         ticker=symbol)
+    currency = position.get("currency") or ("KRW" if scope == "KR" else "USD")
+    try:
+        prices, sources = (price_fn or default_prices)([symbol])
+    except Exception as exc:   # 상세 창이 시세 계층 장애로 열리지 않으면 안 된다
+        logger.warning("%s: 보유 상세 시세 실패 → %s: %s", symbol, type(exc).__name__, str(exc)[:160])
+        prices, sources = {}, {}
+    rate = 1.0
+    if currency != "KRW":
+        try:
+            rate = float(((fx_fn or get_usd_krw)() or {}).get("rate") or DEFAULT_USD_KRW)
+        except Exception as exc:
+            logger.warning("보유 상세 환율 실패 → %s: %s", type(exc).__name__, str(exc)[:120])
+            rate = DEFAULT_USD_KRW
+        if rate <= 0:
+            rate = DEFAULT_USD_KRW
+    row = (_valuation([position], prices or {}, sources or {}, rate).get("positions") or [{}])[0]
+    history = candle_series(symbol, points=points, history_fn=history_fn)
+    return {
+        "ticker": symbol,
+        "name": row.get("name") or symbol,
+        "market": scope,
+        "currency": row.get("currency") or currency,
+        "price": row.get("current_price"),
+        "price_source": row.get("price_source"),
+        "fx_rate": round(float(rate), 2) if currency != "KRW" else 1.0,
+        "position": row,
+        "history": history,
+        "history_points": len(history),
     }
 
 
@@ -1224,7 +1307,11 @@ def _shares_text(shares, currency: str) -> str:
 def _manual_buy(symbol: str, scope: str, name: str, currency: str, price: float, rate: float,
                 shares, amount, reason: str, run_id: str, db_path: str | None,
                 account_id: int) -> tuple[dict, str]:
-    """수량(또는 금액)으로 매수 — 현금·최소 주문을 먼저 확인하고 자동 매매와 같은 회계로 체결한다."""
+    """수량(또는 금액)으로 매수 — 현금·최소 주문을 먼저 확인하고 자동 매매와 같은 회계로 체결한다.
+
+    `amount`는 **계좌 통화 금액**(한국 원·미국 달러, 수수료 포함)이다. 내부 회계는 원화이므로
+    미국 계좌는 `rate`로 환산한 원화 예산을 현금·최소 주문 기준으로 본다.
+    """
     account = paper_store.get_account(account_id, db_path)
     cash = float(account["cash_krw"])
     buy_fee_rate, _ = fee_rates(scope)
@@ -1235,10 +1322,13 @@ def _manual_buy(symbol: str, scope: str, name: str, currency: str, price: float,
         if rounded_down:
             note = _rounding_note(currency)
     budget_value = _num(amount)
+    budget_native = None
     if requested_shares is None:
         if budget_value is None or budget_value <= 0:
             raise OrderError("shares_required", "매수할 수량(또는 금액)을 입력해 주세요.")
-        budget = round(float(budget_value), 2)
+        # 금액은 계좌 통화 그대로 받아 원화 예산으로 환산한다(한국은 그대로, 미국은 환율 적용).
+        budget_native = round(float(budget_value), 2)
+        budget = round(budget_native * rate, 2)
         needed = round(budget / (1.0 + buy_fee_rate), 2)
     else:
         # 수량을 골랐으면 그 주수의 원금 + 매수 수수료를 **정확히** 예산으로 넣는다(수수료 반영).
@@ -1246,16 +1336,21 @@ def _manual_buy(symbol: str, scope: str, name: str, currency: str, price: float,
         fee = round(principal * buy_fee_rate, 2)
         needed = round(principal + fee, 2)
         budget = needed
+    native_total = round(budget / rate, 2) if currency != "KRW" else budget
     if needed < MIN_ORDER_KRW:
         raise OrderError("amount_too_small",
                          f"최소 주문 금액은 {_order_won(MIN_ORDER_KRW)}이에요. "
-                         f"지금 수량으로는 약 {_order_won(needed)}이라 주문할 수 없어요.")
+                         f"지금 주문은 약 {_order_money(native_total, currency)}"
+                         f"(수수료 포함 {_order_won(budget)})이라 주문할 수 없어요.")
     if needed > cash + 0.5:
         raise OrderError(
             "insufficient_cash",
-            f"현금이 부족해요. 이 주문에 약 {_order_won(needed)}(수수료 포함)이 필요하고 "
-            f"보유 현금은 {_order_won(cash)}이에요. 수량을 줄이거나 금액을 낮춰 주세요.",
-            400, cash_krw=round(cash, 2), required_krw=round(needed, 2), budget_krw=round(budget, 2))
+            f"현금이 부족해요. 이 주문에 약 {_order_won(budget)}(수수료 포함 · "
+            f"{_order_money(native_total, currency)})이 필요하고 "
+            f"보유 현금은 {_order_money(cash / rate, currency)}이에요. "
+            f"수량을 줄이거나 금액을 낮춰 주세요.",
+            400, cash_krw=round(cash, 2), required_krw=round(needed, 2), budget_krw=round(budget, 2),
+            required_native=native_total, cash_native=round(cash / rate, 2), currency=currency)
     result = _execute_buy(symbol, scope, name, currency, float(price), budget, float(rate),
                           reason, run_id, "manual", db_path, account_id)
     if not result.ok or not result.trade:
@@ -1265,18 +1360,23 @@ def _manual_buy(symbol: str, scope: str, name: str, currency: str, price: float,
 
 
 def _manual_sell(symbol: str, scope: str, name: str, currency: str, price: float, rate: float,
-                 shares, reason: str, run_id: str, db_path: str | None,
+                 shares, amount, ratio, reason: str, run_id: str, db_path: str | None,
                  account_id: int) -> tuple[dict, str]:
-    """수량(비우면 전량)으로 매도 — 보유 수량을 넘지 않게 자르고 자동 매매와 같은 회계로 체결한다."""
+    """수량·금액·비율로 매도 — 보유 수량을 넘지 않게 자르고 자동 매매와 같은 회계로 체결한다.
+
+    - `shares`: 그 수량(비우면 전량)
+    - `amount`: 계좌 통화 금액(한국 원·미국 달러) → 현재가로 나눈 수량을 **내림**(매도 비용은 그 위에 붙는다)
+    - `ratio`: 보유 비율(0~1, 1이면 보유 전량)
+    """
     position = paper_store.get_position(symbol, db_path, account_id)
     if not position:
         raise OrderError("no_position", f"{symbol}은(는) 이 계좌에 보유하고 있지 않아요.", 400,
                          ticker=symbol)
     held = float(position["shares"])
     note = ""
-    if shares is None or str(shares).strip() == "":
-        sell_shares = held
-    else:
+    amount_value = _num(amount)
+    ratio_value = _num(ratio)
+    if shares is not None and str(shares).strip() != "":
         sell_shares, rounded_down = _manual_shares(shares, currency)
         if rounded_down:
             note = _rounding_note(currency)
@@ -1285,6 +1385,30 @@ def _manual_sell(symbol: str, scope: str, name: str, currency: str, price: float
                 "insufficient_shares",
                 f"보유 수량보다 많이 팔 수 없어요. {symbol} 보유 {_shares_text(held, currency)}",
                 400, ticker=symbol, held_shares=held)
+    elif amount_value is not None and amount_value > 0:
+        # 금액 기준 매도 — 그 금액에 해당하는 수량을 현재가로 내림해 판다(비용은 매도대금에서 뺀다).
+        sell_shares = _round_shares(amount_value / float(price), currency)
+        if sell_shares <= 0:
+            raise OrderError(
+                "amount_too_small",
+                f"금액이 현재가({_order_money(price, currency)})보다 작아 1주도 팔 수 없어요. "
+                "금액을 조금 늘리거나 수량·비율로 주문해 주세요.", 400, ticker=symbol)
+        if sell_shares > held:
+            note = "보유 전량"
+    elif ratio_value is not None:
+        if not 0 < ratio_value <= 1:
+            raise OrderError("ratio_invalid", "매도 비율은 0보다 크고 100% 이하여야 해요.", 400,
+                             ticker=symbol)
+        if ratio_value >= 1:
+            sell_shares = held
+        else:
+            sell_shares = _round_shares(held * ratio_value, currency)
+            if sell_shares <= 0:   # 반올림으로 0주가 되면 최소 단위만큼(보유 이하로) 올린다
+                sell_shares = min(held, 1.0 if currency == "KRW" else 0.0001)
+            note = f"보유의 {ratio_value * 100:.0f}%"
+    else:
+        sell_shares = held
+    sell_shares = min(sell_shares, held)
     if sell_shares <= 0:
         raise OrderError("shares_invalid", "매도할 수량이 0이에요. 수량을 확인해 주세요.")
     result = _execute_sell(position, float(price), float(rate), sell_shares / held, reason, run_id,

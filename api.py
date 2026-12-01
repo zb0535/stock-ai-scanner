@@ -1205,6 +1205,11 @@ def get_stock_detail(ticker: str):
     close = hist["Close"] if hist is not None and not hist.empty else pd.Series(dtype=float)
 
     levels = {}
+    history = []
+    if not close.empty:
+        tail = close.tail(60)
+        history = [{"date": str(stamp)[:10], "close": round(float(value), 4)}
+                   for stamp, value in tail.items() if not pd.isna(value)]
     if not close.empty:
         levels = {
             "current": round(float(close.iloc[-1]), 2),
@@ -1249,7 +1254,9 @@ def get_stock_detail(ticker: str):
             name = None
 
     return _json_safe({"ticker": sym, "name": name, "currency": currency,
-                       "levels": levels, "quarters": quarters, "price_source": price_source})
+                       "levels": levels, "quarters": quarters, "price_source": price_source,
+                       # 보유 종목 카드의 미니 그래프용 최근 종가(최대 60개) — 기존 필드는 그대로 둔다
+                       "history": history})
 
 
 # --- AI 모의투자(페이퍼 트레이딩) ------------------------------------------------
@@ -1807,7 +1814,9 @@ class PaperOrderRequest(BaseModel):
     - 종목: `ticker`(예: `NVDA` · `005930.KS`) 또는 `query`(종목명·코드·자연어).
       종목명이 여러 종목에 걸치면 404(`symbol_ambiguous`)로 후보 목록을 돌려준다.
     - `shares`: 수량(한국은 1주 정수·미국은 소수점 4자리). 매도에서 비우면 전량.
-    - `amount`: 매수 금액(원화, 수수료 포함) — `shares` 대신 쓸 수 있다.
+    - `amount`: 금액(수수료 포함) — **계좌 통화 그대로**다(한국 계좌 원·미국 계좌 달러).
+      매수에서는 `shares` 대신 쓸 수 있고, 매도에서는 그 금액만픔의 수량을 현재가로 내림해 판다.
+    - `ratio`: 매도 보유 비율(0~1) — 25%·50%·전량(`1`) 버튼용.
     """
 
     market: str | None = None
@@ -1817,6 +1826,7 @@ class PaperOrderRequest(BaseModel):
     query: str | None = None
     shares: float | None = None
     amount: float | None = None
+    ratio: float | None = None
 
 
 @app.post("/api/paper/order")
@@ -1838,7 +1848,7 @@ def paper_order(req: PaperOrderRequest, request: Request):
     try:
         order = paper_trading.manual_order(
             side=req.side, user_id=target, market=market, ticker=req.ticker, query=req.query,
-            shares=req.shares, amount=req.amount)
+            shares=req.shares, amount=req.amount, ratio=req.ratio)
     except paper_trading.OrderError as exc:
         detail = {"code": exc.code, "message": exc.message}
         if exc.extra:
@@ -1854,6 +1864,31 @@ def paper_order(req: PaperOrderRequest, request: Request):
                 market=order.get("market") or market, use_cache=False, user_id=target,
                 include_broker=bool(user.get("is_admin")),
                 include_custom_prompt=bool(target == int(user["id"]) or user.get("is_admin")))}
+
+
+@app.get("/api/paper/position/{ticker}")
+def paper_position(ticker: str, request: Request, market: str = "US", points: int = 60):
+    """📈 보유 종목 상세 — 평가 행 + 최근 종가 시계열(그래프).
+
+    보유 종목 카드를 누를 때 부른다(본인 계좌만). 보유하지 않은 종목은 404(`no_position`).
+    `history`는 `[{"date": "2026-11-28", "close": 71_200.0}, ...]`(기본 최근 60개)로,
+    이미 캐시된 일별 종가를 쓰기 때문에 그래프 한 번에 추가 다운로드가 거의 없다.
+    """
+    user = _paper_user(request)
+    try:
+        return paper_trading.position_detail(
+            user_id=user["id"], market=market, ticker=ticker,
+            points=max(10, min(120, int(points or 60))))
+    except paper_trading.OrderError as exc:
+        detail = {"code": exc.code, "message": exc.message}
+        if exc.extra:
+            detail.update(exc.extra)
+        raise HTTPException(status_code=exc.status, detail=detail) from exc
+    except ValueError as exc:
+        raise _paper_value_error(exc) from exc
+    except Exception as exc:
+        logger.exception("보유 종목 상세 실패: %s", exc)
+        raise HTTPException(status_code=503, detail="paper_position_failed") from exc
 
 
 # --- 체결 푸시 알림(FCM) ------------------------------------------------------

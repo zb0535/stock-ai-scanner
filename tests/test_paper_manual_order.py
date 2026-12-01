@@ -42,6 +42,10 @@ def kr_prices(price):
     return lambda symbols: ({sym: float(price) for sym in symbols}, {sym: "test" for sym in symbols})
 
 
+def us_prices(price):
+    return lambda symbols: ({sym: float(price) for sym in symbols}, {sym: "finnhub_quote" for sym in symbols})
+
+
 def fake_resolve(rows):
     """`stock_ask.resolve` 대체 — `[(티커, 이름), ...]`를 후보 dict로."""
     def _resolve(query):
@@ -115,14 +119,42 @@ class FillTests(ManualOrderCase):
 
     def test_us_buy_supports_fractional_shares_and_the_fx_rate(self):
         result = self.order(side="buy", market="US", ticker="NVDA", shares=1.25,
-                            price_fn=lambda symbols: ({sym: 182.35 for sym in symbols},
-                                                      {sym: "finnhub_quote" for sym in symbols}))
+                            price_fn=us_prices(182.35))
         self.assertEqual(result["shares"], 1.25)
         self.assertEqual(result["fx_rate"], FX)
         self.assertAlmostEqual(result["amount_krw"], round(1.25 * 182.35 * FX, 2), places=2)
         self.assertGreater(result["fee_krw"], 0)
         self.assertAlmostEqual(result["cash_krw"], SEED - result["amount_krw"] - result["fee_krw"],
                                places=2)
+
+    # --- 금액 기준 매수 — 금액은 **계좌 통화**다(한국 원·미국 달러) -------------------
+
+    def test_us_buy_by_amount_reads_the_number_as_dollars(self):
+        """미국 계좌에서 100 = $100. 환율로 원화 예산을 잡고 수수료까지 그 안에서 산다."""
+        result = self.order(side="buy", market="US", ticker="NVDA", amount=100,
+                            price_fn=us_prices(182.35))
+        self.assertEqual(result["currency"], "USD")
+        self.assertEqual(result["shares"], 0.5475)                 # 100 / (182.35 × 1.0015) 내림
+        self.assertAlmostEqual(result["amount_krw"], round(0.5475 * 182.35 * FX, 2), places=2)
+        self.assertAlmostEqual(result["amount_native"], round(0.5475 * 182.35, 4), places=4)
+        self.assertLessEqual(result["amount_krw"] + result["fee_krw"], 100 * FX + 0.01)
+        self.assertAlmostEqual(result["cash_krw"], SEED - result["amount_krw"] - result["fee_krw"],
+                               places=2)
+
+    def test_us_amount_of_ten_is_ten_dollars_not_ten_won(self):
+        """예전처럼 원화로 읽으면 10원 < 최소 주문(10,000원)에 걸렸을 금액이다."""
+        result = self.order(side="buy", market="US", ticker="NVDA", amount=10,
+                            price_fn=us_prices(182.35))
+        self.assertGreater(result["shares"], 0)
+        self.assertAlmostEqual(result["amount_krw"], round(result["shares"] * 182.35 * FX, 2),
+                               places=2)
+        self.assertLess(result["amount_krw"], 10 * FX + 1)
+
+    def test_korean_amount_below_the_minimum_is_rejected_with_the_amount(self):
+        with self.assertRaises(paper_trading.OrderError) as ctx:
+            self.order(side="buy", market="KR", ticker="005930.KS", amount=5_000)
+        self.assertEqual(ctx.exception.code, "amount_too_small")
+        self.assertIn("최소 주문 금액", ctx.exception.message)
 
     def test_korean_fractional_shares_are_floored_with_a_note(self):
         result = self.order(side="buy", market="KR", ticker="005930.KS", shares=3.7)
@@ -154,6 +186,51 @@ class FillTests(ManualOrderCase):
                             price_fn=kr_prices(70_000))
         self.assertEqual(result["shares"], 2.0)
         self.assertEqual(self.positions(), [])
+
+    # --- 금액·비율 기준 매도 ------------------------------------------------------
+
+    def test_sell_by_amount_sells_matching_whole_shares(self):
+        self.order(side="buy", market="KR", ticker="005930.KS", shares=4)
+        result = self.order(side="sell", market="KR", ticker="005930.KS", amount=150_000)
+        self.assertEqual(result["shares"], 2.0)                    # 150,000 / 70,000 = 2.14 → 2주
+        self.assertAlmostEqual(self.positions()[0]["shares"], 2.0, places=6)
+
+    def test_sell_by_amount_below_one_share_is_rejected(self):
+        self.order(side="buy", market="KR", ticker="005930.KS", shares=1)
+        with self.assertRaises(paper_trading.OrderError) as ctx:
+            self.order(side="sell", market="KR", ticker="005930.KS", amount=1_000)
+        self.assertEqual(ctx.exception.code, "amount_too_small")
+        self.assertIn("1주도 팔 수 없어요", ctx.exception.message)
+        self.assertEqual(len(self.positions()), 1)
+
+    def test_sell_by_amount_over_the_holdings_sells_everything_with_a_note(self):
+        self.order(side="buy", market="US", ticker="NVDA", shares=1.25, price_fn=us_prices(182.35))
+        result = self.order(side="sell", market="US", ticker="NVDA", amount=10_000,
+                            price_fn=us_prices(182.35))
+        self.assertEqual(result["shares"], 1.25)
+        self.assertIn("보유 전량", result["message"])
+        self.assertEqual(self.positions("US"), [])
+
+    def test_sell_by_ratio_sells_a_part_and_keeps_the_rest(self):
+        self.order(side="buy", market="KR", ticker="005930.KS", shares=4)
+        result = self.order(side="sell", market="KR", ticker="005930.KS", ratio=0.5)
+        self.assertEqual(result["shares"], 2.0)
+        self.assertIn("보유의 50%", result["message"])
+        self.assertAlmostEqual(self.positions()[0]["shares"], 2.0, places=6)
+
+    def test_sell_by_ratio_one_closes_the_position_exactly(self):
+        self.order(side="buy", market="US", ticker="NVDA", shares=1.2345, price_fn=us_prices(182.35))
+        result = self.order(side="sell", market="US", ticker="NVDA", ratio=1,
+                            price_fn=us_prices(182.35))
+        self.assertEqual(result["shares"], 1.2345)                 # 반올림 오차로 남기지 않는다
+        self.assertEqual(self.positions("US"), [])
+
+    def test_sell_by_ratio_keeps_fractional_units_on_a_us_position(self):
+        self.order(side="buy", market="US", ticker="NVDA", shares=2.0, price_fn=us_prices(182.35))
+        result = self.order(side="sell", market="US", ticker="NVDA", ratio=0.25,
+                            price_fn=us_prices(182.35))
+        self.assertEqual(result["shares"], 0.5)
+        self.assertAlmostEqual(self.positions("US")[0]["shares"], 1.5, places=6)
 
     def test_order_records_are_visible_in_recent_trades(self):
         self.order(side="buy", market="KR", ticker="005930.KS", shares=1)
@@ -213,6 +290,30 @@ class RejectionTests(ManualOrderCase):
     def test_amount_below_the_minimum_order_is_rejected(self):
         self.assertRejected("amount_too_small", 400, side="buy", market="KR",
                             ticker="005930.KS", amount=5_000)
+
+    def test_us_amount_below_the_minimum_is_rejected_in_dollars(self):
+        error = self.assertRejected("amount_too_small", 400, side="buy", market="US",
+                                    ticker="NVDA", amount=1, price_fn=us_prices(182.35))
+        self.assertIn("₩10,000", error.message)
+        self.assertIn("$1.00", error.message)
+        self.assertEqual(self.positions("US"), [])
+
+    def test_us_amount_over_cash_states_the_dollar_amount(self):
+        error = self.assertRejected("insufficient_cash", 400, side="buy", market="US",
+                                    ticker="NVDA", amount=10_000, price_fn=us_prices(182.35))
+        self.assertEqual(error.extra["currency"], "USD")
+        self.assertAlmostEqual(error.extra["required_native"], 10_000, places=2)
+        self.assertIn("$", error.message)
+        self.assertAlmostEqual(self.cash("US"), SEED, places=2)
+        self.assertEqual(self.positions("US"), [])
+
+    def test_ratio_out_of_range_is_rejected(self):
+        self.order(side="buy", market="KR", ticker="005930.KS", shares=2)
+        for bad in (0, -0.5, 1.5):
+            with self.subTest(ratio=bad):
+                self.assertRejected("ratio_invalid", 400, side="sell", market="KR",
+                                    ticker="005930.KS", ratio=bad)
+        self.assertAlmostEqual(self.positions()[0]["shares"], 2.0, places=6)
 
     def test_korean_shares_below_one_are_rejected(self):
         self.assertRejected("shares_integer", 400, side="buy", market="KR",
@@ -327,6 +428,27 @@ class ApiOrderTests(ManualOrderCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["order"]["side"], "sell")
         self.assertEqual(response.json()["status"]["positions"], [])
+
+    def test_buy_by_amount_on_a_us_account_takes_dollars(self):
+        _, token = self.token("민수")
+        with patch.object(paper_trading, "default_prices", side_effect=us_prices(182.35)):
+            response = self.post({"market": "US", "side": "buy", "ticker": "NVDA",
+                                  "amount": 100}, token)
+        self.assertEqual(response.status_code, 200, response.text)
+        order = response.json()["order"]
+        self.assertEqual(order["currency"], "USD")
+        self.assertEqual(order["shares"], 0.5475)
+        self.assertAlmostEqual(order["amount_native"], round(0.5475 * 182.35, 4), places=4)
+        self.assertLessEqual(order["amount_krw"] + order["fee_krw"], 100 * FX + 0.01)
+
+    def test_sell_by_ratio_is_forwarded_and_filled(self):
+        _, token = self.token("민수")
+        self.post({"market": "KR", "side": "buy", "ticker": "005930.KS", "shares": 4}, token)
+        response = self.post({"market": "KR", "side": "sell", "ticker": "005930.KS",
+                              "ratio": 0.5}, token)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["order"]["shares"], 2.0)
+        self.assertEqual(len(response.json()["status"]["positions"]), 1)
 
     def test_friend_cannot_order_on_the_admins_account(self):
         admin = paper_auth.ensure_admin(self.db_path)

@@ -47,6 +47,17 @@ const nativePrice = (value, currency) => {
   return `$${Number(value).toLocaleString(undefined, { maximumFractionDigits: 4 })}`;
 };
 
+// 주문 입력 파싱 — 쉼표(1,000)·소수 쉼표(1,5) 모두 받는다.
+const parseOrderNumber = (text) => {
+  const cleaned = String(text ?? "").replace(/,/g, "").replace(/\s/g, "");
+  const value = Number(cleaned);
+  return Number.isFinite(value) ? value : 0;
+};
+
+// 수량 내림 — 한국은 1주 정수, 미국은 0.0001주 단위(서버와 같은 규칙).
+const floorShares = (value, currency) =>
+  currency === "KRW" ? Math.floor(value + 1e-9) : Math.floor((value + 1e-9) * 10000) / 10000;
+
 const sharesLabel = (row) =>
   row.currency === "KRW"
     ? `${Number(row.shares).toLocaleString("ko-KR")}주`
@@ -61,6 +72,302 @@ const feeRow = (policy, market, side) => {
   if (Number(row.fx_spread_pct) > 0) parts.push(`환전 스프레드 ${row.fx_spread_pct}%`);
   return { total: row.total_pct, detail: parts.join(" + ") };
 };
+
+// 📈 보유 종목 카드 클릭 — 미니 주가 그래프 + 추가 매수·매도 시트.
+// 서버(`GET /api/paper/position/{ticker}`)가 주는 최근 종가(최대 60개)를 SVG 라인으로 그리고
+// 내 평단가를 점선으로 겹쳐서 고른다. 주문은 직접 주문(`/api/paper/order`)과 같은 규칙을 쓴다.
+function MiniPriceChart({ history, avgPrice, currency }) {
+  const rows = (history || []).filter((row) => Number.isFinite(Number(row?.close)));
+  if (rows.length < 2) {
+    return <div className="list-empty">가격 이력을 불러오지 못했어요(주문은 그대로 넣을 수 있어요).</div>;
+  }
+  const W = 600;
+  const H = 180;
+  const PAD = 12;
+  const closes = rows.map((row) => Number(row.close));
+  const avg = Number(avgPrice) > 0 ? Number(avgPrice) : null;
+  const values = avg === null ? closes : [...closes, avg];
+  const min = Math.min(...values);
+  const max = Math.max(...values);
+  const span = max - min || Math.max(Math.abs(max) * 0.01, 1);
+  const px = (index) => PAD + (index / Math.max(closes.length - 1, 1)) * (W - PAD * 2);
+  const py = (value) => H - PAD - ((value - min) / span) * (H - PAD * 2);
+  const line = closes
+    .map((value, index) => `${index === 0 ? "M" : "L"}${px(index).toFixed(1)},${py(value).toFixed(1)}`)
+    .join(" ");
+  const area = `${line} L${px(closes.length - 1).toFixed(1)},${H - PAD} L${px(0).toFixed(1)},${H - PAD} Z`;
+  const last = closes[closes.length - 1];
+  const high = Math.max(...closes);
+  const low = Math.min(...closes);
+  const up = last >= closes[0];
+  const stroke = up ? "#34d399" : "#f87171";
+  return (
+    <div className="price-chart-wrap">
+      <svg className="price-chart" viewBox={`0 0 ${W} ${H}`} role="img"
+        aria-label={`최근 ${rows.length}거래일 종가 그래프`}>
+        <path d={area} fill={stroke} opacity="0.12" />
+        <path d={line} fill="none" stroke={stroke} strokeWidth="2" strokeLinejoin="round" />
+        {avg !== null && (
+          <line x1={PAD} x2={W - PAD} y1={py(avg)} y2={py(avg)}
+            stroke="#fbbf24" strokeWidth="1.4" strokeDasharray="5 4" />
+        )}
+        <circle cx={px(closes.length - 1)} cy={py(last)} r="3.4" fill={stroke} />
+      </svg>
+      <div className="price-chart-legend">
+        <span>{rows[0]?.date} ~ {rows[rows.length - 1]?.date}</span>
+        <span>최고 {nativePrice(high, currency)}</span>
+        <span>최저 {nativePrice(low, currency)}</span>
+        {avg !== null && <span className="avg">평단 {nativePrice(avg, currency)}</span>}
+        <span>현재 {nativePrice(last, currency)}</span>
+      </div>
+    </div>
+  );
+}
+
+function PositionSheet({
+  position,
+  side: initialSide,
+  market,
+  session,
+  feePolicy,
+  cashKrw,
+  onClose,
+  onOrdered,
+  onUnauthorized,
+}) {
+  const ticker = position?.ticker || "";
+  const [detail, setDetail] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
+  const [side, setSide] = useState(initialSide === "sell" ? "sell" : "buy");
+  const [mode, setMode] = useState("shares");
+  const [shares, setShares] = useState("");
+  const [amount, setAmount] = useState("");
+  const [ratio, setRatio] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState("");
+  const [error, setError] = useState("");
+  const [reload, setReload] = useState(0);
+
+  useEffect(() => {
+    if (!ticker) return undefined;
+    let alive = true;
+    (async () => {
+      setLoading(true);
+      setLoadError("");
+      try {
+        const res = await fetch(
+          `${API_BASE}/api/paper/position/${encodeURIComponent(ticker)}?market=${market}`,
+          { headers: authHeaders(session) }
+        );
+        if (res.status === 401) {
+          onUnauthorized?.();
+          throw new Error("로그인이 만료됐어요. 다시 로그인해 주세요.");
+        }
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(apiError(body, res.status, "보유 종목 정보를 불러오지 못했어요"));
+        if (alive) setDetail(body);
+      } catch (err) {
+        if (alive) setLoadError(err.message);
+      } finally {
+        if (alive) setLoading(false);
+      }
+    })();
+    return () => { alive = false; };
+  }, [ticker, market, session, onUnauthorized, reload]);
+
+  const row = detail?.position || position || {};
+  const currency = detail?.currency || row.currency || (market === "KR" ? "KRW" : "USD");
+  const price = Number(detail?.price || row.current_price) || null;
+  const fxRate = currency === "KRW" ? 1 : Number(detail?.fx_rate) || 1;
+  const held = Number(row.shares) || 0;
+  const avgPrice = Number(row.avg_price) || null;
+  const feePct = Number(feePolicy?.[market]?.[side]?.total_pct ?? 0);
+  const cashNative = Number(cashKrw || 0) / fxRate;
+  const holdValueNative = held * (price || 0);
+  const amountValue = parseOrderNumber(amount);
+  const sharesValue = parseOrderNumber(shares);
+  const previewShares = (() => {
+    if (mode !== "amount") return sharesValue > 0 ? sharesValue : null;
+    if (side === "sell" && ratio !== null) {
+      return ratio >= 1 ? held : floorShares(held * ratio, currency);
+    }
+    if (!(amountValue > 0) || !price) return null;
+    const raw = side === "buy" ? amountValue / (price * (1 + feePct / 100)) : amountValue / price;
+    return floorShares(raw, currency);
+  })();
+  const previewKrw = previewShares && price ? previewShares * price * fxRate : null;
+  const estimate = previewKrw === null
+    ? null
+    : side === "buy" ? previewKrw * (1 + feePct / 100) : previewKrw * (1 - feePct / 100);
+
+  const applyQuick = (fraction) => {
+    setError("");
+    if (side === "buy") {
+      const base = cashNative * fraction;
+      setRatio(null);
+      setMode("amount");
+      setAmount(String(currency === "KRW" ? Math.floor(base) : Math.floor(base * 100) / 100));
+      return;
+    }
+    const base = holdValueNative * fraction;
+    setMode("amount");
+    setRatio(fraction);
+    setAmount(String(currency === "KRW" ? Math.floor(base) : Math.floor(base * 100) / 100));
+  };
+
+  const submit = async () => {
+    if (busy || !ticker) return;
+    const body = { market, side, ticker };
+    if (mode === "amount") {
+      if (side === "sell" && ratio !== null) {
+        body.ratio = ratio;
+      } else if (amountValue > 0) {
+        body.amount = amountValue;
+      } else {
+        setError("금액을 입력해 주세요.");
+        return;
+      }
+    } else if (sharesValue > 0) {
+      body.shares = sharesValue;
+    } else {
+      setError("수량을 입력해 주세요.");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    setNote("");
+    try {
+      const res = await fetch(`${API_BASE}/api/paper/order`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...authHeaders(session) },
+        body: JSON.stringify(body),
+      });
+      if (res.status === 401) {
+        onUnauthorized?.();
+        throw new Error("로그인이 만료됐어요. 다시 로그인해 주세요.");
+      }
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(apiError(payload, res.status, "주문을 넣지 못했습니다"));
+      setNote(payload.order?.message || "주문이 체결됐어요.");
+      if (payload.status) onOrdered?.(payload.status);
+      setShares("");
+      setAmount("");
+      setRatio(null);
+      setReload((value) => value + 1);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="position-sheet-backdrop" role="presentation" onClick={onClose}>
+      <div
+        className="position-sheet"
+        role="dialog"
+        aria-modal="true"
+        aria-label={`${row.name || ticker} 보유 상세`}
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="position-sheet-head">
+          <div>
+            <b>{row.name || ticker}</b>
+            <span className={`mini-tag ${market === "KR" ? "kr" : ""}`}>{ticker}</span>
+            <em className="sub">
+              {sharesLabel({ shares: held, currency })} · 평단 {nativePrice(avgPrice, currency)}
+            </em>
+          </div>
+          <button type="button" className="ghost" onClick={onClose}>닫기</button>
+        </div>
+
+        {loading && !detail ? (
+          <div className="list-empty">가격 그래프 불러오는 중...</div>
+        ) : (
+          <MiniPriceChart history={detail?.history} avgPrice={avgPrice} currency={currency} />
+        )}
+        {loadError && <p className="paper-note">⚠️ {loadError}</p>}
+
+        <div className="position-sheet-stats">
+          <span>현재가 <b>{nativePrice(price, currency)}</b></span>
+          <span>평가 <b>{won(row.market_value_krw)}</b></span>
+          <span className={retClass(row.pnl_pct)}>
+            평가손익 {pct(row.pnl_pct)} <em>{won(row.pnl_krw)}</em>
+          </span>
+          <span>보유 현금 <b>{nativePrice(cashNative, currency)}</b></span>
+        </div>
+
+        <div className="seg paper-order-side position-sheet-side">
+          <button type="button" className={side === "buy" ? "active" : ""}
+            onClick={() => { setSide("buy"); setError(""); setNote(""); setRatio(null); }}>
+            추가 매수
+          </button>
+          <button type="button" className={side === "sell" ? "active" : ""}
+            onClick={() => { setSide("sell"); setError(""); setNote(""); setRatio(null); }}>
+            매도
+          </button>
+        </div>
+
+        <div className="seg paper-order-mode">
+          <button type="button" className={mode === "shares" ? "active" : ""}
+            onClick={() => setMode("shares")}>수량</button>
+          <button type="button" className={mode === "amount" ? "active" : ""}
+            onClick={() => setMode("amount")}>금액</button>
+        </div>
+
+        {mode === "shares" ? (
+          <label className="position-sheet-input">
+            수량 ({currency === "KRW" ? "1주 단위" : "0.0001주 단위"})
+            <input inputMode="decimal" value={shares}
+              onChange={(event) => setShares(event.target.value.replace(/[^0-9.]/g, "").slice(0, 12))}
+              placeholder={currency === "KRW" ? "1" : "0.5"} />
+            <em>{side === "sell" ? `보유 ${sharesLabel({ shares: held, currency })}` : `최소 주문 ${won(10000)}`}</em>
+          </label>
+        ) : (
+          <label className="position-sheet-input">
+            금액 ({currency === "KRW" ? "원" : "달러"} · 수수료 포함)
+            <input inputMode="decimal" value={amount}
+              onChange={(event) => {
+                setAmount(event.target.value.replace(/[^0-9.,]/g, "").slice(0, 15));
+                setRatio(null);
+              }}
+              placeholder={currency === "KRW" ? "100000" : "50"} />
+            <em>
+              {side === "buy"
+                ? `쓸 수 있는 현금 ${nativePrice(cashNative, currency)}`
+                : `보유 평가 ${nativePrice(holdValueNative, currency)}`}
+            </em>
+          </label>
+        )}
+
+        <div className="paper-order-quick">
+          <button type="button" className="ghost" onClick={() => applyQuick(0.25)}>25%</button>
+          <button type="button" className="ghost" onClick={() => applyQuick(0.5)}>50%</button>
+          <button type="button" className="ghost" onClick={() => applyQuick(1)}>
+            {side === "buy" ? "최대" : "전량"}
+          </button>
+          {estimate !== null && (
+            <em className="sub">
+              예상 {side === "buy" ? "지출" : "입금"} {won(estimate)}
+              {previewShares > 0 ? ` · 약 ${currency === "KRW"
+                ? `${Math.round(previewShares).toLocaleString("ko-KR")}주`
+                : `${previewShares.toLocaleString(undefined, { maximumFractionDigits: 4 })}주`}` : ""}
+            </em>
+          )}
+        </div>
+
+        <button type="button" className={`run-btn ${side === "sell" ? "sell" : ""}`}
+          onClick={submit} disabled={busy || loading && !detail}>
+          {busy ? "주문 중..." : `${side === "buy" ? "🛒 추가 매수" : "💸 매도"} 주문 실행`}
+        </button>
+
+        {note && <p className="paper-note">✅ {note}</p>}
+        {error && <p className="paper-note error">⚠️ {error}</p>}
+      </div>
+    </div>
+  );
+}
 
 function FeePolicyNote({ policy }) {
   if (!policy?.KR || !policy?.US) return null;
@@ -205,8 +512,8 @@ function LeaderboardCard({ rows, me, isAdmin, onDelete, onResetPin, onStrategy, 
   );
 }
 
-// 닉네임 + 4자리 PIN 입력 시트(처음 입장·계정 전환·로그아웃).
 // 🔑 PIN 변경/초기화 시트 — 본인은 현재 PIN을 함께, 관리자는 다른 지인 PIN을 바로 재설정.
+//   (로그인·회원가입은 진입 게이트(LoginGate)가 맡는다 — 이 화면에는 계정 전환/자동 가입 경로가 없다.)
 function PinDialog({ target, needCurrent, busy, error, onSubmit, onClose }) {
   const [currentPin, setCurrentPin] = useState("");
   const [newPin, setNewPin] = useState("");
@@ -377,9 +684,16 @@ export default function PaperTradingView({ session, onLogout, onUnauthorized }) 
   const [orderSearching, setOrderSearching] = useState(false);
   const [orderPick, setOrderPick] = useState(null);
   const [orderShares, setOrderShares] = useState("");
+  // 수량/금액 입력 모드 — 금액은 계좌 통화(한국 원·미국 달러) 그대로 넣는다.
+  const [orderMode, setOrderMode] = useState("shares");
+  const [orderAmount, setOrderAmount] = useState("");
+  // 매도 빠른 버튼(25%·50%·전량)을 누른 비율 — 직접 금액을 고치면 null로 돌아간다.
+  const [orderRatio, setOrderRatio] = useState(null);
   const [orderBusy, setOrderBusy] = useState(false);
   const [orderNote, setOrderNote] = useState("");
   const [orderError, setOrderError] = useState("");
+  // 📈 보유 종목 클릭 시트 — `{ row, side }`. 닫으면 null.
+  const [positionSheet, setPositionSheet] = useState(null);
   const [toggleBusy, setToggleBusy] = useState(false);
   const [ranking, setRanking] = useState(null);
   // 🔑 PIN 변경/초기화 시트 — null이면 닫혀 있다. `{ mode: "self" }` 또는 `{ mode: "admin", row }`.
@@ -642,7 +956,7 @@ export default function PaperTradingView({ session, onLogout, onUnauthorized }) 
     }
   };
 
-  // 🛒 직접 매수·매도 — 종목 검색(디바운스) → 후보 목록에서 고르기 → 수량 입력 → 주문.
+  // 🛒 직접 매수·매도 — 종목 검색(디바운스) → 후보 목록에서 고르기 → 수량·금액 입력 → 주문.
   useEffect(() => {
     const term = orderTerm.trim();
     if (!term) {
@@ -682,6 +996,8 @@ export default function PaperTradingView({ session, onLogout, onUnauthorized }) 
     setOrderPick(null);
     setOrderError("");
     setOrderNote("");
+    setOrderAmount("");
+    setOrderRatio(null);
   }, [market]);
 
   const pickOrderStock = (row) => {
@@ -692,24 +1008,9 @@ export default function PaperTradingView({ session, onLogout, onUnauthorized }) 
     setOrderNote("");
   };
 
-  // 보유 종목 옆 "매도" — 그 종목으로 매도 폼을 채운다.
-  const prefillSell = (row) => {
-    setOrderSide("sell");
-    setOrderPick({
-      ticker: row.ticker,
-      name: row.name || row.ticker,
-      currency: row.currency,
-      price: row.current_price,
-      market: row.market || market,
-    });
-    setOrderShares(row.currency === "KRW" ? String(Math.round(row.shares)) : String(row.shares));
-    setOrderTerm("");
-    setOrderResults([]);
-    setOrderError("");
-    setOrderNote("");
-    if (typeof window !== "undefined") {
-      window.document?.getElementById("paper-order-panel")?.scrollIntoView?.({ behavior: "smooth", block: "center" });
-    }
+  // 📈 보유 종목 행을 누르면 그 종목의 주가 그래프 + 추가 매수·매도 시트를 연다.
+  const openPositionSheet = (row, side = "buy") => {
+    setPositionSheet({ row, side });
   };
 
   const submitOrder = async () => {
@@ -718,10 +1019,24 @@ export default function PaperTradingView({ session, onLogout, onUnauthorized }) 
       setOrderError("종목을 먼저 검색해서 골라 주세요.");
       return;
     }
-    const sharesValue = Number(String(orderShares).replace(",", "."));
-    if (!Number.isFinite(sharesValue) || sharesValue <= 0) {
-      setOrderError("수량을 입력해 주세요.");
-      return;
+    const body = { market, side: orderSide, ticker: orderPick.ticker };
+    if (orderMode === "amount") {
+      const amountValue = parseOrderNumber(orderAmount);
+      if (orderSide === "sell" && orderRatio !== null) {
+        body.ratio = orderRatio;                   // 빠른 버튼은 보유 비율로 정확히 판다(전량 포함)
+      } else if (amountValue > 0) {
+        body.amount = amountValue;                 // 계좌 통화 그대로(한국 원·미국 달러)
+      } else {
+        setOrderError("금액을 입력해 주세요.");
+        return;
+      }
+    } else {
+      const sharesValue = parseOrderNumber(orderShares);
+      if (!(sharesValue > 0)) {
+        setOrderError("수량을 입력해 주세요.");
+        return;
+      }
+      body.shares = sharesValue;
     }
     setOrderBusy(true);
     setOrderError("");
@@ -730,22 +1045,19 @@ export default function PaperTradingView({ session, onLogout, onUnauthorized }) 
       const res = await fetch(`${API_BASE}/api/paper/order`, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...authHeaders(session) },
-        body: JSON.stringify({
-          market,
-          side: orderSide,
-          ticker: orderPick.ticker,
-          shares: sharesValue,
-        }),
+        body: JSON.stringify(body),
       });
-      const body = await res.json().catch(() => ({}));
+      const payload = await res.json().catch(() => ({}));
       if (res.status === 401) {
         onUnauthorized?.();
         throw new Error("로그인이 만료됐어요. 다시 로그인해 주세요.");
       }
-      if (!res.ok) throw new Error(apiError(body, res.status, "주문을 넣지 못했습니다"));
-      setOrderNote(body.order?.message || "주문이 체결됐어요.");
-      if (body.status) apply(body.status);
+      if (!res.ok) throw new Error(apiError(payload, res.status, "주문을 넣지 못했습니다"));
+      setOrderNote(payload.order?.message || "주문이 체결됐어요.");
+      if (payload.status) apply(payload.status);
       setOrderShares("");
+      setOrderAmount("");
+      setOrderRatio(null);
       loadRanking();
     } catch (err) {
       setOrderError(err.message);
@@ -790,14 +1102,53 @@ export default function PaperTradingView({ session, onLogout, onUnauthorized }) 
 
   // 🛒 주문 예상 금액 — 지금 고른 종목의 현재가 × 수량 (+예상 비용). 미국 종목은 환율로 원화 환산.
   const orderPrice = Number(orderPick?.price) || null;
-  const orderQty = Number(String(orderShares).replace(",", ".")) || 0;
   const orderCurrency = orderPick?.currency || (market === "KR" ? "KRW" : "USD");
-  const orderNet = orderPrice && orderQty > 0 ? orderPrice * orderQty : null;
-  const orderKrw = orderNet === null
-    ? null
-    : orderCurrency === "KRW" ? orderNet : orderNet * (Number(account?.fx_rate) || 1);
+  const orderFx = orderCurrency === "KRW" ? 1 : Number(account?.fx_rate) || 1;
   const orderFeePct = Number(feePolicy?.[market]?.[orderSide]?.total_pct ?? 0);
-  const orderEstimate = orderKrw === null ? null : orderKrw * (1 + orderFeePct / 100);
+  const orderAmountValue = parseOrderNumber(orderAmount);
+  const orderHeld = Number((positions.find((row) => row.ticker === orderPick?.ticker) || {}).shares) || 0;
+  const orderCashNative = Number(account?.cash_krw || 0) / orderFx;
+  const orderHoldValueNative = orderHeld * (orderPrice || 0);
+  // 금액·비율 모드에서 지금 입력으로 체결될 수량 미리보기(서버와 같은 내림 규칙).
+  const previewShares = (() => {
+    if (orderMode !== "amount") return null;
+    if (orderSide === "sell" && orderRatio !== null) {
+      return orderRatio >= 1 ? orderHeld : floorShares(orderHeld * orderRatio, orderCurrency);
+    }
+    if (!(orderAmountValue > 0) || !orderPrice) return null;
+    const raw = orderSide === "buy"
+      ? orderAmountValue / (orderPrice * (1 + orderFeePct / 100))
+      : orderAmountValue / orderPrice;
+    return floorShares(raw, orderCurrency);
+  })();
+  const orderNativeValue = previewShares && orderPrice ? previewShares * orderPrice : null;
+  const orderKrw = orderNativeValue === null ? null : orderNativeValue * orderFx;
+  const orderEstimate = orderKrw === null
+    ? null
+    : orderSide === "buy"
+      ? orderKrw * (1 + orderFeePct / 100)
+      : orderKrw * (1 - orderFeePct / 100);
+  const previewSharesText = previewShares === null || previewShares <= 0
+    ? null
+    : orderCurrency === "KRW"
+      ? `${Math.round(previewShares).toLocaleString("ko-KR")}주`
+      : `${previewShares.toLocaleString(undefined, { maximumFractionDigits: 4 })}주`;
+
+  // 25%·50%·최대 버튼 — 매수는 보유 현금 기준, 매도는 보유 평가액 기준(전량은 비율로 정확히).
+  const applyOrderQuick = (fraction) => {
+    setOrderError("");
+    if (orderSide === "buy") {
+      const base = orderCashNative * fraction;
+      const value = orderCurrency === "KRW" ? Math.floor(base) : Math.floor(base * 100) / 100;
+      setOrderRatio(null);
+      setOrderAmount(value > 0 ? String(value) : "");
+      return;
+    }
+    const base = orderHoldValueNative * fraction;
+    const value = orderCurrency === "KRW" ? Math.floor(base) : Math.floor(base * 100) / 100;
+    setOrderRatio(fraction);
+    setOrderAmount(value > 0 ? String(value) : "");
+  };
 
   const chart = useMemo(
     () =>
@@ -960,8 +1311,9 @@ export default function PaperTradingView({ session, onLogout, onUnauthorized }) 
             </h3>
             <p className="score-sub">
               검색으로 종목을 고르면 지금 조회한 현재가로 바로 체결합니다(
-              {market === "KR" ? "한국 주식 1주 단위" : "미국 주식 0.0001주 단위"}). 수수료·증권거래세·환차는
-              AI 매매와 같은 기준으로 붙고, 체결 사유는 [수동 매수]/[수동 매도]로 남습니다.
+              {market === "KR" ? "한국 주식 1주 단위" : "미국 주식 0.0001주 단위"}). 수량으로도, 금액(
+              {market === "KR" ? "원" : "$"})으로도 주문할 수 있고 25%·50%·최대 버튼은 보유 현금·보유 수량 기준입니다.
+              수수료·증권거래세·환차는 AI 매매와 같은 기준으로 붙고, 체결 사유는 [수동 매수]/[수동 매도]로 남습니다.
             </p>
           </div>
           <div className="seg paper-order-side">
@@ -998,16 +1350,70 @@ export default function PaperTradingView({ session, onLogout, onUnauthorized }) 
                   : "미국 종목(S&P 500 밖 중소형주·ETF 포함)만 나옵니다"}
             </em>
           </label>
-          <label>
-            수량 ({market === "KR" ? "1주 단위" : "0.0001주 단위"})
-            <input
-              inputMode="decimal"
-              value={orderShares}
-              onChange={(event) => setOrderShares(event.target.value.replace(/[^0-9.]/g, "").slice(0, 12))}
-              placeholder={market === "KR" ? "3" : "1.5"}
-            />
-            <em>{orderSide === "sell" ? "비우면 전량 매도" : `최소 주문 ${won(10000)}`}</em>
-          </label>
+          <div className="paper-order-qty">
+            <div className="seg paper-order-mode">
+              <button
+                type="button"
+                className={orderMode === "shares" ? "active" : ""}
+                onClick={() => { setOrderMode("shares"); setOrderError(""); }}
+              >
+                수량
+              </button>
+              <button
+                type="button"
+                className={orderMode === "amount" ? "active" : ""}
+                onClick={() => { setOrderMode("amount"); setOrderError(""); }}
+              >
+                금액
+              </button>
+            </div>
+
+            {orderMode === "shares" ? (
+              <label>
+                수량 ({market === "KR" ? "1주 단위" : "0.0001주 단위"})
+                <input
+                  inputMode="decimal"
+                  value={orderShares}
+                  onChange={(event) => setOrderShares(event.target.value.replace(/[^0-9.]/g, "").slice(0, 12))}
+                  placeholder={market === "KR" ? "3" : "1.5"}
+                />
+                <em>{orderSide === "sell" ? "비우면 전량 매도" : `최소 주문 ${won(10000)}`}</em>
+              </label>
+            ) : (
+              <label>
+                금액 ({orderCurrency === "KRW" ? "원" : "달러"} · 수수료 포함)
+                <input
+                  inputMode="decimal"
+                  value={orderAmount}
+                  onChange={(event) => {
+                    setOrderAmount(event.target.value.replace(/[^0-9.,]/g, "").slice(0, 15));
+                    setOrderRatio(null);
+                  }}
+                  placeholder={orderCurrency === "KRW" ? "100000" : "100"}
+                />
+                <em>
+                  {orderSide === "buy"
+                    ? `쓸 수 있는 현금 ${nativePrice(orderCashNative, orderCurrency)}`
+                    : orderHeld > 0
+                      ? `보유 ${sharesLabel({ shares: orderHeld, currency: orderCurrency })} · 평가 ${nativePrice(orderHoldValueNative, orderCurrency)}`
+                      : "이 종목은 보유하고 있지 않아요"}
+                </em>
+              </label>
+            )}
+
+            {orderMode === "amount" && (
+              <div className="paper-order-quick">
+                <button type="button" className="ghost" onClick={() => applyOrderQuick(0.25)}>25%</button>
+                <button type="button" className="ghost" onClick={() => applyOrderQuick(0.5)}>50%</button>
+                <button type="button" className="ghost" onClick={() => applyOrderQuick(1)}>
+                  {orderSide === "buy" ? "최대" : "전량"}
+                </button>
+                {orderSide === "sell" && orderRatio !== null && (
+                  <em className="sub">{orderRatio >= 1 ? "보유 전량" : `보유의 ${Math.round(orderRatio * 100)}%`}</em>
+                )}
+              </div>
+            )}
+          </div>
         </div>
 
         {orderResults.length > 0 && (
@@ -1044,8 +1450,10 @@ export default function PaperTradingView({ session, onLogout, onUnauthorized }) 
 
         {orderEstimate !== null && (
           <p className="paper-note">
-            예상 {orderSide === "buy" ? "지출" : "입금"} {won(orderEstimate)} (수량 {orderQty}
-            {orderCurrency === "KRW" ? "주" : "주"} · 비용 {orderFeePct}% 반영)
+            예상 {orderSide === "buy" ? "지출" : "입금"} {won(orderEstimate)}
+            {previewSharesText ? ` · 약 ${previewSharesText}` : ""}
+            {orderCurrency === "KRW" ? "" : ` (${nativePrice(orderNativeValue, orderCurrency)} 기준 · 환율 ${Math.round(orderFx).toLocaleString("ko-KR")}원)`}
+            {" "}· 비용 {orderFeePct}% 반영
           </p>
         )}
 
@@ -1233,7 +1641,7 @@ export default function PaperTradingView({ session, onLogout, onUnauthorized }) 
             <h3 className="score-title">📦 보유 종목 ({positions.length})</h3>
             <p className="score-sub">
               평가액·손익은 현재 환율로 원화 환산한 값입니다(환차 포함). ‘매도 시 순손익’은 지금 전량 매도할 때
-              수수료·세금을 뺀 실제 손익입니다.
+              수수료·세금을 뺀 실제 손익입니다. 종목을 누르면 주가 그래프와 추가 매수·매도 창이 열립니다.
             </p>
           </div>
         </div>
@@ -1256,13 +1664,22 @@ export default function PaperTradingView({ session, onLogout, onUnauthorized }) 
               </thead>
               <tbody>
                 {positions.map((row) => (
-                  <tr key={row.ticker}>
+                  <tr
+                    key={row.ticker}
+                    className="paper-row"
+                    onClick={() => openPositionSheet(row, "buy")}
+                    title={`${row.name || row.ticker} 그래프·주문`}
+                  >
                     <td>
                       <b>{row.ticker}</b>
                       {row.name && row.name !== row.ticker && (
                         <span className={`mini-tag ${row.market === "KR" ? "kr" : ""}`}>{row.name}</span>
                       )}
-                      <button type="button" className="ghost order-quick" onClick={() => prefillSell(row)}>
+                      <button
+                        type="button"
+                        className="ghost order-quick"
+                        onClick={(event) => { event.stopPropagation(); openPositionSheet(row, "sell"); }}
+                      >
                         매도
                       </button>
                     </td>
@@ -1411,6 +1828,23 @@ export default function PaperTradingView({ session, onLogout, onUnauthorized }) 
             if (pinBusy) return;
             setPinDialog(null);
             setPinError("");
+          }}
+        />
+      )}
+
+      {positionSheet && (
+        <PositionSheet
+          position={positionSheet.row}
+          side={positionSheet.side}
+          market={market}
+          session={session}
+          feePolicy={feePolicy}
+          cashKrw={account?.cash_krw}
+          onClose={() => setPositionSheet(null)}
+          onUnauthorized={onUnauthorized}
+          onOrdered={(status) => {
+            apply(status);
+            loadRanking();
           }}
         />
       )}
