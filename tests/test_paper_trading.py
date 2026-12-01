@@ -867,6 +867,25 @@ class FeeTests(PaperCase):
         self.assertIn("미국 계좌", prompt)
         self.assertIn("다른 시장 종목은 사지도 팔지도 마라", prompt)
 
+    def test_prompt_tells_the_ai_to_split_entry_not_wait_for_perfect(self):
+        """매수 지침은 관망 일변도가 아니라 '양호한 후보면 1~3종목 분할 진입'으로 균형을 잡는다."""
+        prompt = paper_trading.build_prompt(
+            paper_store.get_account("US"), ["US"], 740_000, 996_000, [],
+            {"US": [us("MSFT", 100)]}, {"rate": 1280.0, "source": "test"})
+        self.assertIn("1~3종목", prompt)
+        self.assertIn("expected_value_10d_pct", prompt)
+        self.assertIn("완벽한 조건만 기다리지 말고", prompt)
+        # 서버가 강제하는 고점 추격 차단·관망 예외는 그대로 남긴다.
+        self.assertIn("고점 추격", prompt)
+        self.assertIn("뚜렷한 하락장", prompt)
+
+    def test_prompt_skips_buy_rules_for_sell_only_account(self):
+        prompt = paper_trading.build_prompt(
+            paper_store.get_account("US"), ["US"], 740_000, 996_000, [],
+            {"US": [us("MSFT", 100)]}, {"rate": 1280.0, "source": "test"},
+            allow_buys=False)
+        self.assertNotIn("1~3종목", prompt)
+
     def test_status_exposes_fee_policy(self):
         body = paper_trading.status(price_fn=self.prices({}), fx_fn=self.fx())
         self.assertEqual(body["fee_policy"]["KR"]["sell"]["total_pct"], 0.195)
