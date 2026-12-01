@@ -14,6 +14,7 @@
 10. HTTP 표면: GET /api/paper/status?market=, POST /api/paper/configure, POST /api/paper/run
 11. 거래 비용: 매수 예산에 수수료 포함(현금 음수 금지)·매도 수수료+증권거래세·실현손익 순액
 12. DB 마이그레이션: 예전 단일 계좌 SQLite 파일을 계좌 2개 구조로 안전하게 옮긴다
+13. 공통 규칙: 분할 익절(+12%에 절반, 포지션당 1회, 한국 1주 예외) · 매도 후 추격 매수 금지(5일·직전 매도가 -5%)
 
 실행: python -m unittest discover -s tests -v
 """
@@ -826,7 +827,10 @@ class FeeTests(PaperCase):
         self.assertIn("순손익", result["sells"][0]["reason"])
 
     def test_take_profit_rule_counts_fees_too(self):
-        """+25%에 딱 걸친 종목은 수수료를 빼면 익절 기준에 못 미쳐 팔지 않는다."""
+        """+25%에 딱 걸친 종목은 수수료를 빼면 전량 익절 기준에 못 미쳐 **전량**으로 팔지 않는다.
+
+        다만 순수익률 24.8%는 분할 익절 기준(+12%)을 넘으므로 절반만 먼저 판다(포지션당 1회).
+        """
         paper_store.add_position("005930.KS", "KR", "KRW", 10.0, 70_000.0, 1.0, 700_000.0,
                                  account_id=2)
         paper_store.update_account({"cash_krw": 930_000}, account_id=2)
@@ -839,7 +843,11 @@ class FeeTests(PaperCase):
                                    ai_call=self.ai({"sells": [], "buys": []}),
                                    candidate_fn=self.candidates({"KR": []}),
                                    price_fn=self.prices({"005930.KS": 87_500}), fx_fn=self.fx())
-        self.assertEqual(result["sells"], [])
+        self.assertEqual(len(result["sells"]), 1)
+        self.assertEqual(result["sells"][0]["shares"], 5.0)          # 전량(10주)이 아니라 절반
+        self.assertIn("분할 익절", result["sells"][0]["reason"])
+        remaining = paper_store.list_positions(account_id=2)[0]
+        self.assertEqual(remaining["shares"], 5.0)
 
     def test_prompt_names_the_account_and_fee_numbers(self):
         paper_store.add_position("MSFT", "US", "USD", 2.0, 100.0, 1300.0, 260_000.0,
@@ -879,6 +887,223 @@ class FeeTests(PaperCase):
                                    price_fn=self.prices({"005930.KS": 71_300}), fx_fn=self.fx())
         self.assertEqual(result["buys"][0]["account_id"], 2)
         self.assertEqual(paper_store.recent_trades(account_id=2)[0]["account_id"], 2)
+
+
+# ---------------------------------------------------------------------------
+# 8-1. 공통 매매 규칙 — 분할 익절 · 매도 후 추격 매수 금지
+# ---------------------------------------------------------------------------
+
+
+def kst_before(days: float) -> str:
+    """테스트용 과거 시각(저장 형식과 같은 KST ISO 문자열)."""
+    return (datetime.now(KST) - timedelta(days=days)).isoformat(timespec="seconds")
+
+
+class PartialTakeProfitTests(PaperCase):
+    """분할 익절: 순수익률 +12%에서 절반만 팔고(포지션당 1회), 나머지는 기존 규칙으로."""
+
+    def _hold_us(self, shares=10.0, price=100.0):
+        paper_store.add_position("AAPL", "US", "USD", shares, price, 1300.0,
+                                 shares * price * 1300.0, account_id=1)
+        paper_store.update_account({"cash_krw": 5_000_000}, account_id=1)
+
+    def _run_us(self, price, ai=None):
+        return paper_trading.run(
+            market="US", force=True,
+            ai_call=ai if ai is not None else self.ai({"sells": [], "buys": []}),
+            candidate_fn=self.candidates({"US": []}),
+            price_fn=self.prices({"AAPL": price}) if price else self.prices({}),
+            fx_fn=self.fx())
+
+    def test_halves_the_position_at_the_partial_threshold(self):
+        self._hold_us()
+        result = self._run_us(113.0)        # 주가 +13% → 수수료·세금 반영 순수익률 ~12.7%
+        self.assertEqual(len(result["sells"]), 1)
+        sell = result["sells"][0]
+        self.assertEqual(sell["shares"], 5.0)
+        self.assertEqual(sell["remaining_shares"], 5.0)
+        self.assertIn("분할 익절", sell["reason"])
+        self.assertEqual(result["buys"], [])
+        self.assertEqual(paper_store.list_positions(account_id=1)[0]["shares"], 5.0)
+        # 포지션에 "이미 분할 익절함" 표시가 남는다
+        self.assertTrue(paper_store.list_positions(account_id=1)[0]["partial_tp_at"])
+
+    def test_below_the_threshold_keeps_the_whole_position(self):
+        self._hold_us()
+        result = self._run_us(111.0)        # 순수익률 ~10.8% — 아직 분할 기준 미달
+        self.assertEqual(result["sells"], [])
+        self.assertEqual(paper_store.list_positions(account_id=1)[0]["shares"], 10.0)
+
+    def test_partial_runs_only_once_per_position(self):
+        self._hold_us()
+        self.assertEqual(len(self._run_us(113.0)["sells"]), 1)
+        # 같은 포지션에서 다음 실행(가격이 더 올랐지만 전량 익절 +25%는 아님)에는 또 팔지 않는다
+        second = self._run_us(115.0)
+        self.assertEqual(second["sells"], [])
+        self.assertEqual(paper_store.list_positions(account_id=1)[0]["shares"], 5.0)
+
+    def test_remaining_half_still_goes_at_full_take_profit(self):
+        self._hold_us()
+        self._run_us(113.0)
+        result = self._run_us(140.0)        # 순수익률 ~39% → 전량 익절
+        self.assertEqual(len(result["sells"]), 1)
+        self.assertEqual(result["sells"][0]["shares"], 5.0)   # 남은 5주 전량
+        self.assertEqual(result["sells"][0]["remaining_shares"], 0.0)
+        self.assertIn("익절 기준", result["sells"][0]["reason"])
+        self.assertEqual(paper_store.list_positions(account_id=1), [])
+
+    def test_one_korean_share_waits_for_the_full_take_profit(self):
+        """한국은 1주 정수 — 1주만 들고 있으면 절반을 팔 수 없으니 +25% 전량 익절까지 기다린다."""
+        paper_store.add_position("005930.KS", "KR", "KRW", 1.0, 70_000.0, 1.0, 70_000.0,
+                                 account_id=2)
+        paper_store.update_account({"cash_krw": 930_000}, account_id=2)
+        first = paper_trading.run(market="KR", force=True,
+                                  ai_call=self.ai({"sells": [], "buys": []}),
+                                  candidate_fn=self.candidates({"KR": []}),
+                                  price_fn=self.prices({"005930.KS": 80_000}), fx_fn=self.fx())
+        self.assertEqual(first["sells"], [])                       # +14%지만 1주는 그대로
+        self.assertEqual(paper_store.list_positions(account_id=2)[0]["shares"], 1.0)
+
+        second = paper_trading.run(market="KR", force=True,
+                                   ai_call=self.ai({"sells": [], "buys": []}),
+                                   candidate_fn=self.candidates({"KR": []}),
+                                   price_fn=self.prices({"005930.KS": 90_000}), fx_fn=self.fx())
+        self.assertEqual(len(second["sells"]), 1)
+        self.assertEqual(second["sells"][0]["shares"], 1.0)
+        self.assertIn("익절 기준", second["sells"][0]["reason"])
+
+    def test_odd_korean_share_count_sells_floor_half_and_keeps_the_rest(self):
+        """3주는 1.5주를 팔 수 없다 → 1주만 팔고 2주를 남긴다(0주·전량 매도가 되지 않게)."""
+        paper_store.add_position("005930.KS", "KR", "KRW", 3.0, 70_000.0, 1.0, 210_000.0,
+                                 account_id=2)
+        paper_store.update_account({"cash_krw": 790_000}, account_id=2)
+        result = paper_trading.run(market="KR", force=True,
+                                   ai_call=self.ai({"sells": [], "buys": []}),
+                                   candidate_fn=self.candidates({"KR": []}),
+                                   price_fn=self.prices({"005930.KS": 80_000}), fx_fn=self.fx())
+        self.assertEqual(len(result["sells"]), 1)
+        self.assertEqual(result["sells"][0]["shares"], 1.0)
+        self.assertEqual(paper_store.list_positions(account_id=2)[0]["shares"], 2.0)
+
+    def test_ai_partial_sell_also_counts_as_done(self):
+        """AI가 먼저 절반을 팔았으면 규칙 분할 익절이 한 번 더 돌지 않는다."""
+        self._hold_us()
+        ai = self.ai({"sells": [{"ticker": "AAPL", "fraction": 0.5, "reason": "차익 실현"}],
+                      "buys": []})
+        self._run_us(113.0, ai=ai)
+        self.assertTrue(paper_store.list_positions(account_id=1)[0]["partial_tp_at"])
+        second = self._run_us(114.0)
+        self.assertEqual(second["sells"], [])
+
+    def test_rules_are_exposed_in_the_run_result(self):
+        result = self._run_us(None)
+        self.assertEqual(result["rules"]["partial_take_profit_pct"], 12)
+        self.assertEqual(result["rules"]["take_profit_pct"], 25)
+        self.assertEqual(result["rules"]["reentry_cooldown_days"], 5)
+
+
+class ReentryBlockTests(PaperCase):
+    """매도 후 추격 매수 금지 — 최근 판 종목은 직전 매도가 대비 -5% 이상 내려와야 다시 산다."""
+
+    def _sold(self, ticker="AAPL", price=100.0, days_ago=1.0, market="US", currency="USD"):
+        paper_store.record_trade({
+            "ticker": ticker, "market": market, "name": ticker, "side": "SELL",
+            "shares": 5.0, "price": price, "currency": currency, "fx_rate": 1300.0,
+            "amount_krw": price * 5.0 * (1.0 if currency == "KRW" else 1300.0),
+            "fee_krw": 100.0, "realized_pnl_krw": 1_000.0, "reason": "익절 기준 도달",
+            "traded_at": kst_before(days_ago),
+        }, account_id=1 if market == "US" else 2)
+
+    def _run_us(self, price, ai=None, candidates=None):
+        return paper_trading.run(
+            market="US", force=True,
+            ai_call=ai if ai is not None else self.ai(
+                {"sells": [], "buys": [{"ticker": "AAPL", "amount_krw": 300_000, "reason": "재진입"}]}),
+            candidate_fn=self.candidates({"US": candidates if candidates is not None
+                                          else [us("AAPL", price)]}),
+            price_fn=self.prices({"AAPL": price}), fx_fn=self.fx())
+
+    def test_same_price_is_blocked(self):
+        self._sold(price=100.0)
+        result = self._run_us(100.0)
+        self.assertEqual(result["buys"], [])
+        reasons = " ".join(item["reason"] for item in result["skipped"])
+        self.assertIn("추격 매수 금지", reasons)
+        self.assertIn("5%", reasons)
+
+    def test_higher_price_is_blocked(self):
+        self._sold(price=100.0)
+        result = self._run_us(108.0)        # 직전 매도가보다 8% 위 — 대표적인 추격 매수
+        self.assertEqual(result["buys"], [])
+        self.assertIn("추격 매수 금지", " ".join(item["reason"] for item in result["skipped"]))
+
+    def test_small_dip_is_not_enough(self):
+        self._sold(price=100.0)
+        result = self._run_us(97.0)         # 3%만 빠짐 → 기준(5%) 미달
+        self.assertEqual(result["buys"], [])
+
+    def test_pullback_beyond_five_percent_allows_reentry(self):
+        self._sold(price=100.0)
+        result = self._run_us(94.0)         # 6% 조정 → 재진입 허용
+        self.assertEqual(len(result["buys"]), 1)
+        self.assertEqual(result["buys"][0]["ticker"], "AAPL")
+
+    def test_cooldown_expiry_allows_reentry(self):
+        self._sold(price=100.0, days_ago=7.0)   # 제한 기간(5일)이 지났다
+        result = self._run_us(105.0)
+        self.assertEqual(len(result["buys"]), 1)
+
+    def test_quant_fallback_also_blocks(self):
+        self._sold(price=100.0)
+        blocked = paper_trading.run(
+            market="US", force=True, ai_call=self.ai("not json at all"),
+            candidate_fn=self.candidates({"US": [us("AAPL", 101, 95)]}),
+            price_fn=self.prices({"AAPL": 101}), fx_fn=self.fx())
+        self.assertEqual(blocked["ai_source"], "quant")
+        self.assertEqual(blocked["buys"], [])
+        self.assertIn("추격 매수 금지", " ".join(item["reason"] for item in blocked["skipped"]))
+
+    def test_quant_fallback_picks_the_next_candidate_instead(self):
+        self._sold(price=100.0)
+        result = paper_trading.run(
+            market="US", force=True, ai_call=self.ai("not json at all"),
+            candidate_fn=self.candidates({"US": [us("AAPL", 101, 95), us("MSFT", 200, 90)]}),
+            price_fn=self.prices({"AAPL": 101, "MSFT": 200}), fx_fn=self.fx())
+        self.assertEqual([buy["ticker"] for buy in result["buys"]], ["MSFT"])
+
+    def test_prompt_tells_the_ai_not_to_chase(self):
+        self._sold(ticker="MSFT", price=200.0)
+        prompt = paper_trading.build_prompt(
+            paper_store.get_account("US"), ["US"], 1_000_000, 1_000_000, [],
+            {"US": [us("MSFT", 210)]}, {"rate": 1300.0, "source": "test"},
+            recent_sells=paper_store.recent_sells(5, account_id=1))
+        self.assertIn("추격 매수 금지", prompt)
+        self.assertIn("MSFT", prompt)
+        self.assertIn("재진입 제한", prompt)
+
+    def test_partial_korean_sell_blocks_reentry_too(self):
+        self._sold(ticker="005930.KS", price=70_000.0, market="KR", currency="KRW")
+        result = paper_trading.run(
+            market="KR", force=True,
+            ai_call=self.ai({"sells": [], "buys": [
+                {"ticker": "005930.KS", "amount_krw": 300_000, "reason": "재진입"}]}),
+            candidate_fn=self.candidates({"KR": [kr("005930.KS", 70_500)]}),
+            price_fn=self.prices({"005930.KS": 70_500}), fx_fn=self.fx())
+        self.assertEqual(result["buys"], [])
+        self.assertIn("추격 매수 금지", " ".join(item["reason"] for item in result["skipped"]))
+
+    def test_just_sold_ticker_is_not_bought_back_in_the_same_run(self):
+        """전량 익절한 종목을 정량 폴백이 같은 실행에서 바로 되사지 않는다."""
+        paper_store.add_position("AAPL", "US", "USD", 10.0, 100.0, 1300.0, 1_300_000.0,
+                                 account_id=1)
+        paper_store.update_account({"cash_krw": 5_000_000}, account_id=1)
+        result = paper_trading.run(
+            market="US", force=True, ai_call=self.ai("not json at all"),
+            candidate_fn=self.candidates({"US": [us("AAPL", 140)]}),
+            price_fn=self.prices({"AAPL": 140}), fx_fn=self.fx())
+        self.assertEqual(len(result["sells"]), 1)          # +40% → 전량 익절
+        self.assertEqual(result["buys"], [])
+        self.assertIn("이번 실행에서 매도한", " ".join(item["reason"] for item in result["skipped"]))
 
 
 # ---------------------------------------------------------------------------

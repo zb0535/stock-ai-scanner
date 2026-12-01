@@ -183,6 +183,17 @@ yfinance 실시간 주가·재무 데이터와 Gemini AI를 결합한 종목 스
     든 원가, 매도 수수료·증권거래세, 미국 종목의 **매수 환율 대비 현재 환율(환차)**까지 반영한다
     (보유 행의 `net_pnl_krw`·`net_pnl_pct`·`sell_fee_krw`·`fx_change_pct`). Gemini 프롬프트에도 같은 값과
     시장별 비용률, 이 계좌의 시장만 매매하라는 규칙을 넣는다.
+  - **분할 익절(모든 전략 공통)**: 순수익률이 **+12%**(`PAPER_PARTIAL_TAKE_PROFIT_PCT`)에 닿으면 보유의
+    **절반**을 먼저 판다(미국 소수점 4자리, 한국은 내림 정수 — 3주면 1주만). 한국에서 **1주만** 들고
+    있으면 절반을 팔 수 없으므로 기존 전량 익절 기준(+25%)까지 그대로 들고 간다. 분할 익절은
+    **포지션당 1회**이고(포지션 행 `partial_tp_at`에 표시, AI가 먼저 절반을 판 경우도 포함), 남은 물량은
+    기존 전량 익절(+25%)·손절(-8%)·Gemini 판단을 그대로 따른다.
+  - **매도 후 추격 매수 금지(모든 전략 공통)**: 최근 **5일**(`PAPER_REENTRY_COOLDOWN_DAYS`) 안에 판 종목은
+    **직전 매도가보다 5%**(`PAPER_REENTRY_PULLBACK_PCT`) **이상 내려왔을 때만** 다시 산다. 직전 매도가와
+    같거나 위(추격 구간)면 Gemini 매수 후보·정량 폴백 매수 **모두** 자동 차단하고 `skipped`에 사유
+    (`매도 후 추격 매수 금지 — … 매도가 대비 …%`)를 남긴다. 정량 폴백은 그 종목 대신 다음 후보를 고르고,
+    같은 실행에서 방금 판 종목도 되사지 않는다. Gemini 프롬프트에도 최근 매도 종목 목록과 재진입 기준을 넣는다.
+  - 두 규칙의 현재 값은 `POST /api/paper/run` result와 `GET /api/paper/status`의 `rules`에 함께 실린다.
   - 매수: 그 계좌의 시장 스크리너 상위 후보(S&P 500 · 코스피 200, 정량 점수·`signals`·재무·뉴스)를 Gemini에
     넘겨 종목·원화 금액을 받는다. **남은 현금을 넘겨 살 수 없고**(요청 금액을 현금으로 자르고 체결 후
     잔고를 다시 검증), 한 종목은 총자산의 **30%**, 최대 **8종목**, 최소 주문 **1만 원**이다.
@@ -351,6 +362,8 @@ yfinance 실시간 주가·재무 데이터와 Gemini AI를 결합한 종목 스
 | `ADMIN_PIN` | 관리자 계정을 처음부터 잠글 4자리 PIN(없으면 로컬 로그인에서만 첫 PIN 설정 가능 — 외부 첫 로그인 선점 차단) |
 | `PAPER_AUTO_INTERVAL` | 자동 실행 확인 주기(초, 기본 300) |
 | `PAPER_STOP_LOSS_PCT` / `PAPER_TAKE_PROFIT_PCT` | 모의투자 손절·익절 기준(기본 -8 / +25) |
+| `PAPER_PARTIAL_TAKE_PROFIT_PCT` / `PAPER_PARTIAL_TAKE_PROFIT_FRACTION` | 분할 익절 기준 순수익률(기본 12) · 그때 파는 비중(기본 0.5 = 절반, 포지션당 1회) |
+| `PAPER_REENTRY_COOLDOWN_DAYS` / `PAPER_REENTRY_PULLBACK_PCT` | 매도 후 재진입 제한 기간(기본 5일) · 다시 사려면 직전 매도가에서 내려와야 하는 폭(기본 5%) |
 | `PAPER_MAX_POSITION_WEIGHT` / `PAPER_MAX_POSITIONS` | 한 종목 비중 상한(기본 0.30) · 최대 보유 종목 수(기본 8) |
 | `PAPER_MIN_ORDER_KRW` | 모의투자 최소 주문 금액(기본 10000원) |
 | `PAPER_CANDIDATES` | 시장별 매수 후보 수(기본 10종목) |

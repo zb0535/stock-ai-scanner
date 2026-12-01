@@ -1455,7 +1455,7 @@ def paper_configure(req: PaperConfigureRequest, request: Request):
 
 @app.post("/api/paper/run")
 def paper_run(request: Request, req: PaperRunRequest | None = None):
-    """AI 일일 매매 1회 실행(한 계좌) — 매도(손절·익절·AI) → 매수(현금 한도) → 스냅샷.
+    """AI 일일 매매 1회 실행(한 계좌) — 매도(손절·분할 익절·익절·AI) → 매수(현금 한도·재진입 제한) → 스냅샷.
 
     응답에는 실행 결과(`result`: 매수/매도 체결·건너뛴 이유·요약·`push` 발송 결과)와 갱신된
     `status`가 함께 온다. 체결이 있으면 등록된 기기로 FCM 푸시가 바로 나간다.

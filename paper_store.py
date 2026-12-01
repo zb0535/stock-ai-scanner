@@ -28,12 +28,14 @@ import logging
 import os
 import threading
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import history_store
 
 logger = logging.getLogger("paper_store")
+
+KST = timezone(timedelta(hours=9))
 
 TABLE_ACCOUNT = "paper_account"
 TABLE_POSITIONS = "paper_positions"
@@ -104,6 +106,7 @@ CREATE TABLE IF NOT EXISTS {TABLE_POSITIONS} (
     cost_krw   REAL    NOT NULL,
     reason     TEXT    NOT NULL DEFAULT '',
     opened_at  TEXT,
+    partial_tp_at TEXT,
     UNIQUE(account_id, ticker)
 );
 
@@ -179,6 +182,7 @@ CREATE TABLE IF NOT EXISTS {TABLE_POSITIONS} (
     cost_krw   DOUBLE PRECISION NOT NULL,
     reason     TEXT    NOT NULL DEFAULT '',
     opened_at  TEXT,
+    partial_tp_at TEXT,
     UNIQUE(account_id, ticker)
 );
 
@@ -297,6 +301,8 @@ def _ensure_pg_schema(conn, key: str) -> None:
                          "INTEGER NOT NULL DEFAULT 1")
         conn.execute(f"ALTER TABLE {TABLE_TRADES} ADD COLUMN IF NOT EXISTS fee_krw "
                      "DOUBLE PRECISION NOT NULL DEFAULT 0")
+        # 분할 익절을 한 포지션 표시(없던 시절 행은 NULL = 아직 안 함).
+        conn.execute(f"ALTER TABLE {TABLE_POSITIONS} ADD COLUMN IF NOT EXISTS partial_tp_at TEXT")
         conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN IF NOT EXISTS market_scope TEXT")
         # 닉네임·PIN 멀티 유저 — 기존 계좌·기기 토큰은 모두 기본 관리자(user 1) 소유로 둔다.
         conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN IF NOT EXISTS user_id "
@@ -364,6 +370,9 @@ def _ensure_sqlite_schema(conn, key: str) -> None:
         if "account_id" not in _sqlite_columns(conn, TABLE_POSITIONS):
             _sqlite_split_accounts(conn)
             conn.commit()
+        # 2-1) 분할 익절 표시 컬럼(계좌 분리 재구성 뒤에 확인한다).
+        if "partial_tp_at" not in _sqlite_columns(conn, TABLE_POSITIONS):
+            conn.execute(f"ALTER TABLE {TABLE_POSITIONS} ADD COLUMN partial_tp_at TEXT")
         # 3) 계좌 테이블의 market_scope.
         account_columns = _sqlite_columns(conn, TABLE_ACCOUNT)
         if "market_scope" not in account_columns:
@@ -416,6 +425,7 @@ _SQLITE_REBUILDS = {
             cost_krw   REAL    NOT NULL,
             reason     TEXT    NOT NULL DEFAULT '',
             opened_at  TEXT,
+            partial_tp_at TEXT,
             UNIQUE(account_id, ticker)
         )""",
         "id, ticker, market, name, currency, shares, avg_price, fx_rate, cost_krw, reason, opened_at",
@@ -758,6 +768,24 @@ def reduce_position(ticker: str, shares: float, db_path: str | None = None,
     return _normalize_position(stored or {})
 
 
+def mark_partial_tp(ticker: str, db_path: str | None = None,
+                    account_id: Any = ACCOUNT_US) -> bool:
+    """이 포지션은 분할 익절을 이미 했다고 표시한다(같은 포지션에서 두 번 하지 않게).
+
+    표시는 포지션 행에 붙으므로, 남은 물량까지 팔아 행이 지워지거나 전량 리셋되면 함께 사라진다.
+    """
+    aid = normalize_account_id(account_id)
+    sym = str(ticker or "").strip().upper()
+    if not sym:
+        return False
+    with _connection(db_path, write=True) as (conn, backend):
+        cur = conn.execute(
+            _sql(f"UPDATE {TABLE_POSITIONS} SET partial_tp_at = ?"
+                 " WHERE account_id = ? AND ticker = ?", backend),
+            (_now(), aid, sym))
+        return int(getattr(cur, "rowcount", 0) or 0) > 0
+
+
 def clear_positions(db_path: str | None = None, account_id: Any = ACCOUNT_US) -> int:
     aid = normalize_account_id(account_id)
     with _connection(db_path, write=True) as (conn, backend):
@@ -977,6 +1005,30 @@ def recent_trades(limit: int = 40, db_path: str | None = None,
                                 " ORDER BY id DESC LIMIT ?", backend), (aid, n))
         rows = _rows(cur)
     return [_normalize_trade(row) for row in rows]
+
+
+def recent_sells(days: float, db_path: str | None = None, account_id: Any = ACCOUNT_US,
+                 now: datetime | None = None) -> dict[str, dict]:
+    """최근 `days`일 안에 판 종목 → 종목별 **마지막** 매도 체결(추격 매수 금지 판단용).
+
+    키는 티커다. 같은 종목을 여러 번 팔았으면 가장 최근 것만 남긴다 — 재진입 기준은 직전 매도가다.
+    """
+    aid = normalize_account_id(account_id)
+    base = now or history_store.kst_now()
+    if base.tzinfo is None:  # 시간대 없는 값은 KST로 본다(저장된 traded_at과 같은 기준)
+        base = base.replace(tzinfo=KST)
+    cutoff = (base - timedelta(days=max(0.0, float(days)))).isoformat(timespec="seconds")
+    with _connection(db_path) as (conn, backend):
+        cur = conn.execute(
+            _sql(f"SELECT * FROM {TABLE_TRADES} WHERE account_id = ? AND side = 'SELL'"
+                 " AND traded_at >= ? ORDER BY traded_at ASC, id ASC", backend),
+            (aid, cutoff))
+        rows = _rows(cur)
+    out: dict[str, dict] = {}
+    for row in rows:  # 오래된 것부터 덮어써 종목별 마지막 매도만 남긴다
+        trade = _normalize_trade(row)
+        out[trade["ticker"]] = trade
+    return out
 
 
 def realized_pnl(db_path: str | None = None, account_id: Any = ACCOUNT_US) -> float:

@@ -78,6 +78,13 @@ KST = timezone(timedelta(hours=9))
 # --- 매매 규칙 ---------------------------------------------------------------
 STOP_LOSS_PCT = float(os.environ.get("PAPER_STOP_LOSS_PCT", "-8"))
 TAKE_PROFIT_PCT = float(os.environ.get("PAPER_TAKE_PROFIT_PCT", "25"))
+# 분할 익절: 순수익률이 이 기준을 넘으면 보유의 절반을 먼저 팔고(포지션당 1회), 나머지는
+# 기존 전량 익절(+25%)·손절(-8%)·AI 판단에 맡긴다. 이익을 한 번은 챙기고 더 오르면 태우는 구조.
+PARTIAL_TAKE_PROFIT_PCT = float(os.environ.get("PAPER_PARTIAL_TAKE_PROFIT_PCT", "12"))
+PARTIAL_TAKE_PROFIT_FRACTION = float(os.environ.get("PAPER_PARTIAL_TAKE_PROFIT_FRACTION", "0.5"))
+# 매도 후 추격 매수 금지: 최근에 판 종목은 직전 매도가보다 이만큼은 내려와야 다시 살 수 있다.
+REENTRY_COOLDOWN_DAYS = float(os.environ.get("PAPER_REENTRY_COOLDOWN_DAYS", "5"))
+REENTRY_PULLBACK_PCT = float(os.environ.get("PAPER_REENTRY_PULLBACK_PCT", "5"))
 MAX_POSITIONS = int(os.environ.get("PAPER_MAX_POSITIONS", "8"))
 # 한 종목이 총자산에서 차지할 수 있는 비중 상한(AI가 몰빵하는 것을 막는 안전장치).
 MAX_POSITION_WEIGHT = float(os.environ.get("PAPER_MAX_POSITION_WEIGHT", "0.30"))
@@ -249,6 +256,23 @@ def fee_rates(market: str | None) -> tuple[float, float]:
     return BUY_FEE_RATE[code], SELL_FEE_RATE[code]
 
 
+def paper_rules() -> dict:
+    """이 실행에 적용되는 매매 규칙 — 프롬프트·응답·README가 같은 값을 본다."""
+    return {
+        "stop_loss_pct": STOP_LOSS_PCT,
+        "take_profit_pct": TAKE_PROFIT_PCT,
+        "partial_take_profit_pct": PARTIAL_TAKE_PROFIT_PCT,
+        "partial_take_profit_fraction": _partial_fraction(),
+        "reentry_cooldown_days": REENTRY_COOLDOWN_DAYS,
+        "reentry_pullback_pct": REENTRY_PULLBACK_PCT,
+    }
+
+
+def _partial_fraction() -> float:
+    """분할 익절 비중을 안전 범위(5~95%)로 자른다."""
+    return max(0.05, min(0.95, PARTIAL_TAKE_PROFIT_FRACTION))
+
+
 def fee_policy() -> dict:
     """응답 JSON·화면 안내문에 싣는 수수료·세금 기준(사본)."""
     return json.loads(json.dumps(FEE_POLICY))
@@ -384,7 +408,8 @@ def compact_candidate(row: dict) -> dict:
 
 
 def build_prompt(account: dict, markets: list[str], cash_krw: float, total_value_krw: float,
-                 positions: list[dict], candidates: dict[str, list[dict]], fx: dict) -> str:
+                 positions: list[dict], candidates: dict[str, list[dict]], fx: dict,
+                 recent_sells: dict | None = None) -> str:
     """매매 판단 프롬프트 — 그 계좌에 있는 돈과 그 시장 후보만 주고 JSON 하나만 받는다."""
     scope = account_scope(account.get("market_scope") or (markets[0] if markets else None))
     held = [
@@ -423,6 +448,9 @@ def build_prompt(account: dict, markets: list[str], cash_krw: float, total_value
         "- price_pnl_pct는 주가 등락만 본 수익률이다. 매도 판단은 수수료·세금·환차를 반영한 "
         "net_pnl_pct를 기준으로 하라. 미국 종목은 fx_change_pct(환율 변동)도 함께 보라.",
         "- 수익률이 나쁘거나 근거가 약해지면 보유 종목을 팔아 현금을 만들어도 된다.",
+        f"- **매도한 종목을 곧바로 되사지 마라(추격 매수 금지).** 최근 {REENTRY_COOLDOWN_DAYS:.0f}일 안에 판 "
+        f"종목은 직전 매도가보다 {REENTRY_PULLBACK_PCT:.0f}% 이상 내려왔을 때만 다시 사고, 그렇지 않으면 "
+        "서버가 매수를 자동으로 막는다.",
         "- 제공된 수치에 없는 가격·지표를 지어내지 마라.",
         "",
         f"계좌: {ACCOUNT_FLAGS[scope]} {ACCOUNT_NAMES[scope]} · 시드 {account['initial_cash_krw']:,.0f}원 · "
@@ -434,6 +462,19 @@ def build_prompt(account: dict, markets: list[str], cash_krw: float, total_value
         json.dumps(held, ensure_ascii=False),
         "",
     ]
+    if recent_sells:
+        lines.append(f"최근 매도 종목(매도 후 {REENTRY_COOLDOWN_DAYS:.0f}일 재진입 제한 — 사려면 직전 매도가 대비 "
+                     f"{REENTRY_PULLBACK_PCT:.0f}% 이상 조정이 필요):")
+        lines.append(json.dumps(
+            [
+                {"ticker": trade.get("ticker"), "name": trade.get("name"),
+                 "sold_at": trade.get("trade_date"), "sell_price": trade.get("price"),
+                 "currency": trade.get("currency"), "reason": (trade.get("reason") or "")[:80]}
+                for trade in recent_sells.values()
+            ],
+            ensure_ascii=False,
+        ))
+        lines.append("")
     for market in markets:
         rows = candidates.get(market) or []
         lines.append(f"후보({market}, quant_score 내림차순):")
@@ -487,9 +528,15 @@ def _ai_decide(prompt: str, ai_call) -> tuple[dict | None, str]:
 
 
 def _quant_plan(candidates: list[dict], cash_krw: float, held: set[str],
-                total_value_krw: float) -> list[dict]:
-    """AI가 없을 때: 정량 점수 상위 종목을 균등 배분(최대 3종목, 종목 상한 준수)."""
-    picks = [row for row in candidates if str(row.get("ticker", "")).upper() not in held][:AI_MAX_BUYS]
+                total_value_krw: float, blocked: set[str] | None = None) -> list[dict]:
+    """AI가 없을 때: 정량 점수 상위 종목을 균등 배분(최대 3종목, 종목 상한 준수).
+
+    `blocked`는 매도 후 재진입 제한 중인 종목이다 — 빈 자리를 다른 후보로 채운다.
+    """
+    blocked = {str(sym).upper() for sym in (blocked or set())}
+    picks = [row for row in candidates
+             if str(row.get("ticker", "")).upper() not in held
+             and str(row.get("ticker", "")).upper() not in blocked][:AI_MAX_BUYS]
     if not picks:
         return []
     per_name = cash_krw / len(picks)
@@ -511,14 +558,54 @@ def _quant_plan(candidates: list[dict], cash_krw: float, held: set[str],
 # --- 매매 실행 ---------------------------------------------------------------
 
 
+def _partial_tp_fraction(position: dict) -> float | None:
+    """분할 익절로 팔 비중 — 팔 수 없으면 None.
+
+    한국처럼 1주 단위로만 거래되는 시장에서 1주만 들고 있으면 절반을 팔 수 없다. 이때는 억지로
+    전량을 팔지 않고(수익을 더 키울 여지를 남긴다) 기존 전량 익절 기준(+25%)까지 그대로 들고 간다.
+    미국 소수점 거래는 0.5주 단위로 나눌 수 있으므로 그대로 절반을 판다.
+    """
+    held = float(position.get("shares") or 0.0)
+    if held <= 0:
+        return None
+    currency = position.get("currency") or ("KRW" if market_of(position["ticker"]) == "KR" else "USD")
+    sell = _round_shares(held * _partial_fraction(), currency)
+    if sell <= 0 or held - sell <= 0:   # 1주뿐이거나 반올림이 전량이 되면 분할이 아니다
+        return None
+    return sell / held                  # 반올림하지 않는다(_sell_shares가 같은 수량을 다시 계산한다)
+
+
+def _reentry_reason(symbol: str, price, recent_sells: dict | None) -> str | None:
+    """매도 후 추격 매수 금지 — 막아야 하면 `skipped`에 남길 사유, 아니면 None.
+
+    최근(기본 5일) 판 종목을 **직전 매도가보다 충분히(기본 5% 이상) 내려오지 않은 가격**에 다시
+    사려 하면 막는다. 직전 매도가 위로 올라간 상태(+5% 등)도 당연히 포함된다 — 그건 추격 매수다.
+    """
+    row = (recent_sells or {}).get(str(symbol or "").strip().upper())
+    if not row:
+        return None
+    last_price = _num(row.get("price")) or 0.0
+    price = _num(price) or 0.0
+    if last_price <= 0 or price <= 0:   # 가격을 모르면 이 규칙으로 막지 않는다(다른 검증이 처리)
+        return None
+    if price >= last_price * (1 - REENTRY_PULLBACK_PCT / 100.0):
+        gap = (price / last_price - 1) * 100
+        return (f"매도 후 추격 매수 금지 — {row.get('trade_date')} 매도가 {last_price:,.2f} 대비 {gap:+.1f}%로 "
+                f"조정이 기준(매도가에서 {REENTRY_PULLBACK_PCT:.0f}% 아래)에 못 미침 "
+                f"(매도 후 {REENTRY_COOLDOWN_DAYS:.0f}일 재진입 제한)")
+    return None
+
+
 def _sell_shares(position: dict, fraction) -> float:
     """매도 비중 → 실제 주문 수량(미국 소수점 4자리·한국 1주 정수, 보유량 이하).
 
     비중이 너무 작아 0주가 되면 전량으로 올린다(0주 주문 방지).
+    비중은 "이 종목을 얼마나 팔까"를 0~1로 나타낸 값이라, 3주 중 1주처럼 나누어떨어지지 않는
+    비중(0.3333…)도 반올림 오차로 0주가 되지 않게 아주 작은 보정값을 더한다.
     """
     currency = position.get("currency") or "USD"
     held = float(position["shares"])
-    shares = _round_shares(held * float(fraction), currency)
+    shares = _round_shares(held * float(fraction) + 1e-9, currency)
     if shares <= 0:
         shares = held
     return min(shares, held)
@@ -872,6 +959,13 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
     cash = float(account["cash_krw"])
     total_value = cash + views["stock_value_krw"]
 
+    # 최근 매도 종목(매도 후 추격 매수 금지) — 판 종목은 직전 매도가 대비 충분히 내려오기 전에는 다시 안 산다.
+    try:
+        recent_sells = paper_store.recent_sells(REENTRY_COOLDOWN_DAYS, db_path, account_id)
+    except Exception as exc:   # 이력 조회가 깨져도 매매 자체는 계속한다
+        logger.warning("모의투자 최근 매도 조회 실패: %s: %s", type(exc).__name__, str(exc)[:160])
+        recent_sells = {}
+
     sells: list[dict] = []
     buys: list[dict] = []
     skipped: list[dict] = []
@@ -886,6 +980,15 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
             logger.warning("모의투자 후보 수집 실패(%s): %s: %s", market, type(exc).__name__, str(exc)[:200])
             candidates[market] = []
             notes.append(f"{market} 후보 수집 실패 — 이번 실행에서는 매수 판단을 건너뜁니다.")
+
+    # --- 1-1) 매도 후 재진입 제한: 최근 판 종목 중 직전 매도가 대비 충분히 내려오지 않은 후보는 매수 제외 ---
+    reentry_blocks: dict[str, str] = {}
+    for market in targets:
+        for row in candidates.get(market) or []:
+            symbol = str(row.get("ticker") or "").strip().upper()
+            why = _reentry_reason(symbol, row.get("price"), recent_sells)
+            if symbol and why:
+                reentry_blocks[symbol] = why
 
     # --- 2) 매도 판단: 규칙(손절·익절) 먼저 — 수수료·세금·환차를 반영한 순손익으로 본다 ---
     rule_sells: list[dict] = []
@@ -907,6 +1010,15 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
             rule_sells.append({"ticker": position["ticker"], "fraction": 1.0,
                                "reason": f"익절 기준(+{TAKE_PROFIT_PCT:.0f}%) 도달 — 수수료·세금 반영 "
                                          f"순손익 {pnl_pct:.1f}%{gross_note}"})
+        elif pnl_pct >= PARTIAL_TAKE_PROFIT_PCT and not position.get("partial_tp_at"):
+            # 분할 익절: 이익이 났을 때 절반을 먼저 챙긴다(포지션당 1회). 남은 물량은 전량 익절·손절·AI 판단으로.
+            fraction = _partial_tp_fraction(position)
+            if fraction:
+                rule_sells.append({"ticker": position["ticker"], "fraction": fraction,
+                                   "partial_tp": True,
+                                   "reason": (f"분할 익절 기준(+{PARTIAL_TAKE_PROFIT_PCT:.0f}%) 도달 — "
+                                              f"수수료·세금 반영 순수익률 {pnl_pct:.1f}%{gross_note}, "
+                                              f"보유의 {fraction * 100:.0f}% 매도(포지션당 1회)")})
 
     # --- 3) AI 판단(매도·매수) ---
     ai_source = "quant"
@@ -914,7 +1026,8 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
     has_candidates = any(candidates.get(market) for market in targets)
     if ai_call is not None and (has_candidates or positions):
         prompt = build_prompt(account, targets, cash, total_value,
-                              list(view_by_ticker.values()), candidates, fx)
+                              list(view_by_ticker.values()), candidates, fx,
+                              recent_sells=recent_sells)
         decision, ai_source = _ai_decide(prompt, ai_call)
         if decision:
             notes.append(str(decision.get("market_note") or "")[:300])
@@ -956,8 +1069,20 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
             continue
         sells.append(result.trade)
         cash = float(paper_store.get_account(account_id, db_path)["cash_krw"])
+        # 분할 익절 표시 — 남은 물량이 있고 순수익률이 분할 기준을 넘은 부분 매도라면 이 포지션은 끝났다.
+        # (AI가 먼저 절반을 판 경우에도 같은 포지션에서 규칙 분할 익절이 또 돌지 않게 한다.)
+        if float(result.trade.get("remaining_shares") or 0.0) > 0 and \
+                (_num(view.get("net_pnl_pct")) or 0.0) >= PARTIAL_TAKE_PROFIT_PCT:
+            paper_store.mark_partial_tp(symbol, db_path, account_id)
 
     # --- 5) 매수 판단 ---
+    # 같은 실행에서 방금 판 종목은 되사지 않는다 — 정량 폴백이 그 종목을 다시 집어 직전 매도가에
+    # 바로 되사는 것을 막는다(추격 매수 금지의 같은 실행 안 판).
+    for trade in sells:
+        symbol = str(trade.get("ticker") or "").strip().upper()
+        if symbol:
+            reentry_blocks.setdefault(
+                symbol, f"이번 실행에서 매도한 종목 — 같은 실행에서 되사지 않습니다({trade.get('trade_date')})")
     # AI가 정상 응답(dict)을 줬으면 그 판단을 그대로 따른다 — `"buys": []`는 '관망(현금 보유)' 지시이고,
     # 정량 폴백은 AI 미설정·호출 예외·JSON 파싱 실패로 decision이 None일 때만 쓴다.
     # (예전에는 빈 buys가 else로 빠져 정량 상위 종목을 무조건 사 버렸다 — 의도한 관망이 무시됐다.)
@@ -990,7 +1115,12 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
     elif decision is None:
         combined = [row for market in targets for row in candidates.get(market) or []]
         held_now = {p["ticker"] for p in paper_store.list_positions(db_path, account_id)}
-        for item in _quant_plan(combined, cash, held_now, total_value):
+        # 재진입 제한으로 뺸 종목은 이유를 남긴다(조용히 사라지면 화면에서 왜 안 샀는지 알 수 없다).
+        for row in combined:
+            symbol = str(row.get("ticker") or "").strip().upper()
+            if symbol in reentry_blocks:
+                skipped.append({"ticker": symbol, "reason": reentry_blocks[symbol]})
+        for item in _quant_plan(combined, cash, held_now, total_value, blocked=set(reentry_blocks)):
             pool = {row["ticker"]: row for market in targets for row in candidates.get(market) or []}
             row = pool.get(item["ticker"])
             if row:
@@ -1013,6 +1143,9 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
         price = _num(row.get("price")) or 0.0
         if price <= 0:
             skipped.append({"ticker": symbol, "reason": "현재가 없음"})
+            continue
+        if reentry_blocks.get(symbol):
+            skipped.append({"ticker": symbol, "reason": reentry_blocks[symbol]})
             continue
         views_now = _position_views(positions_now, price_fn, fx_rate)
         total_now = cash_now + views_now["stock_value_krw"]
@@ -1065,6 +1198,7 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
         "ai_source": ai_source,
         "fx": fx,
         "fee_policy": fee_policy(),
+        "rules": paper_rules(),
         "sells": sells,
         "buys": buys,
         "skipped": skipped,
@@ -1437,6 +1571,7 @@ def status(db_path: str | None = None, price_fn=None, fx_fn=None,
         "auto_schedule": schedule,
         "next_auto": next_auto_info(account),
         "fee_policy": fee_policy(),
+        "rules": paper_rules(),
         # 실제 계좌(테스트) 카드 — 어댑터 모드·킬 스위치·한도·키 등록 여부(마스킹).
         # 키 원문은 없다. 캐시된 스냅샷과 별개로 매번 만들지만 조회는 20초 캐시를 탄다.
         "broker": broker_credentials.full_status(db_path) if show_broker else None,
