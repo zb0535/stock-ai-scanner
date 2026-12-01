@@ -637,35 +637,24 @@ def resolve_ticker(q: str = ""):
 
 
 @app.get("/api/search")
-def search_stocks(q: str = ""):
-    if not q.strip():
-        return {"results": []}
-    results = []
-    # 한글 이름은 네이버 자동완성으로 먼저 해석한다(yfinance 검색은 한글에 약하다).
-    if re.search(r"[가-힣]", q):
-        try:
-            resolved = naver_finance.resolve_ticker(q)
-        except Exception:
-            resolved = None
-        if resolved:
-            results.append({"symbol": resolved["ticker"],
-                            "name": resolved.get("name") or resolved["ticker"],
-                            "exchange": resolved.get("exchange") or ""})
-    korean = results
+def search_stocks(q: str = "", market: str = "", limit: int = 8):
+    """종목 검색(이름·코드·티커) — `/api/search?q=에코프로&market=KR`.
+
+    S&P 500·코스피 200 밖(코스닥·미국 중소형주·ETF·ADR)도 나온다: 내장 이름·별칭 → 네이버
+    자동완성 → Yahoo 검색 순서로 찾고, 실시간 현재가를 함께 준다.
+    `market`이 `KR`/`US`면 그 시장 종목만 돌려준다 — 수동 주문 화면이 지금 계좌의 시장을 건다.
+    응답: `{"results": [{symbol, ticker, name, exchange, market, currency, price, price_source}]}`
+    """
+    query = (q or "").strip()
+    if not query:
+        return {"results": [], "query": "", "market": (market or "").strip().upper()}
     try:
-        quotes = yf.Search(q.strip(), max_results=12).quotes or []
-        results = [
-            {
-                "symbol": item["symbol"],
-                "name": item.get("shortname") or item.get("longname") or item["symbol"],
-                "exchange": item.get("exchDisp") or item.get("exchange") or "",
-            }
-            for item in quotes
-            if item.get("symbol") and item.get("quoteType") in ("EQUITY", "ETF", None)
-        ]
-        return {"results": results + korean}
-    except Exception:
-        return {"results": korean}
+        rows = stock_ask.search(query, market=market,
+                                limit=max(1, min(int(limit or 8), 20)))
+    except Exception as exc:   # 검색 실패로 화면이 죽지 않게(빈 목록으로 돌려준다)
+        logger.warning("종목 검색 실패(%s): %s: %s", query[:40], type(exc).__name__, str(exc)[:160])
+        rows = []
+    return {"results": rows, "query": query, "market": (market or "").strip().upper()}
 
 
 def _screen_row(ticker: str) -> dict:
@@ -890,8 +879,9 @@ def _run_analysis(prompt: str, rows: list[dict], intents=None) -> tuple[dict, st
 def screen_stocks(req: ScreenRequest, request: Request):
     """조건으로 종목을 스크리닝하고 AI 해설을 붙인다.
 
-    로그인 없이도 쓰는 화면이라 토큰은 요구하지 않지만, Gemini를 부르는 비용 경로이므로
-    IP별 분당 한도(`SCREEN_RATE_PER_MIN`, 기본 30)를 넘기면 429다.
+    스크리닝 결과는 계정별로 저장하지 않는다 — 성적표에 쌓이는 건 사용자가 "추적 추가"를 누른
+    종목뿐이고, 그 저장(`/api/performance/track`)은 로그인 계정의 `user_id`로 분리된다.
+    Gemini를 부르는 비용 경로이므로 IP별 분당 한도(`SCREEN_RATE_PER_MIN`, 기본 30)를 건다.
 
     속도를 위해 세 가지를 함께 쓴다.
     1. 지표·재무(30분 캐시)·일봉(프리 스캔 적재분)은 다시 받지 않고, **현재가만** 실시간으로
@@ -1082,8 +1072,11 @@ def screen_stocks(req: ScreenRequest, request: Request):
 
 
 @app.get("/api/performance")
-def get_performance(limit: int = history_store.DEFAULT_LIMIT):
-    """AI 추천 성적표 — 기록된 추천을 현재가와 비교해 적중률·평균 수익률을 돌려준다.
+def get_performance(request: Request, limit: int = history_store.DEFAULT_LIMIT):
+    """AI 추천 성적표 — **로그인한 계정의** 기록을 현재가와 비교해 적중률·평균 수익률을 돌려준다.
+
+    `X-Paper-User-Token`(또는 `Authorization: Bearer`)이 없으면 401이다 — 성적표는 계정별로
+    따로 쌓이므로 남의 기록이 섞이지 않는다.
 
     응답: `{"summary": {...}, "picks": [...], "as_of": ISO, "limit": n, "storage_backend": str}`
     - `storage_backend`: 이력이 실제로 저장된 곳 — "postgres"(DATABASE_URL 설정) / "sqlite"(로컬 폴백)
@@ -1094,18 +1087,23 @@ def get_performance(limit: int = history_store.DEFAULT_LIMIT):
     현재가는 장중이면 실시간 시세(네이버·Finnhub)를 쓰고, 실패한 종목만 최근 종가(5분 캐시)로
     대신한다 — 각 행의 `price_source`(`naver_realtime`/`finnhub_quote`/`daily_close`)로 확인한다.
     """
+    user = _paper_user(request)
     try:
-        return history_store.get_performance(limit=limit)
+        body = history_store.get_performance(limit=limit, user_id=user["id"])
     except Exception as exc:
         logger.warning("성적표 계산 실패: %s: %s", type(exc).__name__, str(exc)[:200])
-        return history_store.empty_performance(error="performance_unavailable")
+        body = history_store.empty_performance(error="performance_unavailable")
+        body["user_id"] = user["id"]
+        return body
+    body["user_id"] = user["id"]
+    return body
 
 
 @app.post("/api/performance/track")
 def track_performance(req: TrackRequest, request: Request):
-    """종목 하나를 사용자가 직접 추적 목록에 넣는다(추천 카드의 "📌 추적 추가").
+    """종목 하나를 **로그인한 계정의** 추적 목록에 넣는다(추천 카드의 "📌 추적 추가").
 
-    로그인 없이도 쓰는 화면이라 토큰은 요구하지 않지만, DB 쓰기 경로이므로 IP별 분당
+    세션 토큰이 없으면 401이다(계정별로 성적표가 따로 쌓인다). DB 쓰기 경로이므로 IP별 분당
     한도(`TRACK_RATE_PER_MIN`, 기본 60)를 넘기면 429다.
 
     - `entry_price`가 없거나 0 이하면 **실시간 현재가(네이버·Finnhub)를 먼저** 받아 채운다.
@@ -1117,6 +1115,7 @@ def track_performance(req: TrackRequest, request: Request):
       (`naver_realtime`/`finnhub_quote`/`daily_close`, 클라이언트가 값을 보냈거나 기존 행을
       돌려준 경우 null) — 기존 클라이언트는 무시해도 된다.
     """
+    user = _paper_user(request)
     _enforce_rate(request, "track", _rate_limit_per_min("TRACK_RATE_PER_MIN", 60))
     ticker = (req.ticker or "").strip().upper()
     if not ticker:
@@ -1151,9 +1150,11 @@ def track_performance(req: TrackRequest, request: Request):
             mode=req.mode or "watchlist",
             criteria=req.criteria or "",
             quant_score=req.quant_score,
+            user_id=user["id"],
         )
     except Exception as exc:
-        logger.warning("추적 저장 실패 %s: %s: %s", ticker, type(exc).__name__, str(exc)[:200])
+        logger.warning("추적 저장 실패 %s(user %s): %s: %s", ticker, user["id"],
+                       type(exc).__name__, str(exc)[:200])
         raise HTTPException(status_code=503, detail="storage_unavailable")
 
     if not out.get("pick"):
@@ -1169,13 +1170,25 @@ def track_performance(req: TrackRequest, request: Request):
 def delete_performance_pick(pick_id: int, request: Request):
     """성적표 행 **하나만** 지운다. 없으면 404.
 
-    성적표는 모든 사용자가 함께 보는 표라서, 삭제는 **관리자 토큰**이 있어야 한다
-    (`X-Paper-User-Token`, 토큰 없음 401 / 비관리자 403). 되돌릴 수 없는 동작이다.
+    **자기 기록**만 지울 수 있고, 관리자는 모든 기록을 지울 수 있다. 남의 기록을 지정하면 403,
+    없는 행이면 404다(토큰이 없으면 401). 되돌릴 수 없는 동작이다.
     응답: `{"ok": true, "deleted_id": pick_id}`
     """
-    _paper_admin(request, "성적표 삭제는 관리자 계정에서만 할 수 있어요.")
+    user = _paper_user(request)
     try:
-        deleted = history_store.delete_pick(pick_id)
+        owner = history_store.pick_owner(pick_id)
+    except Exception as exc:
+        logger.warning("추적 소유자 조회 실패 id=%s: %s: %s", pick_id, type(exc).__name__,
+                       str(exc)[:200])
+        raise HTTPException(status_code=503, detail="storage_unavailable")
+    if owner is None:
+        raise HTTPException(status_code=404, detail="pick_not_found")
+    is_admin = bool(user.get("is_admin"))
+    if owner != int(user["id"]) and not is_admin:
+        raise HTTPException(status_code=403, detail={
+            "code": "not_owner", "message": "내 성적표 기록만 지울 수 있어요."})
+    try:
+        deleted = history_store.delete_pick(pick_id, user_id=None if is_admin else user["id"])
     except Exception as exc:
         logger.warning("추적 삭제 실패 id=%s: %s: %s", pick_id, type(exc).__name__, str(exc)[:200])
         raise HTTPException(status_code=503, detail="storage_unavailable")
@@ -1403,10 +1416,26 @@ def ask_stock(req: AskStockRequest, request: Request):
 # (user 1 = 현우님 계좌)로 폴백했는데, 그 구멍으로 누구나 현우님 계좌를 읽고 매매·리셋·키 등록을
 # 할 수 있었다. 구버전 앱(v2.10 이하)·토큰 없는 웹은 이제 로그인 화면을 거쳐야 한다.
 
-def _paper_user(request: Request) -> dict:
-    """요청 헤더의 세션 토큰 → 유저. 토큰이 없거나 서명·만료가 틀리면 **401**."""
+def _session_token(request: Request) -> str:
+    """요청의 세션 토큰 — `X-Paper-User-Token` 또는 `Authorization: Bearer <token>`.
+
+    앱·웹은 예전부터 `X-Paper-User-Token`을 쓰고, 스크리너·성적표 API는 관례대로
+    `Authorization: Bearer`도 받는다(둘 다 같은 서명 토큰이다).
+    """
     token = (request.headers.get(paper_auth.HEADER_NAME)
              or request.headers.get("x-paper-user-token") or "").strip()
+    if token:
+        return token
+    raw = (request.headers.get("authorization") or "").strip()
+    parts = raw.split(None, 1)
+    if len(parts) == 2 and parts[0].lower() == "bearer":
+        return parts[1].strip()
+    return ""
+
+
+def _paper_user(request: Request) -> dict:
+    """요청 헤더의 세션 토큰 → 유저. 토큰이 없거나 서명·만료가 틀리면 **401**."""
+    token = _session_token(request)
     if not token:
         raise HTTPException(status_code=401, detail={
             "code": "paper_token_required",
@@ -1479,26 +1508,31 @@ def _admin_pin_claim_allowed(request: Request) -> bool:
 
 
 class PaperAuthRequest(BaseModel):
-    """`POST /api/paper/auth` — 닉네임 + 4자리 PIN.
+    """`POST /api/paper/auth` — 닉네임 + 4자리 PIN, `mode`로 로그인과 회원가입을 나눈다.
 
-    처음 보는 닉네임이면 새 계정과 전용 미국·한국 계좌(각 100만 원)를 만든다.
+    - `mode="login"`(웹·앱 로그인 탭): 모르는 닉네임이면 **가입하지 않고** 404(`account_not_found`).
+    - `mode="register"`(회원가입 탭): 이미 있는 닉네임이면 409(`nickname_taken`).
+    - `mode`를 안 보내면(구버전 앱) 예전처럼 모르는 닉네임이면 새 계정·계좌(미국·한국 각 100만 원)를 만든다.
     """
 
     nickname: str | None = None
     pin: str | None = None
+    mode: str | None = None
 
 
 @app.post("/api/paper/auth")
 def paper_auth_login(req: PaperAuthRequest, request: Request):
-    """닉네임 + 4자리 PIN → `token`(서명된 세션) + `{user_id, nickname, is_admin}`."""
+    """닉네임 + 4자리 PIN → `token`(서명된 세션) + `{user_id, nickname, is_admin}`.
+
+    `mode=login`은 없는 닉네임을 가입시키지 않고(404), `mode=register`는 있는 닉네임을 거절한다(409).
+    "mode"가 비었으면 구버전 앱과 같은 동작(모르는 닉네임이면 가입)이다.
+    """
     try:
         user, created = paper_auth.authenticate(
-            req.nickname, req.pin, admin_bootstrap=_admin_pin_claim_allowed(request))
+            req.nickname, req.pin, admin_bootstrap=_admin_pin_claim_allowed(request),
+            mode=req.mode)
     except paper_auth.AuthError as exc:
-        status = {"pin_mismatch": 401, "too_many_attempts": 429,
-                  "nickname_taken": 409, "admin_pin_required": 403}.get(exc.code, 400)
-        raise HTTPException(status_code=status,
-                            detail={"code": exc.code, "message": exc.message})
+        raise _paper_auth_error(exc) from exc
     except Exception as exc:
         logger.exception("모의투자 로그인 실패: %s", exc)
         raise HTTPException(status_code=503, detail={
@@ -1506,17 +1540,17 @@ def paper_auth_login(req: PaperAuthRequest, request: Request):
             "message": "로그인 저장소에 연결하지 못했어요. 잠시 뒤 다시 시도해 주세요.",
         })
     token, exp = paper_auth.sign_token(user)
-    logger.info("모의투자 로그인: #%s %s (신규=%s)", user.get("id"), user.get("nickname"), created)
+    logger.info("모의투자 %s: #%s %s (신규=%s)", "회원가입" if created else "로그인",
+                user.get("id"), user.get("nickname"), created)
     return {"ok": True, "token": token, "expires_in": max(0, exp - int(time.time())),
-            "user": paper_auth.public_user(user), "created": created}
+            "user": paper_auth.public_user(user), "created": created,
+            "mode": str(req.mode or "auto").strip().lower() or "auto"}
 
 
 def _paper_auth_error(exc: paper_auth.AuthError) -> HTTPException:
     """`AuthError` → HTTP 응답(상태·`code`·사람이 읽는 문장). PIN 원문은 담지 않는다."""
-    status = {"pin_mismatch": 401, "too_many_attempts": 429, "nickname_taken": 409,
-              "admin_pin_required": 403, "current_pin_required": 400,
-              "user_not_found": 404}.get(exc.code, 400)
-    return HTTPException(status_code=status, detail={"code": exc.code, "message": exc.message})
+    return HTTPException(status_code=exc.status,
+                         detail={"code": exc.code, "message": exc.message})
 
 
 class PaperPasswordRequest(BaseModel):
@@ -1601,6 +1635,12 @@ def paper_delete_account(account_id: str, request: Request):
             "code": "cannot_delete_admin", "message": "관리자 계정은 삭제할 수 없어요."})
     try:
         result = paper_store.delete_user_accounts(owner["user_id"])
+        try:  # 그 계정의 스크리너 추천·성적표 기록도 함께 정리한다
+            result["recommendations_removed"] = history_store.delete_user_recommendations(
+                owner["user_id"])
+        except Exception as exc:
+            logger.warning("계정 추천 기록 정리 실패(user %s): %s: %s", owner["user_id"],
+                           type(exc).__name__, str(exc)[:160])
     except Exception as exc:
         logger.exception("모의투자 계정 삭제 실패: %s", exc)
         raise HTTPException(status_code=503, detail={
@@ -1612,6 +1652,7 @@ def paper_delete_account(account_id: str, request: Request):
     return {"ok": True, "deleted_user_id": int(owner["user_id"]),
             "nickname": owner.get("nickname") or "",
             "account_ids": result.get("account_ids") or [],
+            "recommendations_removed": int(result.get("recommendations_removed") or 0),
             "deleted": result.get("deleted") or {}}
 
 
@@ -1756,6 +1797,63 @@ def paper_run(request: Request, req: PaperRunRequest | None = None):
     return {"ok": True, "result": result,
             "status": paper_trading.status(market=market, use_cache=False, user_id=user["id"],
                                            include_broker=bool(user.get("is_admin")))}
+
+
+class PaperOrderRequest(BaseModel):
+    """`POST /api/paper/order` — 🛒 직접 매수·매도(수동 주문).
+
+    - `market`("US"/"KR") 또는 `account_id`(그 계좌의 시장) 중 하나.
+    - `side`: `"buy"` | `"sell"`.
+    - 종목: `ticker`(예: `NVDA` · `005930.KS`) 또는 `query`(종목명·코드·자연어).
+      종목명이 여러 종목에 걸치면 404(`symbol_ambiguous`)로 후보 목록을 돌려준다.
+    - `shares`: 수량(한국은 1주 정수·미국은 소수점 4자리). 매도에서 비우면 전량.
+    - `amount`: 매수 금액(원화, 수수료 포함) — `shares` 대신 쓸 수 있다.
+    """
+
+    market: str | None = None
+    account_id: int | None = None
+    side: str | None = None
+    ticker: str | None = None
+    query: str | None = None
+    shares: float | None = None
+    amount: float | None = None
+
+
+@app.post("/api/paper/order")
+def paper_order(req: PaperOrderRequest, request: Request):
+    """🛒 직접 매수/매도 1건 — 지금 서버가 조회한 현재가로 체결하고 계좌·체결 이력에 남긴다.
+
+    본인 계좌만 주문한다(`user_id`/`account_id`로 남의 계좌를 지정하면 **관리자만** 허용, 나머지 403).
+    체결 사유는 `[수동 매수]`/`[수동 매도]`로 남아 AI 자동매매와 구분된다. 응답에는 체결 내역
+    (`order`)과 갱신된 계좌 전체(`status`)가 함께 온다 — 화면이 잔고·보유·거래내역을 바로 새로 그린다.
+    """
+    user = _paper_user(request)
+    if req.account_id is not None:
+        target, _ = _paper_target(user, account_id=req.account_id)
+        owner = paper_store.account_owner(req.account_id) or {}
+        market = str(owner.get("market_scope") or paper_store.account_market(req.account_id))
+    else:
+        target = int(user["id"])
+        market = req.market or "US"
+    try:
+        order = paper_trading.manual_order(
+            side=req.side, user_id=target, market=market, ticker=req.ticker, query=req.query,
+            shares=req.shares, amount=req.amount)
+    except paper_trading.OrderError as exc:
+        detail = {"code": exc.code, "message": exc.message}
+        if exc.extra:
+            detail.update(exc.extra)
+        raise HTTPException(status_code=exc.status, detail=detail) from exc
+    except ValueError as exc:
+        raise _paper_value_error(exc) from exc
+    except Exception as exc:
+        logger.exception("수동 주문 실패: %s", exc)
+        raise HTTPException(status_code=503, detail="paper_order_failed")
+    return {"ok": True, "order": order,
+            "status": paper_trading.status(
+                market=order.get("market") or market, use_cache=False, user_id=target,
+                include_broker=bool(user.get("is_admin")),
+                include_custom_prompt=bool(target == int(user["id"]) or user.get("is_admin")))}
 
 
 # --- 체결 푸시 알림(FCM) ------------------------------------------------------

@@ -26,7 +26,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import broker_credentials  # noqa: E402
 import paper_auth  # noqa: E402
-import paper_store  # noqa: E402
 
 try:
     from fastapi.testclient import TestClient

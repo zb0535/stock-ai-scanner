@@ -441,7 +441,7 @@ def _sqlite_columns(conn, table: str) -> set[str]:
 # 계좌별 유니크로 다시 만드는 테이블(예전 스키마에는 account_id도, 계좌별 유니크도 없다).
 _SQLITE_REBUILDS = {
     TABLE_POSITIONS: (
-        f"""CREATE TABLE {{tmp}} (
+        """CREATE TABLE {tmp} (
             id         INTEGER PRIMARY KEY AUTOINCREMENT,
             account_id INTEGER NOT NULL DEFAULT 1,
             ticker     TEXT    NOT NULL,
@@ -460,7 +460,7 @@ _SQLITE_REBUILDS = {
         "id, ticker, market, name, currency, shares, avg_price, fx_rate, cost_krw, reason, opened_at",
     ),
     TABLE_TRADES: (
-        f"""CREATE TABLE {{tmp}} (
+        """CREATE TABLE {tmp} (
             id                INTEGER PRIMARY KEY AUTOINCREMENT,
             account_id        INTEGER NOT NULL DEFAULT 1,
             run_id            TEXT,
@@ -484,7 +484,7 @@ _SQLITE_REBUILDS = {
         " fx_rate, amount_krw, fee_krw, realized_pnl_krw, reason, ai_source",
     ),
     TABLE_EQUITY: (
-        f"""CREATE TABLE {{tmp}} (
+        """CREATE TABLE {tmp} (
             id              INTEGER PRIMARY KEY AUTOINCREMENT,
             account_id      INTEGER NOT NULL DEFAULT 1,
             date            TEXT    NOT NULL,

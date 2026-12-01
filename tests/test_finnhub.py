@@ -9,7 +9,6 @@ Finnhub는 값을 퍼센트로 주는 항목이 있어(성장률·영업이익�
 import json
 import os
 import sys
-import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch

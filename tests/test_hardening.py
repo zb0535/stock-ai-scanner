@@ -247,7 +247,12 @@ class RateLimitTests(Base):
 
     @unittest.skipIf(TestClient is None, "httpx 미설치")
     def test_track_endpoint_returns_429_over_the_limit(self):
-        client = TestClient(api.app)
+        # 추적은 로그인 세션이 필요하다(2026-12-01) — 관리자 토큰을 붙여 한도만 본다.
+        env = patch.dict(os.environ, {"PAPER_TOKEN_SECRET": "hardening-rate-secret"})
+        env.start()
+        self.addCleanup(env.stop)
+        token, _ = paper_auth.sign_token({"id": 1, "nickname": "현우", "is_admin": True})
+        client = TestClient(api.app, headers={"X-Paper-User-Token": token})
         with patch.dict(os.environ, {"TRACK_RATE_PER_MIN": "2"}):
             api._RATE_BUCKETS.clear()
             statuses = [client.post("/api/performance/track",

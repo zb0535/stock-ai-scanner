@@ -453,7 +453,8 @@ class ScreenIntegrationTests(TempDB):
         self._patch(stock_tools, "get_history", lambda t, p="6mo": make_hist())
         self._patch(api.genai, "Client",
                     lambda **_: FakeGenai({"market_note": "ok", "top_picks": list(self.PICKS)}))
-        self.client = TestClient(api.app)
+        # 성적표는 로그인 계정의 기록만 보여준다(2026-12-01) — 관리자 세션으로 부른다.
+        self.client = TestClient(api.app, headers=admin_headers())
 
     def _patch(self, target, name, value):
         p = patch.object(target, name, value)
@@ -568,7 +569,8 @@ class TrackApiTests(StubPricesMixin, TempDB):
         super().setUp()
         self.stub_prices()
         self.quotes = self.stub_quotes()                   # 기본: 실시간가는 없음
-        self.client = TestClient(api.app)
+        # 추적은 로그인 계정의 성적표에 쌓인다(2026-12-01) — 관리자 세션으로 부른다.
+        self.client = TestClient(api.app, headers=admin_headers())
 
     def track(self, **body):
         return self.client.post("/api/performance/track", json=body)
@@ -797,11 +799,12 @@ class DeleteApiTests(StubPricesMixin, TempDB):
         self.assertEqual(len(self.picks()), 3)          # 아무것도 지워지지 않았다
 
     def test_delete_with_friend_token_is_403(self):
+        # 남의(관리자) 기록은 지울 수 없다 — 2026-12-01부터 "본인 것만" 규칙이다.
         ids = self.seed()
-        resp = TestClient(api.app, headers=friend_headers()).delete(
+        resp = TestClient(api.app, headers=friend_headers(self.db_path)).delete(
             f"/api/performance/{ids['AAPL']}")
         self.assertEqual(resp.status_code, 403)
-        self.assertEqual(resp.json()["detail"]["code"], "admin_only")
+        self.assertEqual(resp.json()["detail"]["code"], "not_owner")
         self.assertEqual(len(self.picks()), 3)
 
 

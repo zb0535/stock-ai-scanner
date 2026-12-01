@@ -354,6 +354,90 @@ def resolve(query: str, ai_call=None) -> list[dict]:
     return out[:MAX_CANDIDATES]
 
 
+def search(query: str, market: str | None = None, limit: int = 8) -> list[dict]:
+    """종목 검색 — 이름·코드·티커 → **여러 후보**(시장 필터 + 현재가)를 돌려준다.
+
+    수동 주문 화면(웹·앱)과 `/api/search`가 쓴다. `resolve()`와 같은 소스(내장 이름·별칭 →
+    네이버 자동완성 → Yahoo 검색)를 순서대로 보되 결과를 **하나로 줄이지 않고** 목록으로 준다.
+    Gemini 추정은 부르지 않는다 — 검색은 빠르고 값싸야 한다(타이핑 중에 여러 번 부른다).
+
+    `market`: `"KR"`/`"US"`면 그 시장 종목만, 비우면 둘 다.
+    반환 행: `{ticker, symbol, name, exchange, currency, market, price, price_source, source}`
+    """
+    q = (query or "").strip()[:80]
+    if not q:
+        return []
+    scope = str(market or "").strip().upper()
+    scope = {"USA": "US", "KOR": "KR"}.get(scope, scope)
+    if scope not in ("KR", "US"):
+        scope = ""
+
+    out: list[dict] = []
+    seen: set[str] = set()
+    upper = q.upper()
+    plain = _looks_like_plain_query(q)
+    korean = bool(_KOREAN_RE.search(q))
+
+    # 1) 내장 이름·별칭(네트워크 0회) — "삼성전자"·"테슬라"·"삼전"처럼 바로 아는 이름
+    _mention_candidates(q, out, seen)
+
+    # 1-1) 이미 정확히 맞는 이름·티커가 있으면 네이버를 부르지 않는다(네트워크 0회).
+    exact_hit = any(row["ticker"] == upper or row.get("name") == q for row in out)
+
+    # 2) 네이버 자동완성 — 한글 부분 이름·6자리 코드·한국 종목의 영문명("SK"·"NAVER")
+    if scope != "US" and not exact_hit and (korean or _CODE_RE.match(upper) or plain):
+        try:
+            resolved = naver_finance.resolve_ticker(q)
+        except Exception as exc:
+            logger.warning("검색 네이버 해석 실패(%s): %s: %s", q[:30], type(exc).__name__,
+                           str(exc)[:120])
+            resolved = None
+        for row in (resolved or {}).get("candidates") or []:
+            _add_candidate(out, seen, row.get("ticker"), row.get("name"), row.get("exchange"),
+                           row.get("currency"), "naver")
+
+    # 3) 티커·코드를 그대로 입력한 경우(정적 목록에 없는 종목 포함)
+    if plain and _CODE_RE.match(upper) and not korean:
+        _add_candidate(out, seen, f"{upper}.KS", source="code")
+        _add_candidate(out, seen, f"{upper}.KQ", source="code")
+    elif plain and _US_TICKER_RE.match(upper) and not korean:
+        _add_candidate(out, seen, upper, source="ticker")
+
+    # 4) Yahoo 검색 — S&P 500·코스피 200 밖(코스닥·미국 중소형주·ETF)까지 넓힌다
+    if len(out) < max(1, limit):
+        for row in _yahoo_search(q, limit=max(limit, 6)):
+            _add_candidate(out, seen, row["ticker"], row["name"], row["exchange"],
+                           row["currency"], "yahoo_search")
+
+    rows: list[dict] = []
+    for row in out:
+        row_market = "KR" if naver_finance.is_korean_ticker(row["ticker"]) else "US"
+        if scope and row_market != scope:
+            continue
+        row["market"] = row_market
+        row["symbol"] = row["ticker"]          # 기존 `/api/search` 응답 키와 맞춘다
+        rows.append(row)
+    rows = rows[:limit]
+
+    # 5) 현재가 — 실시간 시세 한 번(한국은 네이버 1회·미국은 Finnhub/시간외). 실패해도 목록은 준다.
+    symbols = [row["ticker"] for row in rows]
+    quotes: dict[str, dict] = {}
+    if symbols:
+        try:
+            quotes = realtime_quotes.get_prices(symbols)
+        except Exception as exc:
+            logger.warning("검색 시세 조회 실패: %s: %s", type(exc).__name__, str(exc)[:120])
+            quotes = {}
+    for row in rows:
+        quote = quotes.get(row["ticker"]) or {}
+        try:
+            row["price"] = round(float(quote["price"]), 4) if quote.get("price") else None
+        except (TypeError, ValueError):
+            row["price"] = None
+        row["price_source"] = realtime_quotes.source_of(quote) if row["price"] else None
+    return rows
+
+
 # --- 수치 조립 ---------------------------------------------------------------
 
 def load_metrics(ticker: str) -> dict | None:

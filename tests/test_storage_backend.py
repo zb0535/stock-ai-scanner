@@ -43,7 +43,7 @@ except ImportError:  # pragma: no cover - requirements 미설치 환경
 
 KST = timezone(timedelta(hours=9))
 
-FIELDS = ("ticker", "recommended_date", "recommended_at", "entry_price",
+FIELDS = ("user_id", "ticker", "recommended_date", "recommended_at", "entry_price",
           "strategy", "mode", "quant_score", "criteria")
 # 조회는 id를 포함한다(id가 있어야 클라이언트가 행 하나를 지울 수 있다).
 SELECT_FIELDS = ("id",) + FIELDS
@@ -76,7 +76,7 @@ class FakePGConnection:
     """
 
     def __init__(self):
-        self.rows = {}              # (recommended_date, ticker, strategy) -> row dict
+        self.rows = {}              # (user_id, recommended_date, ticker, strategy) -> row dict
         self.sql = []               # 실행된 SQL(공백 정리본)
         self.calls = []             # (sql, params)
         self.commits = 0
@@ -93,29 +93,62 @@ class FakePGConnection:
             return FakeCursor([])
         if text.startswith("CREATE INDEX IF NOT EXISTS"):
             return FakeCursor([])
+        if text.startswith("ALTER TABLE recommendations"):
+            return FakeCursor([])          # user_id 컬럼·유니크 제약 마이그레이션(멱등)
+        if text.startswith("DO $$"):
+            return FakeCursor([])
         if text.startswith("INSERT INTO recommendations"):
-            ticker, day, at, entry, strat, mode, score, criteria = params
-            key = (day, ticker, strat)
+            uid, ticker, day, at, entry, strat, mode, score, criteria = params
+            key = (uid, day, ticker, strat)
             existing = self.rows.get(key)
             if existing is None:
-                self.rows[key] = dict(zip(FIELDS, (ticker, day, at, entry, strat, mode,
-                                                  score, criteria)))
+                self.rows[key] = dict(zip(FIELDS, (uid, ticker, day, at, entry, strat, mode,
+                                                   score, criteria)))
                 self.rows[key]["id"] = self._next_id
                 self._next_id += 1
                 return FakeCursor([{"inserted": True}])
             # DO UPDATE는 entry_price·recommended_at을 건드리지 않는다.
             existing.update({"quant_score": score, "mode": mode, "criteria": criteria})
             return FakeCursor([{"inserted": False}])
-        if text.startswith("SELECT id"):
+        if text.startswith("SELECT id") or text.startswith("SELECT id, user_id"):
+            if "WHERE id = " in text:
+                (pid,) = params
+                for row in self.rows.values():
+                    if row["id"] == pid:
+                        return FakeCursor([{k: row[k] for k in SELECT_FIELDS}])
+                return FakeCursor([])
+            if "WHERE user_id = %s AND recommended_date = %s" in text:
+                uid, day, ticker, strat = params
+                row = self.rows.get((uid, day, ticker, strat))
+                return FakeCursor([{k: row[k] for k in SELECT_FIELDS}] if row else [])
             if "WHERE recommended_date" in text:
                 day, ticker, strat = params
-                row = self.rows.get((day, ticker, strat))
-                return FakeCursor([{k: row[k] for k in SELECT_FIELDS}] if row else [])
-            limit = params[0]
-            ordered = sorted(self.rows.values(),
-                             key=lambda r: (r["recommended_date"], r["id"]), reverse=True)
+                for (uid, d, t, st), row in self.rows.items():
+                    if (d, t, st) == (day, ticker, strat):
+                        return FakeCursor([{k: row[k] for k in SELECT_FIELDS}])
+                return FakeCursor([])
+            if "WHERE user_id = " in text:
+                uid, limit = params
+                chosen = [r for r in self.rows.values() if r["user_id"] == uid]
+            else:
+                (limit,) = params
+                chosen = list(self.rows.values())
+            ordered = sorted(chosen, key=lambda r: (r["recommended_date"], r["id"]), reverse=True)
             return FakeCursor([{k: r[k] for k in SELECT_FIELDS} for r in ordered[:limit]])
         if text.startswith("DELETE FROM recommendations"):
+            if "user_id = %s AND" in text:
+                pid, uid = params
+                for key, row in list(self.rows.items()):
+                    if row["id"] == pid and row["user_id"] == uid:
+                        del self.rows[key]
+                        return FakeCursor([{"id": pid}])
+                return FakeCursor([])
+            if "WHERE user_id" in text:
+                (uid,) = params
+                removed = [k for k, row in self.rows.items() if row["user_id"] == uid]
+                for key in removed:
+                    del self.rows[key]
+                return FakeCursor([{"id": 0}] * len(removed))
             (pid,) = params
             for key, row in list(self.rows.items()):
                 if row["id"] == pid:
@@ -255,7 +288,10 @@ class PostgresRecordTests(PostgresCase):
         creates = [s for s in self.backend.conn.sql if s.startswith("CREATE TABLE")]
         self.assertEqual(len(creates), 1)                       # 프로세스당 한 번
         self.assertIn("SERIAL PRIMARY KEY", creates[0])
-        self.assertIn("UNIQUE (recommended_date, ticker, strategy)", creates[0])
+        self.assertIn("user_id INTEGER NOT NULL DEFAULT 1", creates[0])
+        # 기존 테이블(계정 구분 없던 스키마)에는 컬럼·유니크 제약을 멱등하게 붙인다.
+        self.assertTrue(any(s.startswith("ALTER TABLE recommendations ADD COLUMN IF NOT EXISTS "
+                                         "user_id") for s in self.backend.conn.sql))
         self.assertTrue(any(s.startswith("CREATE INDEX IF NOT EXISTS") for s in self.backend.conn.sql))
 
     def test_connect_uses_normalized_url(self):
@@ -304,7 +340,7 @@ class PostgresRecordTests(PostgresCase):
     def test_upsert_sql_uses_on_conflict_and_returning(self):
         history_store.record_picks([{"ticker": "AAPL", "price": 100}], strategy="value")
         upsert = [s for s in self.backend.conn.sql if s.startswith("INSERT INTO recommendations")][0]
-        self.assertIn("ON CONFLICT (recommended_date, ticker, strategy) DO UPDATE", upsert)
+        self.assertIn("ON CONFLICT (user_id, recommended_date, ticker, strategy) DO UPDATE", upsert)
         self.assertIn("RETURNING (xmax = 0) AS inserted", upsert)
         update_clause = upsert.split("DO UPDATE", 1)[1]
         self.assertNotIn("entry_price", update_clause)           # 진입가·시각은 갱신하지 않는다
@@ -315,7 +351,7 @@ class PostgresRecordTests(PostgresCase):
                                    criteria="'; DROP TABLE recommendations; --")
         upsert_params = [p for s, p in self.backend.conn.calls if s.startswith("INSERT INTO")]
         self.assertEqual(len(upsert_params), 1)
-        self.assertEqual(upsert_params[0][7], "'; DROP TABLE recommendations; --")
+        self.assertEqual(upsert_params[0][8], "'; DROP TABLE recommendations; --")
         self.assertIn("%s", [s for s, _ in self.backend.conn.calls if s.startswith("INSERT INTO")][0])
 
     def test_same_day_different_strategy_is_separate_row(self):
@@ -524,7 +560,11 @@ class ApiBackendTests(unittest.TestCase):
         self.addCleanup(self.env.stop)
         history_store.clear_price_cache()
         self.addCleanup(history_store.clear_price_cache)
-        self.client = TestClient(api.app)
+        env = patch.dict(os.environ, {"PAPER_TOKEN_SECRET": "storage-backend-test-secret"})
+        env.start()
+        self.addCleanup(env.stop)
+        token, _ = paper_auth.sign_token({"id": 1, "nickname": "현우", "is_admin": True})
+        self.client = TestClient(api.app, headers={"X-Paper-User-Token": token})
 
     def test_health_reports_backend_without_connecting(self):
         body = self.client.get("/").json()

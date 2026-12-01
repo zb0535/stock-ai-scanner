@@ -49,6 +49,13 @@ PROTECTED = [
     ("GET", "/api/paper/status?market=KR", None),
     ("POST", "/api/paper/configure", {"market": "KR", "initial_cash_krw": 1_000_000}),
     ("POST", "/api/paper/run", {"market": "US", "force": True}),
+    # v2.16 — 🛒 직접 매수·매도(수동 주문)도 토큰 없이는 401이다.
+    ("POST", "/api/paper/order", {"market": "US", "side": "buy", "ticker": "AAPL",
+                                 "shares": 1}),
+    # 성적표·추적도 계정별 데이터라 토큰이 필요하다(2026-12-01).
+    ("GET", "/api/performance", None),
+    ("POST", "/api/performance/track", {"ticker": "AAPL", "entry_price": 100.0}),
+    ("DELETE", "/api/performance/1", None),
     ("GET", "/api/paper/leaderboard", None),
     ("GET", "/api/paper/fcm/status", None),
     ("POST", "/api/paper/fcm/register", {"token": "device-x"}),

@@ -7,7 +7,6 @@ XBRL 원본은 "기간(start~end)" 값 목록이라 TTM 계산이 핵심이다.
 실행: python -m unittest discover -s tests -v
 """
 import sys
-import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch

@@ -85,6 +85,21 @@ _ADMIN_CACHE: dict[str, dict] = {}
 class AuthError(Exception):
     """인증 실패 — `code`를 HTTP 상태로 옮긴다(비밀번호·PIN 원문은 메시지에 넣지 않는다)."""
 
+    # code → HTTP 상태. 로그인/회원가입 구분(2026-12-01)으로 404·409가 늘었다.
+    STATUS = {
+        "nickname_invalid": 400,
+        "pin_invalid": 400,
+        "pin_mismatch": 401,
+        "too_many_attempts": 429,
+        "user_not_found": 404,
+        "account_not_found": 404,
+        "nickname_taken": 409,
+        "current_pin_required": 400,
+        "auth_storage_unavailable": 503,
+        "admin_pin_required": 403,
+        "mode_invalid": 400,
+    }
+
     def __init__(self, code: str, message: str | None = None):
         self.code = code
         self.message = message or {
@@ -93,10 +108,18 @@ class AuthError(Exception):
             "pin_mismatch": "PIN이 맞지 않습니다.",
             "too_many_attempts": "PIN을 여러 번 틀렸습니다. 10분 뒤 다시 시도해 주세요.",
             "user_not_found": "닉네임을 찾지 못했습니다.",
+            "account_not_found": "등록되지 않은 닉네임이에요. 회원가입을 먼저 해 주세요.",
+            "nickname_taken": "이미 사용 중인 닉네임이에요. 다른 닉네임으로 가입하거나 로그인해 주세요.",
             "current_pin_required": "현재 PIN 4자리를 입력해 주세요.",
             "auth_storage_unavailable": "사용자 저장소에 연결하지 못했습니다.",
+            "mode_invalid": "mode는 login 또는 register여야 합니다.",
         }.get(code, "로그인하지 못했습니다.")
         super().__init__(self.message)
+
+    @property
+    def status(self) -> int:
+        """이 실패를 그대로 옮길 HTTP 상태."""
+        return self.STATUS.get(self.code, 400)
 
 
 # --- 검증·해시 ---------------------------------------------------------------
@@ -429,15 +452,20 @@ def reset_attempts() -> None:
 
 
 def authenticate(nickname: str, pin: str, db_path: str | None = None,
-                 *, admin_bootstrap: bool = True) -> tuple[dict, bool]:
-    """`(user, created)` — 새 닉네임이면 계정·계좌를 만들고 created=True.
+                 *, admin_bootstrap: bool = True, mode: str | None = None) -> tuple[dict, bool]:
+    """`(user, created)` — `mode`로 로그인과 회원가입을 나눈다.
 
-    - 기존 닉네임: PIN 검증 실패 시 `AuthError("pin_mismatch")`.
-    - 관리자(user 1)에 PIN이 아직 없으면 이번 PIN을 그 계정의 PIN으로 설정한다(첫 설정).
-      단 `admin_bootstrap=False`면 설정하지 않고 `AuthError("admin_pin_required")`로 거절한다
-      — HTTP 경계(api.py)는 로컬 요청이 아니면 이 값을 False로 넘기므로, 인터넷에서 아무나
-      첫 로그인으로 관리자 계정을 선점할 수 없다(F1). 운영은 `ADMIN_PIN` 환경변수로 잠근다.
+    - `mode="login"`: **가입하지 않는다**. 모르는 닉네임이면 `AuthError("account_not_found", 404)`,
+      PIN이 틀리면 `AuthError("pin_mismatch", 401)`. 오타 한 번으로 엉뚱한 계좌가 생기는 일을 막는다.
+    - `mode="register"`: **로그인하지 않는다**(비밀번호 확인은 계속 한다). 이미 있는 닉네임이면
+      `AuthError("nickname_taken", 409)`.
+    - `mode=None`(또는 `"auto"`): 예전 동작 — 모르는 닉네임이면 바로 만들고 로그인한다(구버전 앱 호환).
+
+    그 밖의 규칙(관리자 PIN 첫 설정·브루트포스 잠금)은 세 모드가 같다.
     """
+    choice = str(mode or "auto").strip().lower() or "auto"
+    if choice not in ("auto", "login", "register"):
+        raise AuthError("mode_invalid")
     nick = normalize_nickname(nickname)
     code = normalize_pin(pin)
     ensure_admin(db_path)
@@ -448,9 +476,15 @@ def authenticate(nickname: str, pin: str, db_path: str | None = None,
 
     user = get_user_by_nickname(nick, db_path)
     if user is None:
+        if choice == "login":
+            raise AuthError("account_not_found")
         created = create_user(nick, code, db_path=db_path)
         _touch_login(created["id"], db_path)
         return get_user(created["id"], db_path) or created, True
+
+    if choice == "register":
+        # 닉네임이 이미 있다 — PIN을 함부로 확인하지 않고 바로 알려 준다(중복 가입 방지).
+        raise AuthError("nickname_taken")
 
     if not user.get("_pin_hash"):
         # PIN 없는 관리자(또는 예전에 만들어진 행) — 이번 입력을 그 계정의 PIN으로 잠근다.

@@ -15,7 +15,6 @@
 import json
 import os
 import sys
-import threading
 import time
 import unittest
 from pathlib import Path

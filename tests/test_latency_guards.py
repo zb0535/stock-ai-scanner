@@ -12,7 +12,6 @@
 실행: python -m unittest discover -s tests -v
 """
 import sys
-import threading
 import time
 import unittest
 from pathlib import Path

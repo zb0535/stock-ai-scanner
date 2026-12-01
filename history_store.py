@@ -48,6 +48,10 @@ FALLBACK_DB_PATH = "/tmp/stock_scanner_history.db"
 
 TABLE = "recommendations"
 
+# 추천·성적표의 주인 — 닉네임+PIN 계정(`paper_users.id`)과 같은 번호를 쓴다.
+# 계정 구분이 없던 시절의 기록은 모두 관리자(1) 것이다.
+DEFAULT_USER_ID = 1
+
 # 한 번에 평가할 최근 추천 수(성적표 기본값).
 DEFAULT_LIMIT = 50
 MAX_LIMIT = 200
@@ -65,6 +69,7 @@ _WRITE_LOCK = threading.Lock()
 SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS {TABLE} (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id          INTEGER NOT NULL DEFAULT 1,  -- 닉네임+PIN 계정 id. 기존 기록은 관리자(1)로 귀속
     ticker           TEXT    NOT NULL,
     recommended_date TEXT    NOT NULL,          -- KST YYYY-MM-DD
     recommended_at   TEXT    NOT NULL,          -- ISO 8601 (KST 오프셋 포함)
@@ -76,9 +81,14 @@ CREATE TABLE IF NOT EXISTS {TABLE} (
 );
 """
 
+# 같은 계정의 같은 (날짜, 티커, 전략)만 한 행이다 — 계정이 다르면 따로 쌓인다.
 UNIQUE_INDEX = (
-    f"CREATE UNIQUE INDEX IF NOT EXISTS ux_{TABLE}_date_ticker_strategy "
-    f"ON {TABLE} (recommended_date, ticker, strategy)"
+    f"CREATE UNIQUE INDEX IF NOT EXISTS ux_{TABLE}_user_date_ticker_strategy "
+    f"ON {TABLE} (user_id, recommended_date, ticker, strategy)"
+)
+# 계정별 조회를 빠르게(성적표는 늘 user_id로 거른다).
+USER_INDEX = (
+    f"CREATE INDEX IF NOT EXISTS ix_{TABLE}_user ON {TABLE} (user_id, recommended_at DESC)"
 )
 DATE_INDEX = (
     f"CREATE INDEX IF NOT EXISTS ix_{TABLE}_recommended_at ON {TABLE} (recommended_at DESC)"
@@ -94,6 +104,7 @@ DATABASE_URL_ENV = "DATABASE_URL"
 PG_SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS {TABLE} (
     id               SERIAL PRIMARY KEY,
+    user_id          INTEGER NOT NULL DEFAULT 1,  -- 닉네임+PIN 계정 id. 기존 기록은 관리자(1)로 귀속
     ticker           TEXT    NOT NULL,
     recommended_date TEXT    NOT NULL,          -- KST YYYY-MM-DD
     recommended_at   TEXT    NOT NULL,          -- ISO 8601 (KST 오프셋 포함)
@@ -101,8 +112,7 @@ CREATE TABLE IF NOT EXISTS {TABLE} (
     strategy         TEXT    NOT NULL DEFAULT '',
     mode             TEXT    NOT NULL DEFAULT '',
     quant_score      DOUBLE PRECISION,
-    criteria         TEXT    NOT NULL DEFAULT '',
-    CONSTRAINT ux_{TABLE}_date_ticker_strategy UNIQUE (recommended_date, ticker, strategy)
+    criteria         TEXT    NOT NULL DEFAULT ''
 )
 """
 
@@ -110,14 +120,28 @@ PG_DATE_INDEX = (
     f"CREATE INDEX IF NOT EXISTS ix_{TABLE}_recommended_at ON {TABLE} (recommended_at DESC)"
 )
 
+# 계정별 유니크 제약 — 기존 행은 모두 user_id=1이라 (날짜, 티커, 전략) 중복이 없다.
+PG_UNIQUE_USER = f"ux_{TABLE}_user_date_ticker_strategy"
+PG_ALTER_USER_ID = f"ALTER TABLE {TABLE} ADD COLUMN IF NOT EXISTS user_id INTEGER NOT NULL DEFAULT 1"
+PG_DROP_OLD_UNIQUE = f"ALTER TABLE {TABLE} DROP CONSTRAINT IF EXISTS ux_{TABLE}_date_ticker_strategy"
+PG_ADD_UNIQUE_USER = f"""
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = '{PG_UNIQUE_USER}') THEN
+        ALTER TABLE {TABLE} ADD CONSTRAINT {PG_UNIQUE_USER}
+            UNIQUE (user_id, recommended_date, ticker, strategy);
+    END IF;
+END $$;
+"""
+
 # 같은 (날짜, 티커, 전략)은 한 행. DO UPDATE에서 entry_price·recommended_at을 건드리지 않으므로
 # 최초 진입가·최초 추천 시각이 유지된다(SQLite 경로와 동일한 규칙).
 # RETURNING (xmax = 0)은 이번 문장이 INSERT였는지(True) UPDATE였는지(False)를 알려준다.
 PG_UPSERT = f"""
-INSERT INTO {TABLE} (ticker, recommended_date, recommended_at, entry_price,
+INSERT INTO {TABLE} (user_id, ticker, recommended_date, recommended_at, entry_price,
                     strategy, mode, quant_score, criteria)
-VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-ON CONFLICT (recommended_date, ticker, strategy) DO UPDATE
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+ON CONFLICT (user_id, recommended_date, ticker, strategy) DO UPDATE
 SET quant_score = EXCLUDED.quant_score,
     mode        = EXCLUDED.mode,
     criteria    = EXCLUDED.criteria
@@ -125,7 +149,7 @@ RETURNING (xmax = 0) AS inserted
 """
 
 # 조회·삭제가 함께 쓰는 컬럼 목록. `id`(정수 PK)를 항상 포함해야 클라이언트가 행을 개별 삭제할 수 있다.
-PICK_COLUMNS = ("id, ticker, recommended_date, recommended_at, entry_price, strategy, "
+PICK_COLUMNS = ("id, user_id, ticker, recommended_date, recommended_at, entry_price, strategy, "
                 "mode, quant_score, criteria")
 
 PG_SELECT = (
@@ -133,13 +157,27 @@ PG_SELECT = (
     f"ORDER BY recommended_date DESC, id DESC LIMIT %s"
 )
 
+PG_SELECT_USER = (
+    f"SELECT {PICK_COLUMNS} FROM {TABLE} "
+    f"WHERE user_id = %s ORDER BY recommended_date DESC, id DESC LIMIT %s"
+)
+
 PG_SELECT_ONE = (
     f"SELECT {PICK_COLUMNS} FROM {TABLE} "
     f"WHERE recommended_date = %s AND ticker = %s AND strategy = %s LIMIT 1"
 )
 
+PG_SELECT_ONE_USER = (
+    f"SELECT {PICK_COLUMNS} FROM {TABLE} "
+    f"WHERE user_id = %s AND recommended_date = %s AND ticker = %s AND strategy = %s LIMIT 1"
+)
+
+PG_SELECT_ID = f"SELECT {PICK_COLUMNS} FROM {TABLE} WHERE id = %s LIMIT 1"
+
 # RETURNING id — 지운 행이 없으면 결과가 비어 404 판단에 쓴다.
 PG_DELETE = f"DELETE FROM {TABLE} WHERE id = %s RETURNING id"
+PG_DELETE_USER = f"DELETE FROM {TABLE} WHERE id = %s AND user_id = %s RETURNING id"
+PG_DELETE_ALL_USER = f"DELETE FROM {TABLE} WHERE user_id = %s"
 
 # 외부 DB 연결 타임아웃(초). 무료 티어가 잠들었다 깨는 시간을 넉넉히 준다.
 PG_CONNECT_TIMEOUT = 10
@@ -282,13 +320,42 @@ def _connect(db_path: str | None = None) -> sqlite3.Connection:
     except sqlite3.DatabaseError:  # 읽기 전용 FS 등 — 기본 모드로 계속
         pass
     conn.executescript(SCHEMA)
-    for ddl in (UNIQUE_INDEX, DATE_INDEX):
+    _migrate_sqlite(conn)
+    for ddl in (UNIQUE_INDEX, DATE_INDEX, USER_INDEX):
         try:
             conn.execute(ddl)
         except sqlite3.DatabaseError as exc:
             # 예전 스키마에 중복 행이 있어 UNIQUE 인덱스를 못 만들 수 있다. 저장은 계속.
             logger.warning("추천 이력 인덱스 생성 실패(계속 진행): %s", exc)
     return conn
+
+
+def _sqlite_columns(conn) -> set[str]:
+    """테이블의 컬럼 이름 집합(테이블이 없으면 빈 집합)."""
+    try:
+        return {str(row[1]) for row in conn.execute(f"PRAGMA table_info({TABLE})").fetchall()}
+    except sqlite3.DatabaseError:
+        return set()
+
+
+def _migrate_sqlite(conn) -> bool:
+    """예전 스키마(SQLite)에 `user_id`를 붙인다 — 기존 기록은 관리자(1)로 귀속.
+
+    - `user_id` 컬럼이 없으면 `ALTER TABLE ... ADD COLUMN user_id INTEGER NOT NULL DEFAULT 1`.
+    - 계정 구분 없는 옛 유니크 인덱스(`(날짜, 티커, 전략)`)를 지워 (계정, 날짜, 티커, 전략)로 바꾼다.
+    """
+    columns = _sqlite_columns(conn)
+    if not columns or "user_id" in columns:
+        return False
+    try:
+        conn.execute(f"ALTER TABLE {TABLE} ADD COLUMN user_id INTEGER NOT NULL DEFAULT 1")
+        conn.execute(f"DROP INDEX IF EXISTS ux_{TABLE}_date_ticker_strategy")
+        conn.commit()
+    except sqlite3.DatabaseError as exc:  # 이미 다른 프로세스가 붙였거나 잠금 — 다음 연결에서 다시
+        logger.warning("추천 이력 user_id 마이그레이션 실패(계속 진행): %s", exc)
+        return False
+    logger.info("추천 이력 마이그레이션: user_id 컬럼 추가(기존 기록은 관리자 1)")
+    return True
 
 
 def _pg_connect(url: str | None = None):
@@ -324,6 +391,15 @@ def _ensure_pg_schema(conn, key: str) -> None:
         if key in _PG_SCHEMA_READY:
             return
         conn.execute(PG_SCHEMA)
+        # 기존 테이블에는 user_id가 없다 — 컬럼·유니크 제약을 멱등하게 맞춘다(기존 행은 1).
+        try:
+            conn.execute(PG_ALTER_USER_ID)
+            conn.execute(PG_DROP_OLD_UNIQUE)
+            conn.execute(PG_ADD_UNIQUE_USER)
+        except Exception as exc:  # 권한·잠금 문제로 못 바꿔도 저장은 계속(경고만)
+            logger.warning("추천 이력 user_id 마이그레이션 실패(계속 진행): %s: %s",
+                           type(exc).__name__, str(exc)[:200])
+            conn.rollback()
         conn.execute(PG_DATE_INDEX)
         conn.commit()
         _PG_SCHEMA_READY.add(key)
@@ -362,10 +438,11 @@ def _build_rows(
     criteria: str = "",
     recommended_date: str | None = None,
     recommended_at: str | None = None,
+    user_id: Any = DEFAULT_USER_ID,
 ) -> tuple[list[tuple], str, int]:
     """픽 목록을 저장용 행 튜플로 바꿉니다(백엔드 공통).
 
-    행 튜플 순서는 `ticker, recommended_date, recommended_at, entry_price, strategy,
+    행 튜플 순서는 `user_id, ticker, recommended_date, recommended_at, entry_price, strategy,
     mode, quant_score, criteria` — SQLite INSERT와 PostgreSQL INSERT가 같은 순서를 쓴다.
     반환: (행 목록, 기준 날짜(YYYY-MM-DD), 제외한 픽 수)
     """
@@ -380,6 +457,12 @@ def _build_rows(
     strat = _clean(strategy)
     m = _clean(mode)
     crit = _clean(criteria)
+    try:
+        uid = int(user_id)
+    except (TypeError, ValueError):
+        uid = DEFAULT_USER_ID
+    if uid <= 0:
+        uid = DEFAULT_USER_ID
 
     rows = []
     skipped = 0
@@ -391,7 +474,7 @@ def _build_rows(
         if not ticker:
             skipped += 1
             continue
-        rows.append((ticker, day, now.isoformat(timespec="seconds"),
+        rows.append((uid, ticker, day, now.isoformat(timespec="seconds"),
                      _num(pick.get("entry_price", pick.get("price"))), strat, m,
                      _num(pick.get("quant_score")), crit))
     return rows, day, skipped
@@ -429,6 +512,7 @@ def record_picks(
     recommended_date: str | None = None,
     recommended_at: str | None = None,
     db_path: str | None = None,
+    user_id: Any = DEFAULT_USER_ID,
 ) -> dict:
     """추천 종목들을 이력에 남긴다.
 
@@ -440,7 +524,7 @@ def record_picks(
     """
     rows, day, skipped = _build_rows(picks, strategy=strategy, mode=mode, criteria=criteria,
                                      recommended_date=recommended_date,
-                                     recommended_at=recommended_at)
+                                     recommended_at=recommended_at, user_id=user_id)
 
     if not rows:
         return {"inserted": 0, "updated": 0, "skipped": skipped, "db_path": None,
@@ -454,21 +538,22 @@ def record_picks(
         conn = _connect(db_path)
         try:
             with conn:  # 트랜잭션
-                for (ticker, d, at, entry, s, md, score, cr) in rows:
+                for (uid, ticker, d, at, entry, s, md, score, cr) in rows:
                     cur = conn.execute(
                         f"INSERT OR IGNORE INTO {TABLE} "
-                        "(ticker, recommended_date, recommended_at, entry_price, "
+                        "(user_id, ticker, recommended_date, recommended_at, entry_price, "
                         " strategy, mode, quant_score, criteria) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                        (ticker, d, at, entry, s, md, score, cr),
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (uid, ticker, d, at, entry, s, md, score, cr),
                     )
                     if cur.rowcount:
                         inserted += 1
                     else:
                         conn.execute(
                             f"UPDATE {TABLE} SET quant_score = ?, mode = ?, criteria = ? "
-                            "WHERE recommended_date = ? AND ticker = ? AND strategy = ?",
-                            (score, md, cr, d, ticker, s),
+                            "WHERE user_id = ? AND recommended_date = ? AND ticker = ? "
+                            "AND strategy = ?",
+                            (score, md, cr, uid, d, ticker, s),
                         )
                         updated += 1
             path = conn.execute("PRAGMA database_list").fetchone()[2]
@@ -479,47 +564,88 @@ def record_picks(
             "backend": "sqlite", "date": day}
 
 
-def recent_picks(limit: int = DEFAULT_LIMIT, db_path: str | None = None) -> list[dict]:
-    """최신 추천부터 최대 limit개를 돌려준다(저장된 원본 필드 그대로)."""
+def recent_picks(limit: int = DEFAULT_LIMIT, db_path: str | None = None,
+                 user_id: Any = None) -> list[dict]:
+    """최신 추천부터 최대 limit개를 돌려준다(저장된 원본 필드 그대로).
+
+    `user_id`를 주면 그 계정의 기록만, 비우면(None) 모든 계정의 기록을 최신순으로 준다
+    (성적표 API는 늘 로그인한 계정의 id를 넘긴다).
+    """
     n = max(1, min(int(limit or DEFAULT_LIMIT), MAX_LIMIT))
+    uid = _as_user_id(user_id)
     if storage_backend(db_path) == "postgres":
         conn = _pg_connect()
         try:
-            return [dict(r) for r in conn.execute(PG_SELECT, (n,)).fetchall()]
+            if uid is None:
+                return [dict(r) for r in conn.execute(PG_SELECT, (n,)).fetchall()]
+            return [dict(r) for r in conn.execute(PG_SELECT_USER, (uid, n)).fetchall()]
         finally:
             conn.close()
     conn = _connect(db_path)
     try:
-        cur = conn.execute(
-            f"SELECT {PICK_COLUMNS} FROM {TABLE} "
-            f"ORDER BY recommended_date DESC, id DESC LIMIT ?",
-            (n,),
-        )
+        if uid is None:
+            cur = conn.execute(
+                f"SELECT {PICK_COLUMNS} FROM {TABLE} "
+                f"ORDER BY recommended_date DESC, id DESC LIMIT ?",
+                (n,),
+            )
+        else:
+            cur = conn.execute(
+                f"SELECT {PICK_COLUMNS} FROM {TABLE} WHERE user_id = ? "
+                f"ORDER BY recommended_date DESC, id DESC LIMIT ?",
+                (uid, n),
+            )
         return [dict(r) for r in cur.fetchall()]
     finally:
         conn.close()
+
+
+def _as_user_id(value: Any) -> int | None:
+    """`user_id` 입력 → 양의 정수 또는 None(전체). 잘못된 값은 전체로 본다."""
+    if value is None or value == "":
+        return None
+    try:
+        uid = int(value)
+    except (TypeError, ValueError):
+        return None
+    return uid if uid > 0 else None
 
 
 # --- 수동 추적(개별 추가)·개별 삭제 -------------------------------------------
 
 
 def _lookup_pick(ticker: str, day: str, strategy: str,
-                 db_path: str | None = None) -> dict | None:
-    """`(날짜, 티커, 전략)` 한 행을 `id`까지 붙여 돌려준다(없으면 None)."""
+                 db_path: str | None = None, user_id: Any = None) -> dict | None:
+    """`(날짜, 티커, 전략)` 한 행을 `id`까지 붙여 돌려준다(없으면 None).
+
+    `user_id`를 주면 그 계정의 행만 본다(계정이 다르면 같은 날 같은 종목이라도 다른 행이다).
+    """
+    uid = _as_user_id(user_id)
     if storage_backend(db_path) == "postgres":
         conn = _pg_connect()
         try:
-            row = conn.execute(PG_SELECT_ONE, (day, ticker, strategy)).fetchone()
+            if uid is None:
+                row = conn.execute(PG_SELECT_ONE, (day, ticker, strategy)).fetchone()
+            else:
+                row = conn.execute(PG_SELECT_ONE_USER,
+                                   (uid, day, ticker, strategy)).fetchone()
             return dict(row) if row else None
         finally:
             conn.close()
     conn = _connect(db_path)
     try:
-        cur = conn.execute(
-            f"SELECT {PICK_COLUMNS} FROM {TABLE} "
-            "WHERE recommended_date = ? AND ticker = ? AND strategy = ? LIMIT 1",
-            (day, ticker, strategy),
-        )
+        if uid is None:
+            cur = conn.execute(
+                f"SELECT {PICK_COLUMNS} FROM {TABLE} "
+                "WHERE recommended_date = ? AND ticker = ? AND strategy = ? LIMIT 1",
+                (day, ticker, strategy),
+            )
+        else:
+            cur = conn.execute(
+                f"SELECT {PICK_COLUMNS} FROM {TABLE} WHERE user_id = ? "
+                "AND recommended_date = ? AND ticker = ? AND strategy = ? LIMIT 1",
+                (uid, day, ticker, strategy),
+            )
         row = cur.fetchone()
         return dict(row) if row else None
     finally:
@@ -536,6 +662,7 @@ def record_pick(
     recommended_date: str | None = None,
     recommended_at: str | None = None,
     db_path: str | None = None,
+    user_id: Any = DEFAULT_USER_ID,
 ) -> dict:
     """종목 한 개를 **사용자가 직접** 추적 목록에 넣는다(`POST /api/performance/track`).
 
@@ -550,16 +677,19 @@ def record_pick(
         [{"ticker": sym, "entry_price": entry_price, "quant_score": quant_score}],
         strategy=strategy, mode=mode, criteria=criteria,
         recommended_date=recommended_date, recommended_at=recommended_at, db_path=db_path,
+        user_id=user_id,
     )
-    pick = _lookup_pick(sym, out["date"], _clean(strategy), db_path) if out["inserted"] or out["updated"] else None
+    pick = (_lookup_pick(sym, out["date"], _clean(strategy), db_path, user_id=user_id)
+            if out["inserted"] or out["updated"] else None)
     return {"ok": pick is not None, "created": out["inserted"] > 0, "pick": pick,
             "inserted": out["inserted"], "updated": out["updated"],
             "date": out["date"], "backend": out["backend"]}
 
 
-def delete_pick(pick_id: Any, db_path: str | None = None) -> bool:
+def delete_pick(pick_id: Any, db_path: str | None = None, user_id: Any = None) -> bool:
     """`id`가 일치하는 행 **하나만** 지운다. 지운 행이 없으면 False(→ 404).
 
+    `user_id`를 주면 **그 계정의 행만** 지운다(남의 기록은 지우지 못한다 — 호출부가 403/404로 답한다).
     정수로 해석되지 않거나 1 미만인 값은 DB를 건드리지 않고 False다.
     """
     try:
@@ -568,12 +698,16 @@ def delete_pick(pick_id: Any, db_path: str | None = None) -> bool:
         return False
     if isinstance(pick_id, bool) or pid <= 0:
         return False
+    uid = _as_user_id(user_id)
 
     if storage_backend(db_path) == "postgres":
         with _WRITE_LOCK:
             conn = _pg_connect()
             try:
-                found = conn.execute(PG_DELETE, (pid,)).fetchone() is not None
+                if uid is None:
+                    found = conn.execute(PG_DELETE, (pid,)).fetchone() is not None
+                else:
+                    found = conn.execute(PG_DELETE_USER, (pid, uid)).fetchone() is not None
                 conn.commit()
             except BaseException:
                 conn.rollback()
@@ -581,20 +715,78 @@ def delete_pick(pick_id: Any, db_path: str | None = None) -> bool:
             finally:
                 conn.close()
         if found:
-            logger.info("추천 이력 삭제(postgres): id=%s", pid)
+            logger.info("추천 이력 삭제(postgres): id=%s (user %s)", pid, uid)
         return found
 
     with _WRITE_LOCK:
         conn = _connect(db_path)
         try:
             with conn:
-                cur = conn.execute(f"DELETE FROM {TABLE} WHERE id = ?", (pid,))
+                if uid is None:
+                    cur = conn.execute(f"DELETE FROM {TABLE} WHERE id = ?", (pid,))
+                else:
+                    cur = conn.execute(f"DELETE FROM {TABLE} WHERE id = ? AND user_id = ?",
+                                       (pid, uid))
                 found = cur.rowcount > 0
         finally:
             conn.close()
     if found:
-        logger.info("추천 이력 삭제: id=%s", pid)
+        logger.info("추천 이력 삭제: id=%s (user %s)", pid, uid)
     return found
+
+
+def pick_owner(pick_id: Any, db_path: str | None = None) -> int | None:
+    """추천 한 행의 주인 `user_id` — 없으면 None(404), 남의 행이면 403 판단에 쓴다."""
+    try:
+        pid = int(pick_id)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(pick_id, bool) or pid <= 0:
+        return None
+    if storage_backend(db_path) == "postgres":
+        conn = _pg_connect()
+        try:
+            row = conn.execute(PG_SELECT_ID, (pid,)).fetchone()
+            return int(row["user_id"]) if row else None
+        finally:
+            conn.close()
+    conn = _connect(db_path)
+    try:
+        row = conn.execute(f"SELECT user_id FROM {TABLE} WHERE id = ? LIMIT 1", (pid,)).fetchone()
+        return int(row["user_id"]) if row else None
+    finally:
+        conn.close()
+
+
+def delete_user_recommendations(user_id: Any, db_path: str | None = None) -> int:
+    """한 계정의 추천·성적표 기록을 모두 지운다(관리자가 계정을 삭제할 때 함께 정리)."""
+    uid = _as_user_id(user_id)
+    if uid is None:
+        return 0
+    if storage_backend(db_path) == "postgres":
+        with _WRITE_LOCK:
+            conn = _pg_connect()
+            try:
+                cur = conn.execute(PG_DELETE_ALL_USER, (uid,))
+                removed = int(getattr(cur, "rowcount", 0) or 0)
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+        logger.info("추천 이력 계정 정리(postgres): user %s → %d건", uid, removed)
+        return removed
+    with _WRITE_LOCK:
+        conn = _connect(db_path)
+        try:
+            with conn:
+                cur = conn.execute(f"DELETE FROM {TABLE} WHERE user_id = ?", (uid,))
+                removed = int(cur.rowcount or 0)
+        finally:
+            conn.close()
+    logger.info("추천 이력 계정 정리: user %s → %d건", uid, removed)
+    return removed
 
 
 # --- 현재가 배치 조회 --------------------------------------------------------
@@ -869,14 +1061,14 @@ def _tag_backend(body: dict, db_path: str | None = None) -> dict:
 
 
 def get_performance(limit: int = DEFAULT_LIMIT, db_path: str | None = None,
-                    price_fetcher=None) -> dict:
+                    price_fetcher=None, user_id: Any = None) -> dict:
     """최근 추천을 읽어 현재가로 평가한 성적표를 만든다.
 
     DB가 비었거나 읽을 수 없으면 `empty_performance`(0/None)를 돌려준다.
     """
     n = max(1, min(int(limit or DEFAULT_LIMIT), MAX_LIMIT))
     try:
-        picks = recent_picks(n, db_path=db_path)
+        picks = recent_picks(n, db_path=db_path, user_id=user_id)
     except Exception as exc:
         logger.warning("추천 이력 조회 실패: %s: %s", type(exc).__name__, str(exc)[:200])
         return _tag_backend(empty_performance(n, error="history_unavailable"), db_path)

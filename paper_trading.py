@@ -48,6 +48,7 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 import time
 import urllib.request
@@ -70,6 +71,7 @@ import realtime_quotes
 import scoring
 import sector_pe
 import sp500_scanner
+import stock_ask
 import stock_tools
 
 logger = logging.getLogger("paper_trading")
@@ -203,6 +205,12 @@ def account_scope(value=None) -> str:
     if token in ("KR", "KOR"):
         return "KR"
     raise ValueError("market_invalid")
+
+
+def market_of_account(account_id, db_path: str | None = None) -> str:
+    """계좌 id → 그 계좌 행의 시장(`US`/`KR`). 지인 계좌(3·4 …)도 행의 값을 본다."""
+    owner = paper_store.account_owner(account_id, db_path) or {}
+    return str(owner.get("market_scope") or paper_store.account_market(account_id))
 
 
 def account_id_of(value=None) -> int:
@@ -934,7 +942,9 @@ def _fill_buy(symbol: str, market: str, name: str, currency: str, price: float,
     def _fill(budget_krw: float) -> tuple[float, float, float, float]:
         """예산 → (주수, 원금, 수수료, 총지출). 주수가 0이면 모두 0."""
         principal_budget = budget_krw / (1.0 + buy_fee_rate)
-        qty = _round_shares((principal_budget / (price * rate)) - 1e-12, currency)
+        # 1e-6주는 부동소수 오차 보정이다 — 예산을 딱 맞춰 넣었을 때(3주 × 현재가) 나눗셈·원화
+        # 반올림 오차로 2.9999…가 되어 1주 모자라게 잡히는 일을 막는다(0.0001주 단위보다 충분히 작다).
+        qty = _round_shares((principal_budget / (price * rate)) + 1e-6, currency)
         if qty <= 0:
             return 0.0, 0.0, 0.0, 0.0
         principal = round(qty * price * rate, 2)
@@ -976,6 +986,313 @@ def _fill_buy(symbol: str, market: str, name: str, currency: str, price: float,
         db_path,
         account_id,
     )
+
+
+# --- 직접 주문 (수동 매수·매도) ------------------------------------------------
+# AI 판단을 거치지 않고 사용자가 고른 종목·수량을 **지금 서버가 조회한 현재가**로 체결한다.
+# 체결 회계(수수료·증권거래세·환차·수량 단위·현금 방어선)는 자동 매매와 같은 함수를 쓰고,
+# 체결 사유(`reason`)만 `[수동 매수]`/`[수동 매도]`로 남겨 AI 자동매매와 구분한다.
+
+MANUAL_BUY_REASON = "[수동 매수]"
+MANUAL_SELL_REASON = "[수동 매도]"
+# 한 번에 넣을 수 있는 수량 상한 — 오타(0 하나 더)로 계좌 전체를 쓸어 담는 것을 막는다.
+MAX_MANUAL_SHARES = 1_000_000.0
+_SYMBOL_RE = re.compile(r"^[0-9A-Z][0-9A-Z.\-]{0,11}$")
+_CODE_ONLY_RE = re.compile(r"^\d{6}[A-Z]?$")
+
+
+class OrderError(Exception):
+    """직접 주문 거절 — `status`는 HTTP 상태, `code`는 화면이 분기하는 값, `message`는 사람이 읽는 문장."""
+
+    def __init__(self, code: str, message: str, status: int = 400, **extra):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status = int(status)
+        self.extra = extra
+
+
+def _parse_side(value) -> str:
+    """`buy`/`sell`(한글·대문자 허용) → `"buy"`/`"sell"`. 모르는 값은 400."""
+    token = str(value or "").strip().lower()
+    if token in ("buy", "b", "매수"):
+        return "buy"
+    if token in ("sell", "s", "매도"):
+        return "sell"
+    raise OrderError("side_invalid", "주문 구분은 매수(buy) 또는 매도(sell)여야 해요.")
+
+
+def _manual_shares(value, currency: str) -> tuple[float, bool]:
+    """수량 입력 → (체결 수량, 내림 여부). 한국은 1주 정수(소수는 내림), 미국은 0.0001주 단위."""
+    shares = _num(value)
+    if shares is None or shares <= 0:
+        raise OrderError("shares_invalid", "수량은 0보다 커야 해요(예: 10주).")
+    if shares > MAX_MANUAL_SHARES:
+        raise OrderError("shares_too_large",
+                         f"한 번에 {int(MAX_MANUAL_SHARES):,}주까지 주문할 수 있어요.")
+    if currency == "KRW":
+        whole = float(math.floor(shares + 1e-9))
+        if whole < 1:
+            raise OrderError("shares_integer",
+                             "한국 주식은 1주부터 살 수 있어요. 수량을 1주 이상 정수로 입력해 주세요.")
+        return whole, whole != shares
+    rounded = _round_shares(shares + 1e-9, currency)
+    if rounded <= 0:
+        raise OrderError("shares_invalid", "미국 주식은 0.0001주부터 주문할 수 있어요.")
+    return rounded, abs(rounded - shares) > 1e-9
+
+
+def _rounding_note(currency: str) -> str:
+    """수량을 주문 단위로 내렸을 때의 안내 — 한국은 1주, 미국은 0.0001주."""
+    return ("소수점 수량은 1주 단위로 내림했어요" if currency == "KRW"
+            else "수량은 0.0001주 단위로 내림했어요")
+
+
+def _order_won(value) -> str:
+    """주문 안내문용 금액 — ₩1,234,567 (반올림)."""
+    try:
+        return f"₩{int(round(float(value))):,}"
+    except (TypeError, ValueError):
+        return "₩0"
+
+
+def _resolve_order_symbol(query: str, scope: str, resolve_fn) -> tuple[str, str, list[dict]]:
+    """종목명·티커·코드 → (티커, 이름, 후보 목록). 못 찾으면 404, 여럿이면 404(고르게)."""
+    text = str(query or "").strip()
+    if not text:
+        raise OrderError("query_required", "종목명이나 티커를 입력해 주세요.")
+    if len(text) > 80:
+        text = text[:80]
+    try:
+        candidates = [row for row in (resolve_fn(text) or []) if row.get("ticker")]
+    except Exception as exc:  # 해석 계층 장애 → 404 안내(500으로 죽이지 않는다)
+        logger.warning("수동 주문 종목 해석 실패(%s): %s: %s", text[:40], type(exc).__name__,
+                       str(exc)[:160])
+        candidates = []
+    if not candidates:
+        raise OrderError("symbol_not_found", f"‘{text}’에 해당하는 종목을 찾지 못했어요.", 404)
+    same = [row for row in candidates if market_of(row["ticker"]) == scope]
+    exact = [row for row in candidates
+             if _clean_symbol(row["ticker"]) == text.upper()
+             or str(row.get("name") or "").strip() == text]
+    if exact:
+        chosen = exact[0]
+    elif len(same) == 1:
+        chosen = same[0]
+    elif not same and len(candidates) == 1:
+        chosen = candidates[0]
+    else:
+        raise OrderError(
+            "symbol_ambiguous",
+            f"‘{text}’로 여러 종목이 검색됐어요. 목록에서 종목을 골라 주세요.", 404,
+            candidates=[{"ticker": row["ticker"], "name": row.get("name") or row["ticker"],
+                         "market": market_of(row["ticker"])} for row in candidates[:8]],
+        )
+    return (_clean_symbol(chosen["ticker"]),
+            str(chosen.get("name") or "").strip(), candidates)
+
+
+def _clean_symbol(value) -> str:
+    return str(value or "").strip().upper()
+
+
+def manual_order(side, user_id: int | None = None, market=None, ticker=None, query=None,
+                 shares=None, amount=None, db_path: str | None = None, price_fn=None,
+                 fx_fn=None, resolve_fn=None) -> dict:
+    """🛒 직접 매수·매도 — 한 계좌에서 종목·수량(또는 매수 금액)을 받아 현재가로 체결한다.
+
+    - 계좌는 `market`("US"/"KR")으로 고르고, 그 유저의 계좌에만 기록한다(`user_id`).
+    - 종목은 `ticker`(예: `NVDA`, `005930.KS`) 또는 `query`(종목명·코드·자연어)로 받는다.
+    - 매수: `shares` 또는 `amount`(원화, 수수료 포함). 매도: `shares`(비우면 전량).
+    - 체결 회계·수량 단위·현금 방어선은 자동 매매와 **같은 함수**를 쓴다(`_execute_buy`/`_execute_sell`).
+    - 실행 락(`_RUN_LOCK`)을 잡고 체결하므로 AI 매매와 겹쳐 현금을 넘겨 사는 일이 없다.
+
+    거절은 `OrderError`(status/code/message)로 알린다 — API가 그대로 HTTP 상태·안내문으로 옮긴다.
+    """
+    scope = (market_of_account(market, db_path) if isinstance(market, int)
+             and not isinstance(market, bool) else account_scope(market))
+    uid = int(user_id or paper_store.DEFAULT_USER_ID)
+    account_id = paper_store.account_id_for(uid, scope, db_path)
+    order_side = _parse_side(side)
+    currency = "KRW" if scope == "KR" else "USD"
+    reason_head = MANUAL_BUY_REASON if order_side == "buy" else MANUAL_SELL_REASON
+
+    # --- 1) 종목 ---
+    symbol = _clean_symbol(ticker)
+    if symbol and _CODE_ONLY_RE.match(symbol):   # 6자리 코드만 왔으면(시장 모름) 종목 해석에 맡긴다
+        query = symbol
+        symbol = ""
+    name = ""
+    candidates: list[dict] = []
+    if symbol:
+        if not _SYMBOL_RE.match(symbol):
+            raise OrderError("symbol_invalid", "티커 형식이 올바르지 않아요(예: NVDA · 005930.KS).")
+    else:
+        text = str(query or "").strip()
+        symbol, name, candidates = _resolve_order_symbol(text, scope, resolve_fn or stock_ask.resolve)
+    if market_of(symbol) != scope:
+        other = "한국" if market_of(symbol) == "KR" else "미국"
+        raise OrderError(
+            "market_mismatch",
+            f"{symbol}{f'({name})' if name else ''}은(는) {other} 종목이라 "
+            f"{account_label(scope)} 계좌에서 주문할 수 없어요. {other} 계좌를 선택해 주세요.",
+            400, ticker=symbol, market=market_of(symbol))
+    if not name:
+        name = naver_finance.static_display_name(symbol) or symbol
+
+    # --- 2) 현재가·환율 ---
+    price_fn = price_fn or default_prices
+    try:
+        prices, sources = price_fn([symbol])
+    except Exception as exc:   # 시세 계층 장애 → 주문하지 않는다(지어낸 가격으로 체결 금지)
+        logger.warning("수동 주문 시세 실패(%s): %s: %s", symbol, type(exc).__name__, str(exc)[:160])
+        prices, sources = {}, {}
+    price = _num((prices or {}).get(symbol))
+    price_source = str((sources or {}).get(symbol) or "")
+    if price is None or price <= 0:
+        raise OrderError("price_unavailable",
+                         f"{symbol} 현재가를 지금 조회할 수 없어 주문을 넣지 않았어요. "
+                         "잠시 뒤 다시 시도해 주세요.", 503, ticker=symbol)
+    rate = 1.0
+    if currency == "USD":
+        try:
+            rate = float(((fx_fn or get_usd_krw)() or {}).get("rate") or DEFAULT_USD_KRW)
+        except Exception as exc:
+            logger.warning("수동 주문 환율 조회 실패: %s: %s", type(exc).__name__, str(exc)[:120])
+            rate = DEFAULT_USD_KRW
+        if rate <= 0:
+            rate = DEFAULT_USD_KRW
+
+    # --- 3) 체결(실행 락) ---
+    if not _RUN_LOCK.acquire(blocking=False):
+        raise OrderError("run_in_progress",
+                         "지금 AI 매매가 실행 중이에요. 끝난 뒤 다시 주문해 주세요.", 409)
+    try:
+        run_id = "m" + uuid.uuid4().hex[:9]
+        note = ""
+        if order_side == "buy":
+            filled, note = _manual_buy(symbol, scope, name, currency, price, rate, shares, amount,
+                                       reason_head, run_id, db_path, account_id)
+        else:
+            filled, note = _manual_sell(symbol, scope, name, currency, price, rate, shares,
+                                        reason_head, run_id, db_path, account_id)
+    finally:
+        # 체결 직후 탭·앱은 최신 잔고를 봐야 한다.
+        invalidate_status_cache(db_path)
+        _RUN_LOCK.release()
+
+    trade = dict(filled or {})
+    actual_shares = trade.get("shares")
+    filled_amount = trade.get("amount_krw")
+    message = (f"{name if name != symbol else symbol} {_shares_text(actual_shares, currency)}를 "
+               f"{reason_head}로 체결했어요 · {_order_won(filled_amount)}")
+    if note:
+        message += f" ({note})"
+    return {
+        "ok": True,
+        "side": order_side,
+        "market": scope,
+        "account_id": account_id,
+        "user_id": uid,
+        "ticker": symbol,
+        "name": name or symbol,
+        "currency": currency,
+        "price": round(float(price), 4),
+        "price_source": price_source or "unknown",
+        "fx_rate": round(float(rate), 2) if currency == "USD" else 1.0,
+        "shares": actual_shares,
+        "amount_krw": filled_amount,
+        "fee_krw": trade.get("fee_krw"),
+        "settle_krw": trade.get("settle_krw"),
+        "realized_pnl_krw": trade.get("realized_pnl_krw"),
+        "cash_krw": trade.get("cash_krw"),
+        "reason": trade.get("reason") or reason_head,
+        "message": message,
+        "ran_at": paper_store._now(),
+        "trade": trade,
+    }
+
+
+def _shares_text(shares, currency: str) -> str:
+    value = _num(shares) or 0.0
+    if currency == "KRW":
+        return f"{int(value):,}주"
+    text = f"{value:.4f}".rstrip("0").rstrip(".")
+    return f"{text}주"
+
+
+def _manual_buy(symbol: str, scope: str, name: str, currency: str, price: float, rate: float,
+                shares, amount, reason: str, run_id: str, db_path: str | None,
+                account_id: int) -> tuple[dict, str]:
+    """수량(또는 금액)으로 매수 — 현금·최소 주문을 먼저 확인하고 자동 매매와 같은 회계로 체결한다."""
+    account = paper_store.get_account(account_id, db_path)
+    cash = float(account["cash_krw"])
+    buy_fee_rate, _ = fee_rates(scope)
+    note = ""
+    requested_shares = None
+    if shares is not None and str(shares).strip() != "":
+        requested_shares, rounded_down = _manual_shares(shares, currency)
+        if rounded_down:
+            note = _rounding_note(currency)
+    budget_value = _num(amount)
+    if requested_shares is None:
+        if budget_value is None or budget_value <= 0:
+            raise OrderError("shares_required", "매수할 수량(또는 금액)을 입력해 주세요.")
+        budget = round(float(budget_value), 2)
+        needed = round(budget / (1.0 + buy_fee_rate), 2)
+    else:
+        # 수량을 골랐으면 그 주수의 원금 + 매수 수수료를 **정확히** 예산으로 넣는다(수수료 반영).
+        principal = round(requested_shares * float(price) * rate, 2)
+        fee = round(principal * buy_fee_rate, 2)
+        needed = round(principal + fee, 2)
+        budget = needed
+    if needed < MIN_ORDER_KRW:
+        raise OrderError("amount_too_small",
+                         f"최소 주문 금액은 {_order_won(MIN_ORDER_KRW)}이에요. "
+                         f"지금 수량으로는 약 {_order_won(needed)}이라 주문할 수 없어요.")
+    if needed > cash + 0.5:
+        raise OrderError(
+            "insufficient_cash",
+            f"현금이 부족해요. 이 주문에 약 {_order_won(needed)}(수수료 포함)이 필요하고 "
+            f"보유 현금은 {_order_won(cash)}이에요. 수량을 줄이거나 금액을 낮춰 주세요.",
+            400, cash_krw=round(cash, 2), required_krw=round(needed, 2), budget_krw=round(budget, 2))
+    result = _execute_buy(symbol, scope, name, currency, float(price), budget, float(rate),
+                          reason, run_id, "manual", db_path, account_id)
+    if not result.ok or not result.trade:
+        raise OrderError("order_rejected",
+                         f"매수 주문이 체결되지 않았어요. {result.reason or ''}".strip(), 400)
+    return result.trade, note
+
+
+def _manual_sell(symbol: str, scope: str, name: str, currency: str, price: float, rate: float,
+                 shares, reason: str, run_id: str, db_path: str | None,
+                 account_id: int) -> tuple[dict, str]:
+    """수량(비우면 전량)으로 매도 — 보유 수량을 넘지 않게 자르고 자동 매매와 같은 회계로 체결한다."""
+    position = paper_store.get_position(symbol, db_path, account_id)
+    if not position:
+        raise OrderError("no_position", f"{symbol}은(는) 이 계좌에 보유하고 있지 않아요.", 400,
+                         ticker=symbol)
+    held = float(position["shares"])
+    note = ""
+    if shares is None or str(shares).strip() == "":
+        sell_shares = held
+    else:
+        sell_shares, rounded_down = _manual_shares(shares, currency)
+        if rounded_down:
+            note = _rounding_note(currency)
+        if sell_shares > held + 1e-9:
+            raise OrderError(
+                "insufficient_shares",
+                f"보유 수량보다 많이 팔 수 없어요. {symbol} 보유 {_shares_text(held, currency)}",
+                400, ticker=symbol, held_shares=held)
+    if sell_shares <= 0:
+        raise OrderError("shares_invalid", "매도할 수량이 0이에요. 수량을 확인해 주세요.")
+    result = _execute_sell(position, float(price), float(rate), sell_shares / held, reason, run_id,
+                           "manual", db_path, account_id)
+    if not result.ok or not result.trade:
+        raise OrderError("order_rejected",
+                         f"매도 주문이 체결되지 않았어요. {result.reason or ''}".strip(), 400)
+    return result.trade, note
 
 
 def _valuation(positions: list[dict], prices: dict, sources: dict, fx_rate: float) -> dict:
@@ -1994,7 +2311,7 @@ def _failure_key(user_id: int, market: str, today: str | None = None) -> tuple:
     return (f"u{int(user_id)}", market, day)
 
 
-def _auto_tick(ai_call=None) -> dict | None:
+def _auto_tick(ai_call=None, now: datetime | None = None) -> dict | None:
     """하루 1회씩 밀린 계좌를 **순서대로** 실행한다.
 
     같은 실행 안에서 같은 `(시장, 전략)`의 스크리너 후보는 한 번만 수집해 모든 유저가 나눠 쓴다
@@ -2002,8 +2319,8 @@ def _auto_tick(ai_call=None) -> dict | None:
     시간·메모리가 배로 든다). 계좌 사이마다 메모리 여유를 확인하고, 부족하면 남은 계좌는
     다음 주기(5분 뒤)로 미룬다.
     """
-    legacy_due = [(paper_store.DEFAULT_USER_ID, market) for market in auto_due_markets()]
-    due = legacy_due + [pair for pair in auto_due_accounts() if pair not in legacy_due]
+    legacy_due = [(paper_store.DEFAULT_USER_ID, market) for market in auto_due_markets(now=now)]
+    due = legacy_due + [pair for pair in auto_due_accounts(now=now) if pair not in legacy_due]
     AUTO_STATE["last_check"] = paper_store._now()
     if not due:
         return None
