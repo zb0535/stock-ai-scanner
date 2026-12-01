@@ -2422,9 +2422,14 @@ def configure(account: str | None = None, initial_cash_krw=None, markets=None, s
     """
     scope = account_scope(account)
     uid = int(user_id or paper_store.DEFAULT_USER_ID)
-    account_id = paper_store.account_id_for(uid, scope, db_path)
-    # 계좌 한 행만 필요하다 — 연결 1회로 읽는다(예전 init_store는 연결 5번 = 10초 넘음).
-    current = paper_store.ensure_accounts(db_path, uid)[account_id]
+    # 계좌 행을 **연결 1회**로 읽어 id와 현재 설정을 같이 받는다(예전엔 두 번 열었다).
+    accounts = paper_store.ensure_accounts(db_path, uid)
+    if not accounts:
+        raise ValueError("user_not_found")
+    current = next((acc for acc in accounts.values() if acc["market_scope"] == scope), None)
+    if current is None:
+        raise ValueError("market_invalid")
+    account_id = int(current["id"])
 
     seed = None
     if initial_cash_krw is not None:
