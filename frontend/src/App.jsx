@@ -13,20 +13,15 @@ import {
 import "./App.css";
 import PaperTradingView from "./PaperTrading";
 import AskStockView from "./AskStock";
-
-const API_BASE = (import.meta.env.VITE_API_URL || "http://localhost:8000").replace(/\/+$/, "");
-
-// 모의투자 탭이 저장하는 세션(localStorage)을 성적표 삭제에도 쓴다 — 삭제는 관리자 전용.
-const PAPER_SESSION_KEY = "paper:session:v1";
-const paperAuthHeaders = () => {
-  try {
-    const raw = window.localStorage.getItem(PAPER_SESSION_KEY);
-    const token = raw ? JSON.parse(raw)?.token : null;
-    return token ? { "X-Paper-User-Token": token } : {};
-  } catch {
-    return {};
-  }
-};
+import LoginGate from "./LoginGate";
+import SessionBar from "./SessionBar";
+import {
+  API_BASE,
+  authHeaders,
+  clearSession,
+  readSession,
+  saveSession,
+} from "./session";
 
 // 종목 선택 모달의 시장 토글 값 (목록 출처: /api/sp500, /api/kospi200)
 const MARKET_US = "sp500";
@@ -125,6 +120,10 @@ const PRESETS = [
 
 
 export default function App() {
+  // 👤 로그인 세션 — 앱·웹 전체가 이 하나를 쓴다. 없으면 탭 대신 로그인/회원가입 게이트를 보여 준다.
+  const [session, setSession] = useState(readSession);
+  const [checking, setChecking] = useState(() => Boolean(readSession()?.token));
+  const [gateError, setGateError] = useState("");
   // 최상위 화면: AI 스크리너 / 🤖 AI 모의투자
   const [view, setView] = useState("screener");
   const [tickers, setTickers] = useState([]);
@@ -154,6 +153,69 @@ export default function App() {
   const [detail, setDetail] = useState(null);
   const [detailLoading, setDetailLoading] = useState(false);
 
+  // 저장된 토큰이 아직 유효한지 서버에 한 번 확인한다 — 401(만료·삭제된 계정)이면 세션을 비운다.
+  useEffect(() => {
+    if (!session?.token) {
+      setChecking(false);
+      return;
+    }
+    let alive = true;
+    setChecking(true);
+    fetch(`${API_BASE}/api/paper/status`, { headers: authHeaders(session) })
+      .then((res) => {
+        if (!alive) return null;
+        if (res.status === 401) {
+          clearSession();
+          setSession(null);
+          setGateError("로그인이 만료됐어요. 다시 로그인해 주세요.");
+          return null;
+        }
+        return res.ok ? res.json() : null;
+      })
+      .then((body) => {
+        if (!alive || !body) return;
+        // 서버가 알려 준 최신 닉네임·관리자 여부로 맞춘다.
+        const next = {
+          ...session,
+          nickname: body.user?.nickname || session.nickname,
+          isAdmin: Boolean(body.user?.is_admin ?? session.isAdmin),
+          userId: body.user?.id ?? session.userId,
+        };
+        saveSession(next);
+        setSession(next);
+      })
+      .catch(() => {
+        // 네트워크 문제는 로그인을 지우지 않는다(잠시 뒤 새로고침하면 된다).
+      })
+      .finally(() => {
+        if (alive) setChecking(false);
+      });
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session?.token]);
+
+  const handleLogin = (next) => {
+    setGateError("");
+    setResult(null);
+    setPerf(null);
+    setSession(next);
+  };
+
+  const handleLogout = () => {
+    clearSession();
+    setSession(null);
+    // 다른 계정으로 들어오면 스크리너·성적표 상태가 남지 않게 초기화한다.
+    setResult(null);
+    setPerf(null);
+    setError("");
+    setPerfError("");
+    setTickers([]);
+    setDetail(null);
+    setView("screener");
+  };
+
   const [perf, setPerf] = useState(null);
   const [perfLoading, setPerfLoading] = useState(false);
   const [perfError, setPerfError] = useState("");
@@ -163,7 +225,7 @@ export default function App() {
   const loadPerformance = async () => {
     setPerfLoading(true);
     try {
-      const res = await fetch(`${API_BASE}/api/performance`);
+      const res = await fetch(`${API_BASE}/api/performance`, { headers: authHeaders(session) });
       if (!res.ok) throw new Error(`성적표를 불러오지 못했습니다 (${res.status})`);
       setPerf(await res.json());
       setPerfError("");
@@ -188,7 +250,7 @@ export default function App() {
       const entry = serverPrice ?? pick?.price ?? null;
       const res = await fetch(`${API_BASE}/api/performance/track`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...authHeaders(session) },
         body: JSON.stringify({
           ticker,
           entry_price: typeof entry === "number" && entry > 0 ? entry : null,
@@ -223,7 +285,7 @@ export default function App() {
     try {
       const res = await fetch(`${API_BASE}/api/performance/${id}`, {
         method: "DELETE",
-        headers: paperAuthHeaders(),
+        headers: authHeaders(session),
       });
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
@@ -385,7 +447,7 @@ export default function App() {
       if (mode === "watchlist") body.tickers = tickers;
       const res = await fetch(`${API_BASE}/api/screen`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...authHeaders(session) },
         body: JSON.stringify(body),
       });
       if (!res.ok) throw new Error(`서버 오류 (${res.status})`);
@@ -431,9 +493,23 @@ export default function App() {
     trackedSet.has(`${today}|${upper(ticker)}|${result?.strategy || ""}`);
   const inWatchlist = (ticker) => tickers.includes(upper(ticker));
 
+  if (!session?.token) {
+    return (
+      <>
+        {gateError && <div className="gate-banner">⚠️ {gateError}</div>}
+        <LoginGate onDone={handleLogin} />
+      </>
+    );
+  }
+
+  if (checking) {
+    return <div className="list-empty">👤 {session.nickname}님 세션 확인 중...</div>;
+  }
+
   return (
     <div className="shell">
       <div className="page">
+        <SessionBar session={session} onLogout={handleLogout} onSessionChange={setSession} />
         <nav className="app-tabs" role="tablist" aria-label="화면 선택">
           <button
             type="button"
@@ -467,7 +543,12 @@ export default function App() {
         {view === "ask" ? (
           <AskStockView />
         ) : view === "paper" ? (
-          <PaperTradingView />
+          <PaperTradingView
+            key={`paper-${session.userId}`}
+            session={session}
+            onLogout={handleLogout}
+            onUnauthorized={handleLogout}
+          />
         ) : (
           <>
         <header className="header">

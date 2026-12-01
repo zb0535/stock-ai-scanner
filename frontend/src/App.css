@@ -1401,3 +1401,78 @@ th { color: #94a3b8; font-weight: 600; }
   .ask-prob-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .ask-prob-cell.ev { grid-column: span 2; }
 }
+
+/* --- 👤 로그인 게이트 · 상단 계정 바 · 🛒 직접 주문 · AI 자동매매 토글 (2026-12-01) --- */
+.gate { min-height: 100vh; display: flex; align-items: center; justify-content: center; }
+.gate-page { width: 100%; max-width: 460px; margin: 0 auto; }
+.gate-card { padding: 26px 22px; }
+.gate-brand { display: flex; align-items: center; gap: 12px; margin-bottom: 18px; }
+.gate-logo {
+  width: 46px; height: 46px; border-radius: 14px; font-size: 22px;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: linear-gradient(135deg, #34d399, #38bdf8, #818cf8);
+}
+.gate-brand strong { display: block; font-size: 16px; color: #f8fafc; }
+.gate-brand em { font-style: normal; font-size: 11.5px; color: #94a3b8; }
+.gate-seg { margin-bottom: 10px; }
+.gate-help { margin: 0 0 14px; line-height: 1.5; }
+.gate-form { display: grid; gap: 12px; }
+.gate-submit { width: 100%; }
+.gate-banner {
+  position: fixed; top: 0; left: 0; right: 0; z-index: 40;
+  padding: 10px 16px; text-align: center; font-size: 12.5px; color: #fca5a5;
+  background: rgba(127, 29, 29, 0.9); border-bottom: 1px solid rgba(248, 113, 113, 0.45);
+}
+
+.session-bar {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  margin: 0 0 12px;
+}
+.session-actions { margin-left: auto; display: flex; gap: 8px; }
+.session-done { font-size: 11.5px; color: #86efac; }
+
+.auto-toggle {
+  display: inline-flex; align-items: center; gap: 8px;
+  padding: 9px 14px; border-radius: 999px; font-size: 12px; font-weight: 700;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  background: rgba(30, 41, 59, 0.72); color: #cbd5e1;
+}
+.auto-toggle .auto-dot {
+  width: 9px; height: 9px; border-radius: 999px; background: #64748b;
+}
+.auto-toggle.on { color: #86efac; border-color: rgba(74, 222, 128, 0.5); background: rgba(34, 197, 94, 0.14); }
+.auto-toggle.on .auto-dot { background: #22c55e; box-shadow: 0 0 8px rgba(34, 197, 94, 0.8); }
+.auto-toggle.off { color: #fca5a5; border-color: rgba(248, 113, 113, 0.4); background: rgba(239, 68, 68, 0.12); }
+.auto-toggle.off .auto-dot { background: #ef4444; }
+.auto-toggle:disabled { opacity: 0.6; cursor: wait; }
+
+.paper-order { margin-top: 16px; }
+.paper-order-side { flex: 0 0 auto; min-width: 150px; }
+.paper-order-form { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 12px; }
+.paper-order-search { grid-column: 1 / -1; }
+.order-results {
+  display: grid; gap: 6px; margin: 10px 0 4px; max-height: 260px; overflow-y: auto;
+}
+.order-result {
+  display: flex; align-items: center; gap: 8px; text-align: left;
+  padding: 9px 12px; border-radius: 10px; font-size: 12.5px; color: #e2e8f0;
+  background: rgba(30, 41, 59, 0.6); border: 1px solid rgba(148, 163, 184, 0.18);
+}
+.order-result:hover { border-color: rgba(56, 189, 248, 0.55); background: rgba(56, 189, 248, 0.1); }
+.order-result em { margin-left: auto; font-style: normal; }
+.order-picked {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin: 10px 0 4px; padding: 10px 12px; border-radius: 10px;
+  background: rgba(56, 189, 248, 0.09); border: 1px solid rgba(56, 189, 248, 0.35);
+  font-size: 12.5px; color: #e2e8f0;
+}
+.order-picked em { font-style: normal; color: #7dd3fc; }
+.order-picked .ghost { margin-left: auto; }
+.run-btn.sell { background: linear-gradient(135deg, #f87171, #ef4444); }
+.order-quick {
+  margin-left: 6px; padding: 3px 9px; font-size: 10.5px; border-radius: 8px;
+}
+@media (max-width: 640px) {
+  .paper-order-form { grid-template-columns: 1fr; }
+  .paper-order-side { width: 100%; }
+}

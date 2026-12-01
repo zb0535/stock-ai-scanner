@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { RealAccountCard, RealAccountModal } from "./RealAccount";
+import { API_BASE, apiError, authHeaders } from "./session";
 import {
   ResponsiveContainer,
   LineChart,
@@ -10,52 +11,6 @@ import {
   Tooltip,
   ReferenceLine,
 } from "recharts";
-
-const API_BASE = (import.meta.env.VITE_API_URL || "http://localhost:8000").replace(/\/+$/, "");
-
-// 닉네임 + 4자리 PIN 세션 — 토큰은 localStorage에만 두고, 새로고침·재접속에도 유지한다.
-const SESSION_KEY = "paper:session:v1";
-
-const readSession = () => {
-  try {
-    const raw = window.localStorage.getItem(SESSION_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    if (!parsed?.token) return null;
-    return parsed;
-  } catch {
-    return null;
-  }
-};
-
-const authHeaders = (session) =>
-  session?.token ? { "X-Paper-User-Token": session.token } : {};
-
-const AUTH_ERROR = (status, detail) => {
-  if (detail?.message) return detail.message;
-  if (status === 401) return "PIN이 맞지 않습니다.";
-  if (status === 429) return "PIN을 여러 번 틀렸습니다. 10분 뒤 다시 시도해 주세요.";
-  if (status === 400) return "닉네임과 4자리 PIN을 확인해 주세요.";
-  return `로그인하지 못했습니다 (${status})`;
-};
-
-// 서버 오류 본문(`{"detail": {"code", "message"}}` 또는 문자열)을 사람이 읽는 문장으로.
-const apiError = (body, status, fallback) => {
-  const detail = body?.detail;
-  if (detail?.message) return detail.message;
-  if (typeof detail === "string") {
-    return {
-      cash_below_zero: "보유 현금보다 크게 줄일 수 없습니다. 계좌 초기화를 사용해 주세요.",
-      initial_cash_krw_out_of_range: "시드머니는 10만 원 ~ 10억 원 사이로 설정해 주세요.",
-      account_not_found: "그 계좌를 찾지 못했어요. 새로고침해 주세요.",
-      cannot_delete_admin: "관리자 계정은 삭제할 수 없어요.",
-      user_not_found: "그 계정을 찾지 못했어요. 새로고침해 주세요.",
-    }[detail] || detail;
-  }
-  if (status === 401) return "로그인이 만료됐어요. 닉네임과 PIN으로 다시 로그인해 주세요.";
-  if (status === 403) return "관리자 계정에서만 할 수 있어요.";
-  return `${fallback} (${status})`;
-};
 
 const MARKETS = [
   { value: "US", label: "🇺🇸 미국 계좌" },
@@ -251,63 +206,6 @@ function LeaderboardCard({ rows, me, isAdmin, onDelete, onResetPin, onStrategy, 
 }
 
 // 닉네임 + 4자리 PIN 입력 시트(처음 입장·계정 전환·로그아웃).
-function AuthSheet({ session, onClose, onSubmit, busy, error, nickname, pin, setNickname,
-                     setPin, onLogout }) {  return (
-    <div className="paper-auth-backdrop" role="dialog" aria-modal="true">
-      <form className="panel paper-auth-sheet" onSubmit={onSubmit}>
-        <div className="score-head">
-          <div>
-            <h3 className="score-title">👥 계정 전환 · 로그인</h3>
-            <p className="score-sub">
-              {session
-                ? `지금 ${session.nickname}님으로 접속 중입니다. 다른 닉네임은 PIN으로 들어오세요.`
-                : "닉네임과 4자리 PIN으로 입장하세요. 처음 보는 닉네임이면 계좌가 새로 만들어집니다."}
-            </p>
-          </div>
-          {session && (
-            <button type="button" className="ghost" onClick={onClose}>
-              닫기
-            </button>
-          )}
-        </div>
-        <div className="paper-form paper-auth-form">
-          <label>
-            닉네임
-            <input
-              value={nickname}
-              onChange={(event) => setNickname(event.target.value.slice(0, 20))}
-              placeholder="예: 민수"
-              autoFocus
-            />
-          </label>
-          <label>
-            4자리 PIN
-            <input
-              type="password"
-              inputMode="numeric"
-              maxLength={4}
-              value={pin}
-              onChange={(event) => setPin(event.target.value.replace(/[^0-9]/g, "").slice(0, 4))}
-              placeholder="0000"
-            />
-          </label>
-        </div>
-        {error && <div className="error">⚠️ {error}</div>}
-        <div className="paper-form-actions">
-          <button type="submit" className="run-btn" disabled={busy}>
-            {busy ? "확인 중..." : "입장 / 로그인"}
-          </button>
-          {session && (
-            <button type="button" className="ghost danger" onClick={onLogout}>
-              로그아웃
-            </button>
-          )}
-        </div>
-      </form>
-    </div>
-  );
-}
-
 // 🔑 PIN 변경/초기화 시트 — 본인은 현재 PIN을 함께, 관리자는 다른 지인 PIN을 바로 재설정.
 function PinDialog({ target, needCurrent, busy, error, onSubmit, onClose }) {
   const [currentPin, setCurrentPin] = useState("");
@@ -459,7 +357,7 @@ function StrategyDialog({ nickname, market, text, busy, error, onMarket, onChang
   );
 }
 
-export default function PaperTradingView() {
+export default function PaperTradingView({ session, onLogout, onUnauthorized }) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -472,12 +370,17 @@ export default function PaperTradingView() {
   const [runResult, setRunResult] = useState(null);
   const [realOpen, setRealOpen] = useState(false);
   const [broker, setBroker] = useState(null);
-  const [session, setSession] = useState(readSession);
-  const [authOpen, setAuthOpen] = useState(() => !readSession());
-  const [authNick, setAuthNick] = useState("");
-  const [authPin, setAuthPin] = useState("");
-  const [authBusy, setAuthBusy] = useState(false);
-  const [authError, setAuthError] = useState("");
+  // 🛒 직접 매수·매도 — 종목 검색 결과·선택 종목·수량, 마지막 주문 결과.
+  const [orderSide, setOrderSide] = useState("buy");
+  const [orderTerm, setOrderTerm] = useState("");
+  const [orderResults, setOrderResults] = useState([]);
+  const [orderSearching, setOrderSearching] = useState(false);
+  const [orderPick, setOrderPick] = useState(null);
+  const [orderShares, setOrderShares] = useState("");
+  const [orderBusy, setOrderBusy] = useState(false);
+  const [orderNote, setOrderNote] = useState("");
+  const [orderError, setOrderError] = useState("");
+  const [toggleBusy, setToggleBusy] = useState(false);
   const [ranking, setRanking] = useState(null);
   // 🔑 PIN 변경/초기화 시트 — null이면 닫혀 있다. `{ mode: "self" }` 또는 `{ mode: "admin", row }`.
   const [pinDialog, setPinDialog] = useState(null);
@@ -511,11 +414,9 @@ export default function PaperTradingView() {
           headers: authHeaders(active),
         });
         if (res.status === 401) {
-          window.localStorage.removeItem(SESSION_KEY);
-          setSession(null);
           setData(null);
-          setAuthOpen(true);
-          throw new Error("로그인이 만료됐어요. 닉네임과 PIN으로 다시 로그인해 주세요.");
+          onUnauthorized?.();
+          throw new Error("로그인이 만료됐어요. 다시 로그인해 주세요.");
         }
         if (!res.ok) throw new Error(`계좌를 불러오지 못했습니다 (${res.status})`);
         apply(await res.json());
@@ -526,7 +427,7 @@ export default function PaperTradingView() {
         setLoading(false);
       }
     },
-    [apply, market, session]
+    [apply, market, session, onUnauthorized]
   );
 
   const loadRanking = useCallback(async (active = session) => {
@@ -551,57 +452,6 @@ export default function PaperTradingView() {
     setRunResult(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [market, session]);
-
-  const submitAuth = async (event) => {
-    event?.preventDefault?.();
-    const nickname = authNick.trim();
-    if (!nickname || !/^\d{4}$/.test(authPin)) {
-      setAuthError("닉네임과 4자리 PIN을 입력해 주세요.");
-      return;
-    }
-    setAuthBusy(true);
-    setAuthError("");
-    try {
-      const res = await fetch(`${API_BASE}/api/paper/auth`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ nickname, pin: authPin }),
-      });
-      const body = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(AUTH_ERROR(res.status, body.detail));
-      const next = {
-        token: body.token,
-        userId: body.user?.id,
-        nickname: body.user?.nickname || nickname,
-        isAdmin: Boolean(body.user?.is_admin),
-      };
-      window.localStorage.setItem(SESSION_KEY, JSON.stringify(next));
-      setSession(next);
-      setAuthOpen(false);
-      setAuthPin("");
-      setData(null);
-      setRanking(null);
-      if (body.created) setError("");
-    } catch (err) {
-      setAuthError(err.message);
-    } finally {
-      setAuthBusy(false);
-    }
-  };
-
-  const logout = () => {
-    window.localStorage.removeItem(SESSION_KEY);
-    setSession(null);
-    setData(null);
-    setRanking(null);
-    setBroker(null);
-    setError("");
-    setNotice("");
-    setAuthNick("");
-    setAuthPin("");
-    setAuthError("");
-    setAuthOpen(true);
-  };
 
   // 🔑 본인 PIN 변경 / 관리자의 다른 지인 PIN 초기화.
   const submitPin = async ({ currentPin, newPin }) => {
@@ -667,7 +517,7 @@ export default function PaperTradingView() {
       setNotice(`${row.nickname}님의 모의투자 계정을 삭제했어요.`);
       // 지금 보고 있던 계정이 지워졌다면 관리자 계정으로 돌아간다(관리자 본인은 지울 수 없다).
       if (body.deleted_user_id && body.deleted_user_id === session.userId) {
-        logout();
+        onLogout?.();
         return;
       }
       loadRanking();
@@ -792,12 +642,162 @@ export default function PaperTradingView() {
     }
   };
 
+  // 🛒 직접 매수·매도 — 종목 검색(디바운스) → 후보 목록에서 고르기 → 수량 입력 → 주문.
+  useEffect(() => {
+    const term = orderTerm.trim();
+    if (!term) {
+      setOrderResults([]);
+      setOrderSearching(false);
+      return;
+    }
+    let alive = true;
+    setOrderSearching(true);
+    const timer = setTimeout(async () => {
+      try {
+        const res = await fetch(
+          `${API_BASE}/api/search?q=${encodeURIComponent(term)}&market=${market}`,
+          { headers: authHeaders(session) }
+        );
+        if (res.status === 401) {
+          onUnauthorized?.();
+          return;
+        }
+        const body = await res.json().catch(() => ({}));
+        if (alive) setOrderResults(Array.isArray(body.results) ? body.results : []);
+      } catch {
+        if (alive) setOrderResults([]);
+      } finally {
+        if (alive) setOrderSearching(false);
+      }
+    }, 300);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  }, [orderTerm, market, session, onUnauthorized]);
+
+  // 계좌(시장)를 바꾸면 다른 시장 종목이 남지 않게 검색·선택을 비운다.
+  useEffect(() => {
+    setOrderResults([]);
+    setOrderPick(null);
+    setOrderError("");
+    setOrderNote("");
+  }, [market]);
+
+  const pickOrderStock = (row) => {
+    setOrderPick(row);
+    setOrderTerm("");
+    setOrderResults([]);
+    setOrderError("");
+    setOrderNote("");
+  };
+
+  // 보유 종목 옆 "매도" — 그 종목으로 매도 폼을 채운다.
+  const prefillSell = (row) => {
+    setOrderSide("sell");
+    setOrderPick({
+      ticker: row.ticker,
+      name: row.name || row.ticker,
+      currency: row.currency,
+      price: row.current_price,
+      market: row.market || market,
+    });
+    setOrderShares(row.currency === "KRW" ? String(Math.round(row.shares)) : String(row.shares));
+    setOrderTerm("");
+    setOrderResults([]);
+    setOrderError("");
+    setOrderNote("");
+    if (typeof window !== "undefined") {
+      window.document?.getElementById("paper-order-panel")?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+    }
+  };
+
+  const submitOrder = async () => {
+    if (orderBusy) return;
+    if (!orderPick?.ticker) {
+      setOrderError("종목을 먼저 검색해서 골라 주세요.");
+      return;
+    }
+    const sharesValue = Number(String(orderShares).replace(",", "."));
+    if (!Number.isFinite(sharesValue) || sharesValue <= 0) {
+      setOrderError("수량을 입력해 주세요.");
+      return;
+    }
+    setOrderBusy(true);
+    setOrderError("");
+    setOrderNote("");
+    try {
+      const res = await fetch(`${API_BASE}/api/paper/order`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...authHeaders(session) },
+        body: JSON.stringify({
+          market,
+          side: orderSide,
+          ticker: orderPick.ticker,
+          shares: sharesValue,
+        }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        onUnauthorized?.();
+        throw new Error("로그인이 만료됐어요. 다시 로그인해 주세요.");
+      }
+      if (!res.ok) throw new Error(apiError(body, res.status, "주문을 넣지 못했습니다"));
+      setOrderNote(body.order?.message || "주문이 체결됐어요.");
+      if (body.status) apply(body.status);
+      setOrderShares("");
+      loadRanking();
+    } catch (err) {
+      setOrderError(err.message);
+    } finally {
+      setOrderBusy(false);
+    }
+  };
+
+  // 🤖 AI 자동매매 ON/OFF — 그 계좌의 auto_enabled만 바꾼다(시드·전략은 그대로).
+  const toggleAuto = async () => {
+    if (toggleBusy) return;
+    const next = !auto;
+    setToggleBusy(true);
+    setError("");
+    try {
+      const res = await fetch(`${API_BASE}/api/paper/configure`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...authHeaders(session) },
+        body: JSON.stringify({ market, auto_enabled: next }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(apiError(body, res.status, "AI 자동매매 설정을 바꾸지 못했습니다"));
+      if (body.status) apply(body.status);
+      setNotice(
+        next
+          ? `${market === "KR" ? "🇰🇷 한국" : "🇺🇸 미국"} 계좌의 AI 자동매매를 켰어요. 매일 장 마감 뒤 한 번씩 매매합니다.`
+          : `${market === "KR" ? "🇰🇷 한국" : "🇺🇸 미국"} 계좌의 AI 자동매매를 껐어요. 자동 매매는 실행되지 않고 직접 주문만 반영됩니다.`
+      );
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setToggleBusy(false);
+    }
+  };
+
   const account = data?.account;
   const positions = data?.positions || [];
   const trades = data?.trades || [];
   const schedule = data?.auto_schedule || [];
   const feePolicy = data?.fee_policy || null;
   const comparison = data?.comparison || [];
+
+  // 🛒 주문 예상 금액 — 지금 고른 종목의 현재가 × 수량 (+예상 비용). 미국 종목은 환율로 원화 환산.
+  const orderPrice = Number(orderPick?.price) || null;
+  const orderQty = Number(String(orderShares).replace(",", ".")) || 0;
+  const orderCurrency = orderPick?.currency || (market === "KR" ? "KRW" : "USD");
+  const orderNet = orderPrice && orderQty > 0 ? orderPrice * orderQty : null;
+  const orderKrw = orderNet === null
+    ? null
+    : orderCurrency === "KRW" ? orderNet : orderNet * (Number(account?.fx_rate) || 1);
+  const orderFeePct = Number(feePolicy?.[market]?.[orderSide]?.total_pct ?? 0);
+  const orderEstimate = orderKrw === null ? null : orderKrw * (1 + orderFeePct / 100);
 
   const chart = useMemo(
     () =>
@@ -809,83 +809,12 @@ export default function PaperTradingView() {
     [data]
   );
 
-  if (!session?.token) {
-    return (
-      <div className="paper">
-        <section className="panel paper-auth-hero">
-          <div className="score-head">
-            <div>
-              <h2 className="score-title">👥 지인 모의투자 · 닉네임 + 4자리 PIN</h2>
-              <p className="score-sub">
-                각자 닉네임과 PIN으로 자기 계좌(미국·한국 각 100만 원)를 따로 굴리고, 수익률을
-                나란히 겨룹니다. 처음 보는 닉네임이면 계좌가 새로 만들어집니다.
-              </p>
-            </div>
-          </div>
-          <form className="paper-form paper-auth-form" onSubmit={submitAuth}>
-            <label>
-              닉네임
-              <input
-                value={authNick}
-                onChange={(event) => setAuthNick(event.target.value.slice(0, 20))}
-                placeholder="예: 민수"
-                autoFocus
-              />
-            </label>
-            <label>
-              4자리 PIN
-              <input
-                type="password"
-                inputMode="numeric"
-                maxLength={4}
-                value={authPin}
-                onChange={(event) => setAuthPin(event.target.value.replace(/[^0-9]/g, "").slice(0, 4))}
-                placeholder="0000"
-              />
-            </label>
-          </form>
-          {authError && <div className="error">⚠️ {authError}</div>}
-          <div className="paper-form-actions">
-            <button type="button" className="run-btn" onClick={submitAuth} disabled={authBusy}>
-              {authBusy ? "확인 중..." : "입장 / 로그인"}
-            </button>
-          </div>
-          <p className="paper-disclaimer">
-            ※ 닉네임과 PIN은 지인끼리만 정해 쓰세요. 관리자(현우)는 기존 계좌를 그대로 이어받습니다 —
-            처음 한 번 PIN을 정하면 이후 그 PIN으로 들어옵니다.
-          </p>
-        </section>
-      </div>
-    );
-  }
-
   if (loading && !data) {
     return <div className="list-empty">🤖 AI 모의투자 계좌 불러오는 중...</div>;
   }
 
   return (
     <div className="paper">
-      <div className="paper-userbar">
-        <span className="paper-user-chip">
-          👤 <b>{session.nickname}</b>
-          {session.isAdmin && <em>관리자</em>}
-        </span>
-        <div className="paper-user-actions">
-          <button
-            type="button"
-            className="ghost"
-            onClick={() => {
-              setPinError("");
-              setPinDialog({ mode: "self" });
-            }}
-          >
-            🔑 PIN 변경
-          </button>
-          <button type="button" className="ghost" onClick={() => setAuthOpen(true)}>
-            계정 전환 / 로그인
-          </button>
-        </div>
-      </div>
       {notice && (
         <p className="paper-note">
           {notice}{" "}
@@ -960,6 +889,17 @@ export default function PaperTradingView() {
             </div>
           </div>
           <div className="paper-actions">
+            <button
+              type="button"
+              className={`auto-toggle ${auto ? "on" : "off"}`}
+              onClick={toggleAuto}
+              disabled={toggleBusy}
+              aria-pressed={auto}
+              title={auto ? "AI 자동매매를 끕니다" : "AI 자동매매를 켭니다"}
+            >
+              <span className="auto-dot" />
+              AI 자동매매 {auto ? "ON" : "OFF"}
+            </button>
             <button type="button" className="refresh-btn" onClick={() => load()} disabled={loading}>
               🔄 새로고침
             </button>
@@ -1003,8 +943,127 @@ export default function PaperTradingView() {
           </span>
           {data?.next_auto?.label && <span className="sched">다음: {data.next_auto.label}</span>}
         </div>
+        <p className="paper-note">
+          {auto
+            ? "AI 자동매매가 켜져 있어 매일 장 마감 뒤 한 번씩 스스로 매수·매도합니다."
+            : "AI 자동매매가 꺼져 있어 스스로는 매매하지 않습니다(직접 주문만 반영). 위 ‘지금 AI 매매 1회 실행’은 누를 때만 돕니다."}
+        </p>
 
         <FeePolicyNote policy={feePolicy} />
+      </section>
+
+      <section className="panel paper-order" id="paper-order-panel">
+        <div className="score-head">
+          <div>
+            <h3 className="score-title">
+              🛒 직접 매수·매도 · {market === "KR" ? "🇰🇷 한국" : "🇺🇸 미국"} 계좌
+            </h3>
+            <p className="score-sub">
+              검색으로 종목을 고르면 지금 조회한 현재가로 바로 체결합니다(
+              {market === "KR" ? "한국 주식 1주 단위" : "미국 주식 0.0001주 단위"}). 수수료·증권거래세·환차는
+              AI 매매와 같은 기준으로 붙고, 체결 사유는 [수동 매수]/[수동 매도]로 남습니다.
+            </p>
+          </div>
+          <div className="seg paper-order-side">
+            <button
+              type="button"
+              className={orderSide === "buy" ? "active" : ""}
+              onClick={() => { setOrderSide("buy"); setOrderError(""); setOrderNote(""); }}
+            >
+              매수
+            </button>
+            <button
+              type="button"
+              className={orderSide === "sell" ? "active" : ""}
+              onClick={() => { setOrderSide("sell"); setOrderError(""); setOrderNote(""); }}
+            >
+              매도
+            </button>
+          </div>
+        </div>
+
+        <div className="paper-form paper-order-form">
+          <label className="paper-order-search">
+            종목 검색 (이름 · 코드 · 티커)
+            <input
+              value={orderTerm}
+              onChange={(event) => { setOrderTerm(event.target.value.slice(0, 40)); setOrderPick(null); setOrderNote(""); }}
+              placeholder={market === "KR" ? "삼성전자 · 에코프로 · 005930" : "NVDA · 팔란티어 · PLTR"}
+            />
+            <em>
+              {orderSearching
+                ? "찾는 중..."
+                : market === "KR"
+                  ? "한국 종목(코스피·코스닥)만 나옵니다"
+                  : "미국 종목(S&P 500 밖 중소형주·ETF 포함)만 나옵니다"}
+            </em>
+          </label>
+          <label>
+            수량 ({market === "KR" ? "1주 단위" : "0.0001주 단위"})
+            <input
+              inputMode="decimal"
+              value={orderShares}
+              onChange={(event) => setOrderShares(event.target.value.replace(/[^0-9.]/g, "").slice(0, 12))}
+              placeholder={market === "KR" ? "3" : "1.5"}
+            />
+            <em>{orderSide === "sell" ? "비우면 전량 매도" : `최소 주문 ${won(10000)}`}</em>
+          </label>
+        </div>
+
+        {orderResults.length > 0 && (
+          <div className="order-results">
+            {orderResults.map((row) => (
+              <button
+                key={row.ticker}
+                type="button"
+                className="order-result"
+                onClick={() => pickOrderStock(row)}
+              >
+                <b>{row.name || row.ticker}</b>
+                <span className={`mini-tag ${row.market === "KR" ? "kr" : ""}`}>{row.ticker}</span>
+                {row.exchange && <span className="sub">{row.exchange}</span>}
+                <em className="sub">
+                  {row.price ? nativePrice(row.price, row.currency) : "현재가 조회 안 됨"}
+                </em>
+              </button>
+            ))}
+          </div>
+        )}
+
+        {orderPick && (
+          <div className="order-picked">
+            <span className="mini-tag">선택</span>
+            <b>{orderPick.name || orderPick.ticker}</b>
+            <span className={`mini-tag ${orderPick.market === "KR" ? "kr" : ""}`}>{orderPick.ticker}</span>
+            {orderPrice ? <em>{nativePrice(orderPrice, orderCurrency)}</em> : null}
+            <button type="button" className="ghost" onClick={() => setOrderPick(null)}>
+              다시 고르기
+            </button>
+          </div>
+        )}
+
+        {orderEstimate !== null && (
+          <p className="paper-note">
+            예상 {orderSide === "buy" ? "지출" : "입금"} {won(orderEstimate)} (수량 {orderQty}
+            {orderCurrency === "KRW" ? "주" : "주"} · 비용 {orderFeePct}% 반영)
+          </p>
+        )}
+
+        <div className="paper-form-actions">
+          <button
+            type="button"
+            className={`run-btn ${orderSide === "sell" ? "sell" : ""}`}
+            onClick={submitOrder}
+            disabled={orderBusy || !orderPick}
+          >
+            {orderBusy
+              ? "주문 중..."
+              : `${orderSide === "buy" ? "🛒 매수" : "💸 매도"} 주문 실행`}
+          </button>
+        </div>
+
+        {orderNote && <p className="paper-note">✅ {orderNote}</p>}
+        {orderError && <div className="error">⚠️ {orderError}</div>}
       </section>
 
       {error && <div className="error">⚠️ {error}</div>}
@@ -1203,6 +1262,9 @@ export default function PaperTradingView() {
                       {row.name && row.name !== row.ticker && (
                         <span className={`mini-tag ${row.market === "KR" ? "kr" : ""}`}>{row.name}</span>
                       )}
+                      <button type="button" className="ghost order-quick" onClick={() => prefillSell(row)}>
+                        매도
+                      </button>
                     </td>
                     <td>{sharesLabel(row)}</td>
                     <td>
@@ -1353,20 +1415,6 @@ export default function PaperTradingView() {
         />
       )}
 
-      {authOpen && (
-        <AuthSheet
-          session={session}
-          onClose={() => setAuthOpen(false)}
-          onSubmit={submitAuth}
-          busy={authBusy}
-          error={authError}
-          nickname={authNick}
-          pin={authPin}
-          setNickname={setAuthNick}
-          setPin={setAuthPin}
-          onLogout={logout}
-        />
-      )}
     </div>
   );
 }
