@@ -134,7 +134,7 @@ function SeedDialog({ target, mode, busy, error, onSubmitGrant, onSubmitSeed, on
           </button>
         </div>
         <div className="paper-form">
-          <label>
+          <label className="admin-field-wide">
             {isSeed ? "새 시작 시드 (원)" : "지급할 금액 (원)"}
             <MoneyInput value={amount} onChange={setAmount} />
             <em>
