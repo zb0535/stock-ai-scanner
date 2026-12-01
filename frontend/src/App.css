@@ -1266,3 +1266,101 @@ th { color: #94a3b8; font-weight: 600; }
   .paper-auth-form { grid-template-columns: 1fr; }
   .paper-userbar { flex-wrap: wrap; }
 }
+
+/* --- 🔍 주식 질문 ----------------------------------------------------------- */
+.ask-view { padding: 22px 24px 26px; background: rgba(15, 23, 42, 0.72); border: 1px solid rgba(148, 163, 184, 0.16); border-radius: 18px; }
+.ask-header { margin-bottom: 18px; }
+.ask-header h2 { margin: 12px 0 8px; font-size: 22px; color: #f8fafc; letter-spacing: -0.02em; }
+.ask-header p { margin: 0; max-width: 780px; font-size: 13px; line-height: 1.65; color: #94a3b8; }
+.ask-header b { color: #e2e8f0; font-weight: 700; }
+
+.ask-form { display: flex; gap: 10px; margin-bottom: 10px; }
+.ask-form input { flex: 1; min-width: 0; padding: 13px 16px; font-size: 14.5px; }
+.ask-form button {
+  padding: 0 22px; border-radius: 12px; font-size: 14px; font-weight: 700; color: #04121f;
+  background: linear-gradient(135deg, #38bdf8, #34d399); white-space: nowrap;
+}
+.ask-form button:hover:not(:disabled) { filter: brightness(1.06); }
+.ask-form button:disabled { opacity: 0.6; cursor: wait; }
+
+.ask-examples { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px; }
+.ask-chip {
+  padding: 7px 12px; border-radius: 999px; font-size: 12px; font-weight: 600; color: #cbd5e1;
+  background: rgba(30, 41, 59, 0.72); border: 1px solid rgba(148, 163, 184, 0.24);
+}
+.ask-chip:hover:not(:disabled) { color: #fff; border-color: rgba(56, 189, 248, 0.55); }
+.ask-chip:disabled { opacity: 0.55; cursor: default; }
+.ask-chip.muted { font-weight: 500; color: #94a3b8; background: rgba(148, 163, 184, 0.08); }
+
+.ask-loading { display: flex; align-items: center; gap: 14px; padding: 22px; border-radius: 16px; background: rgba(30, 41, 59, 0.55); border: 1px solid rgba(56, 189, 248, 0.22); }
+.ask-loading strong { display: block; font-size: 14px; color: #e2e8f0; margin-bottom: 4px; }
+.ask-loading span { font-size: 12px; color: #94a3b8; }
+.ask-spinner {
+  width: 26px; height: 26px; border-radius: 50%; flex: none;
+  border: 3px solid rgba(56, 189, 248, 0.2); border-top-color: #38bdf8;
+  animation: ask-spin 0.9s linear infinite;
+}
+@keyframes ask-spin { to { transform: rotate(360deg); } }
+
+.ask-empty { padding: 26px 4px; color: #94a3b8; font-size: 13px; line-height: 1.7; }
+.ask-empty p { margin: 0; }
+
+.ask-result { padding: 20px 22px 16px; border-radius: 16px; background: rgba(11, 17, 32, 0.85); border: 1px solid rgba(148, 163, 184, 0.18); }
+.ask-result-head { display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.ask-name { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; font-size: 22px; font-weight: 800; color: #f8fafc; }
+.ask-ticker { font-size: 13px; font-weight: 700; color: #38bdf8; letter-spacing: 0.04em; }
+.ask-exchange { font-size: 10.5px; font-weight: 600; color: #94a3b8; padding: 2px 7px; border-radius: 999px; background: rgba(148, 163, 184, 0.12); }
+.ask-price { margin-top: 6px; font-size: 20px; font-weight: 700; color: #f8fafc; font-variant-numeric: tabular-nums; display: flex; align-items: baseline; gap: 8px; }
+.ask-price .up { font-size: 13px; color: #34d399; }
+.ask-price .down { font-size: 13px; color: #f87171; }
+.ask-price .flat { font-size: 13px; color: #94a3b8; }
+
+.ask-verdict { display: flex; align-items: center; gap: 14px; }
+.ask-action { padding: 8px 14px; border-radius: 10px; font-size: 14px; font-weight: 800; letter-spacing: 0.02em; }
+.ask-action.buy { color: #052e1f; background: linear-gradient(135deg, #34d399, #6ee7b7); }
+.ask-action.sell { color: #2b0710; background: linear-gradient(135deg, #f87171, #fca5a5); }
+.ask-action.hold { color: #2b2006; background: linear-gradient(135deg, #fbbf24, #fcd34d); }
+.ask-score { text-align: right; }
+.ask-score strong { display: block; font-size: 28px; font-weight: 800; color: #f8fafc; line-height: 1.05; font-variant-numeric: tabular-nums; }
+.ask-score span { font-size: 10.5px; color: #94a3b8; }
+
+.ask-scorebar { height: 8px; margin: 14px 0 16px; border-radius: 999px; background: rgba(148, 163, 184, 0.16); overflow: hidden; }
+.ask-scorebar-fill { height: 100%; border-radius: 999px; transition: width 0.45s ease; }
+.ask-scorebar-fill.buy { background: linear-gradient(90deg, #34d399, #38bdf8); }
+.ask-scorebar-fill.sell { background: linear-gradient(90deg, #f87171, #fb923c); }
+.ask-scorebar-fill.hold { background: linear-gradient(90deg, #fbbf24, #38bdf8); }
+
+.ask-summary { margin: 0 0 16px; font-size: 14px; line-height: 1.65; color: #e2e8f0; }
+.ask-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-bottom: 16px; }
+.ask-block { padding: 12px 14px; border-radius: 12px; font-size: 12.8px; line-height: 1.6; }
+.ask-block strong { display: block; font-size: 11px; letter-spacing: 0.04em; margin-bottom: 6px; }
+.ask-block ul { margin: 0; padding-left: 16px; }
+.ask-block li { margin-bottom: 4px; }
+.ask-block.good { background: rgba(16, 185, 129, 0.09); border: 1px solid rgba(16, 185, 129, 0.22); color: #d1fae5; }
+.ask-block.good strong { color: #34d399; }
+.ask-block.warn { background: rgba(245, 158, 11, 0.09); border: 1px solid rgba(245, 158, 11, 0.22); color: #fef3c7; }
+.ask-block.warn strong { color: #fbbf24; }
+
+.ask-tables { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.ask-table { padding: 14px 16px; border-radius: 12px; background: rgba(15, 23, 42, 0.8); border: 1px solid rgba(148, 163, 184, 0.14); }
+.ask-table > strong { display: block; font-size: 12px; color: #cbd5e1; margin-bottom: 10px; }
+.ask-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; }
+.ask-cell { display: flex; flex-direction: column; gap: 1px; }
+.ask-cell span { font-size: 10.5px; color: #94a3b8; }
+.ask-cell strong { font-size: 13px; color: #f1f5f9; font-variant-numeric: tabular-nums; }
+.ask-cell em { font-size: 9.5px; font-style: normal; color: #64748b; }
+.ask-note { margin: 10px 0 0; font-size: 10.5px; line-height: 1.5; color: #64748b; }
+
+.ask-signals { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 14px; }
+.ask-candidates { margin-top: 14px; }
+.ask-candidates strong { display: block; font-size: 11px; color: #94a3b8; margin-bottom: 6px; }
+.ask-candidates > div { display: flex; flex-wrap: wrap; gap: 6px; }
+.ask-foot { margin: 16px 0 0; padding-top: 12px; border-top: 1px solid rgba(148, 163, 184, 0.14); font-size: 10.5px; color: #64748b; }
+
+@media (max-width: 860px) {
+  .ask-view { padding: 18px 16px 20px; }
+  .ask-columns, .ask-tables { grid-template-columns: 1fr; }
+  .ask-form { flex-direction: column; }
+  .ask-form button { padding: 12px 0; }
+  .ask-verdict { width: 100%; justify-content: space-between; }
+}

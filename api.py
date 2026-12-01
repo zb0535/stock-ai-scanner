@@ -28,6 +28,7 @@ import realtime_quotes
 import extended_quotes
 import fcm
 import sector_pe
+import stock_ask
 import paper_auth
 import paper_store
 import broker
@@ -304,6 +305,17 @@ class ScreenRequest(BaseModel):
     criteria: str
     tickers: list[str] | None = None
     mode: str = "watchlist"
+
+
+class AskStockRequest(BaseModel):
+    """🔍 주식 질문 요청(`POST /api/stock/ask`).
+
+    `query`는 종목명·티커·자연어 질문 아무거나 된다("삼성전자 지금 사도 돼?", "SKHY",
+    "팔란티어 장기 보유 어때?"). `ticker`를 직접 주면 해석 단계를 건너뛴다(후보 칩 선택용).
+    """
+
+    query: str = ""
+    ticker: str | None = None
 
 
 class TrackRequest(BaseModel):
@@ -1273,6 +1285,43 @@ def _gemini_text(prompt: str) -> str | None:
 def _paper_ai_call(prompt: str) -> str | None:
     """paper_trading에 넘기는 AI 판단 함수(자동 루프에서도 같은 함수를 쓴다)."""
     return _gemini_text(prompt)
+
+
+@app.post("/api/stock/ask")
+def ask_stock(req: AskStockRequest, request: Request):
+    """🔍 주식 질문 — 종목명·티커·자연어 질문 하나로 실제 수치 + AI 판단 카드를 만든다.
+
+    S&P 500·코스피 200 목록에 없는 종목(코스닥·미국 중소형주·ETF·ADR)도 대상이다.
+    흐름: 티커 해석(정적 이름·별칭 → 네이버 → Yahoo → Gemini 추정) → 최신 지표·재무 조회
+    → 정량 점수 → Gemini 판단(`매수`/`매도`/`관망`·추천지수·근거·리스크).
+
+    Gemini를 부르는 비용 경로라 IP별 분당 한도(`ASK_RATE_PER_MIN`, 기본 20)를 넘기면 429다.
+    AI가 실패해도 정량 점수 폴백 카드를 200으로 돌려주고, 종목을 못 찾았을 때만 404다.
+    """
+    _enforce_rate(request, "ask", _rate_limit_per_min("ASK_RATE_PER_MIN", 20))
+    query = (req.query or "").strip()
+    ticker = (req.ticker or "").strip()
+    if not query and not ticker:
+        raise HTTPException(status_code=400, detail={
+            "code": "query_required",
+            "message": "종목 이름이나 티커, 또는 질문을 입력해 주세요.",
+        })
+    try:
+        result = stock_ask.answer(query, ai_call=_gemini_text, ticker=ticker or None)
+    except Exception as exc:  # 새 기능 하나가 500으로 죽지 않게 — 정량 폴백과 같은 안내를 준다
+        logger.exception("주식 질문 처리 실패: %s", exc)
+        _record_error(uuid.uuid4().hex[:8], "POST /api/stock/ask", exc)
+        raise HTTPException(status_code=503, detail={
+            "code": "ask_unavailable",
+            "message": "지금은 분석하지 못했어요. 잠시 뒤 다시 시도해 주세요.",
+        })
+    if not result.get("found"):
+        raise HTTPException(status_code=404, detail={
+            "code": "ticker_not_found",
+            "message": "질문에서 종목을 찾지 못했어요. 종목 이름이나 티커를 함께 적어 주세요.",
+            "candidates": result.get("candidates") or [],
+        })
+    return _json_safe(result)
 
 
 # --- 닉네임 + 4자리 PIN 인증 --------------------------------------------------

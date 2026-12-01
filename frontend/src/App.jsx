@@ -12,6 +12,7 @@ import {
 } from "recharts";
 import "./App.css";
 import PaperTradingView from "./PaperTrading";
+import AskStockView from "./AskStock";
 
 const API_BASE = (import.meta.env.VITE_API_URL || "http://localhost:8000").replace(/\/+$/, "");
 
@@ -437,6 +438,15 @@ export default function App() {
           <button
             type="button"
             role="tab"
+            aria-selected={view === "ask"}
+            className={`app-tab ${view === "ask" ? "active" : ""}`}
+            onClick={() => setView("ask")}
+          >
+            🔍 주식 질문
+          </button>
+          <button
+            type="button"
+            role="tab"
             aria-selected={view === "screener"}
             className={`app-tab ${view === "screener" ? "active" : ""}`}
             onClick={() => setView("screener")}
@@ -454,7 +464,9 @@ export default function App() {
           </button>
         </nav>
 
-        {view === "paper" ? (
+        {view === "ask" ? (
+          <AskStockView />
+        ) : view === "paper" ? (
           <PaperTradingView />
         ) : (
           <>
