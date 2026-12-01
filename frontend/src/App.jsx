@@ -12,6 +12,7 @@ import {
 } from "recharts";
 import "./App.css";
 import PaperTradingView from "./PaperTrading";
+import AdminView from "./Admin";
 import AskStockView from "./AskStock";
 import LoginGate from "./LoginGate";
 import SessionBar from "./SessionBar";
@@ -538,15 +539,27 @@ export default function App() {
           >
             🤖 AI 모의투자
           </button>
+          {session.isAdmin && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={view === "admin"}
+              className={`app-tab app-tab-admin ${view === "admin" ? "active" : ""}`}
+              onClick={() => setView("admin")}
+            >
+              🛠️ 관리자
+            </button>
+          )}
         </nav>
 
         {view === "ask" ? (
           <AskStockView />
+        ) : view === "admin" && session.isAdmin ? (
+          <AdminView key={`admin-${session.userId}`} session={session} onUnauthorized={handleLogout} />
         ) : view === "paper" ? (
           <PaperTradingView
             key={`paper-${session.userId}`}
             session={session}
-            onLogout={handleLogout}
             onUnauthorized={handleLogout}
           />
         ) : (

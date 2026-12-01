@@ -2275,7 +2275,8 @@ def status(db_path: str | None = None, price_fn=None, fx_fn=None,
            limit_trades: int = 40, limit_equity: int = 180, market: str | None = None,
            use_cache: bool | None = None, user_id: int | None = None,
            include_broker: bool | None = None, include_custom_prompt: bool = True,
-           refresh: bool = False) -> dict:
+           refresh: bool = False, _snapshot_override: dict | None = None,
+           _account_id: int | None = None, _user: dict | None = None) -> dict:
     """한 계좌의 상세(보유·체결·수익률) + **그 유저의 두 계좌를 나란히 비교하는 요약**.
 
     반환: `market`이 지정한 계좌(기본 미국)의 `account`·`positions`·`trades`·`equity_history`와
@@ -2285,12 +2286,16 @@ def status(db_path: str | None = None, price_fn=None, fx_fn=None,
     두 계좌의 평가를 **한 번에** 만들어 `STATUS_TTL`(기본 25초) 동안 재사용한다 — 앱이
     미국↔한국 탭을 오갈 때마다 시세·DB를 다시 부르지 않는다. `use_cache=False`면 새로
     계산한다(매매·설정 직후 응답). `cache`·`timings`가 어느 단계가 얼마나 걸렸는지 알려준다.
+
+    `_snapshot_override`는 캐시된 평가를 그대로 응답 모양으로 바꿀 때만 쓴다(`cached_status`) —
+    외부 시세·환율을 한 번도 부르지 않는다.
     """
     uid = int(user_id or paper_store.DEFAULT_USER_ID)
     scope = account_scope(market)
-    user = paper_auth.get_user(uid, db_path) or {
+    user = _user or paper_auth.get_user(uid, db_path) or {
         "id": uid, "nickname": "", "is_admin": uid == paper_store.DEFAULT_USER_ID}
-    account_id = paper_store.account_id_for(uid, scope, db_path)
+    account_id = (int(_account_id) if _account_id is not None
+                  else paper_store.account_id_for(uid, scope, db_path))
     if refresh:
         # 🔄 현재가 새로고침 — 실시간 시세 캐시(12초)까지 비우고 이번 요청에서 새로 받는다.
         try:
@@ -2299,11 +2304,14 @@ def status(db_path: str | None = None, price_fn=None, fx_fn=None,
             logger.warning("현재가 새로고침용 시세 캐시 정리 실패: %s: %s",
                            type(exc).__name__, str(exc)[:120])
         use_cache = False
-    if use_cache is None:
-        use_cache = _status_cache_enabled() and price_fn is None and fx_fn is None
-    snapshot, cache_hit, cache_age = _snapshot(
-        db_path, price_fn, fx_fn, limit_trades, limit_equity, use_cache=bool(use_cache),
-        user_id=uid)
+    if _snapshot_override is not None:
+        snapshot, cache_hit, cache_age = _snapshot_override, True, 0.0
+    else:
+        if use_cache is None:
+            use_cache = _status_cache_enabled() and price_fn is None and fx_fn is None
+        snapshot, cache_hit, cache_age = _snapshot(
+            db_path, price_fn, fx_fn, limit_trades, limit_equity, use_cache=bool(use_cache),
+            user_id=uid)
 
     accounts = snapshot["accounts"]
     rows = snapshot["rows"]
@@ -2370,6 +2378,39 @@ def status(db_path: str | None = None, price_fn=None, fx_fn=None,
         "timings": snapshot["timings"],
     }
 
+
+def cached_status(db_path: str | None = None, market: str | None = None,
+                  user_id: int | None = None, include_broker: bool | None = None,
+                  include_custom_prompt: bool = True) -> dict | None:
+    """**캐시된 평가만으로** 상태 payload를 만든다 — 캐시가 없으면 `None`.
+
+    v2.19: AI 모드·전략만 바꾼 설정 요청(`reset=False`)은 실시간 시세·환율을 다시 부르면
+    안 된다(서버 재시작 직후 첫 호출이 수 초 걸리던 원인). 캐시가 있으면 그 스냅샷을 그대로
+    응답 모양으로 바꾸고, 없으면 호출부가 `status: null`로 응답해 화면이 낙관적으로 그린다.
+    DB 조회(유저·계좌 id)도 스냅샷에 들어 있지 않아 최소한만 한다.
+    """
+    uid = int(user_id or paper_store.DEFAULT_USER_ID)
+    scope = account_scope(market)
+    with _STATUS_LOCK:
+        item = _STATUS_CACHE.get(_cache_key(db_path, uid))
+    if not item:
+        return None
+    snapshot = item.get("snapshot") or {}
+    accounts = snapshot.get("accounts") or {}
+    account_id = next((aid for aid, acc in accounts.items()
+                       if acc.get("market_scope") == scope), None)
+    if account_id is None:
+        return None
+    try:
+        return status(db_path=db_path, market=scope, user_id=uid,
+                      include_broker=include_broker,
+                      include_custom_prompt=include_custom_prompt,
+                      _snapshot_override=snapshot, _account_id=account_id)
+    except Exception as exc:  # 캐시 모양이 깨졌으면 평소 조회로 돌아간다
+        logger.warning("캐시 상태 응답 실패: %s: %s", type(exc).__name__, str(exc)[:120])
+        return None
+
+
 def next_auto_info(account: dict, now: datetime | None = None) -> dict:
     """계좌 하나의 다음 자동 실행 예정(오늘 남은 것 또는 내일 것) — 화면 안내용."""
     if not account.get("auto_enabled"):
@@ -2405,8 +2446,14 @@ def next_auto_info(account: dict, now: datetime | None = None) -> dict:
 def configure(account: str | None = None, initial_cash_krw=None, markets=None, strategy=None,
               auto_enabled=None, reset: bool = False, db_path: str | None = None,
               user_id: int | None = None, custom_prompt=None,
-              auto_mode=None, buy_prompt=None, sell_prompt=None) -> dict:
+              auto_mode=None, buy_prompt=None, sell_prompt=None,
+              allow_seed_change: bool = True) -> dict:
     """한 계좌(미국/한국)의 시드머니·전략·AI 모드·매수/매도 규칙 설정. `reset=True`면 그 계좌만 초기화한다.
+
+    v2.19 — `allow_seed_change=False`(일반 유저)면 **시드머니는 못 바꾼다**: 요청한 값이 지금
+    시드와 다르면 `ValueError("admin_only_seed")`고, 같은 값이면(구버전 앱이 늘 보내는 값)
+    아무것도 바꾸지 않고 넘어간다. 초기화도 그 계좌에 정해진 시드(기본 100만 원, 관리자가
+    바꿨으면 그 금액)로만 돌아간다 — 친구끼리 같은 조건으로 겨루게 하려는 규칙이다.
 
     검증: 시드머니 10만~10억 원, 전략 4종, AI 모드 4분할, 맞춤 전략 1,500자·매수/매도 규칙 각 1,000자.
     `reset=False`에서 시드머니를 줄이면 현금에서 차감한다. 보유 종목에 이미 들어간 돈은
@@ -2438,6 +2485,11 @@ def configure(account: str | None = None, initial_cash_krw=None, markets=None, s
             raise ValueError("initial_cash_krw_invalid")
         if seed < paper_store.MIN_INITIAL_CASH_KRW or seed > paper_store.MAX_INITIAL_CASH_KRW:
             raise ValueError("initial_cash_krw_out_of_range")
+        if not allow_seed_change:
+            # 일반 유저는 시드를 바꿀 수 없다. 지금 값과 같으면(구버전 앱이 늘 싣는 값) 무시한다.
+            if abs(seed - float(current["initial_cash_krw"])) > 0.5:
+                raise ValueError("admin_only_seed")
+            seed = None
 
     strategy_value = None
     if strategy is not None:
@@ -2517,12 +2569,102 @@ def configure(account: str | None = None, initial_cash_krw=None, markets=None, s
     patch.update(rules)
     updated = paper_store.update_account(patch, db_path, account_id) if patch else current
     # 단순 설정 변경은 **캐시된 평가를 그대로 쓰고 계좌 값만 갈아 끼운다** — 실시간 시세 재조회·
-    # 랠킹 재계산을 하지 않아 0.1~0.2초에 응답한다(v2.18). 캐시가 없으면 평소대로 비운다.
+    # 랭킹 재계산 없이 0.1초 안에 응답한다(v2.19). 캐시가 없으면 **다른 캐시까지 버리지 않는다**:
+    # 다음 status 조회가 새로 만들면 되고, 이 응답은 DB 값(account)만으로 화면을 맞춘다.
     quick = _patch_cached_account(db_path, uid, updated)
-    if not quick:
-        invalidate_status_cache(db_path)
     return {"ok": True, "reset": False, "market": scope, "account": updated,
             "quick": quick, "auto_mode": updated.get("auto_mode")}
+
+
+# --- 관리자 시드 관리 (v2.19) -------------------------------------------------
+
+
+def admin_set_seed(user_id: int, market: str = "US", seed_krw=None, reset: bool = False,
+                   db_path: str | None = None) -> dict:
+    """🛠️ 관리자 — 한 지인 계좌의 시작 시드(기준 원금)를 정한다.
+
+    `reset=False`(기본)면 보유 종목은 그대로 두고 기준 원금과 현금을 차액만큼 맞춘다
+    (현금이 모자라면 `cash_below_zero`). `reset=True`면 그 계좌의 보유·체결을 지우고
+    새 시드로 다시 시작한다. 일반 유저의 설정 API(`configure`)와 같은 검증·기록을 쓴다.
+    """
+    scope = account_scope(market)
+    if seed_krw is None:
+        raise ValueError("initial_cash_krw_invalid")
+    out = configure(account=scope, initial_cash_krw=seed_krw, reset=bool(reset),
+                    db_path=db_path, user_id=int(user_id), allow_seed_change=True)
+    out["user_id"] = int(user_id)
+    out["seed_krw"] = round(float(out["account"]["initial_cash_krw"]), 2)
+    out["cash_krw"] = round(float(out["account"]["cash_krw"]), 2)
+    logger.info("모의투자 시드 설정(관리자): #%s %s ₩%.0f (초기화=%s)",
+                user_id, scope, out["seed_krw"], bool(reset))
+    return out
+
+
+def admin_users(db_path: str | None = None, fresh: bool = False,
+                price_fn=None, fx_fn=None) -> dict:
+    """🛠️ 관리자 페이지 — 가입한 모든 유저와 두 계좌의 현금·기준 시드·총자산·AI 모드.
+
+    숫자는 🏆 랭킹과 **같은 평가**( 같은 시세·환율, 90초 캐시)를 써서 두 화면이 어긋나지 않는다.
+    거기에 관리자용 설정(전략·AI 모드·맞춤 규칙 길이·마지막 자동 실행 날짜)을 계좌별로 덧붙인다.
+    맞춤 전략·규칙 **원문은 여기에 담지 않는다** — 필요하면 관리자가 그 계좌의 status를 열어 본다.
+    """
+    board = leaderboard(db_path=db_path, fresh=fresh, price_fn=price_fn, fx_fn=fx_fn)
+    bulk = paper_store.accounts_bulk(db_path, include_users=True)
+    users = bulk.get("users") or paper_auth.list_users(db_path)
+    meta = {int(user["id"]): user for user in users if user.get("id") is not None}
+    accounts: dict[int, dict] = {}
+    for per_user in (bulk.get("accounts") or {}).values():
+        accounts.update(per_user)
+    rows: list[dict] = []
+    for row in board.get("rows") or []:
+        uid = int(row["user_id"])
+        user = meta.get(uid) or {}
+        per: dict[str, dict] = {}
+        for scope in ACCOUNT_ORDER:
+            item = row.get(scope.lower())
+            if not item:
+                continue
+            account = accounts.get(item.get("account_id")) or {}
+            mode = account.get("auto_mode") or paper_store.DEFAULT_AUTO_MODE
+            per[scope] = {
+                **item,
+                "auto_mode": mode,
+                "auto_mode_label": paper_store.AUTO_MODE_LABELS.get(mode, mode),
+                "strategy": account.get("strategy"),
+                "strategy_label": paper_store.STRATEGY_LABELS.get(account.get("strategy")),
+                "has_custom_prompt": bool((account.get("custom_prompt") or "").strip()),
+                "custom_prompt_len": len(account.get("custom_prompt") or ""),
+                "has_buy_prompt": bool((account.get("buy_prompt") or "").strip()),
+                "has_sell_prompt": bool((account.get("sell_prompt") or "").strip()),
+                "last_run_date": account.get("last_run_date"),
+                "created_at": account.get("created_at"),
+            }
+        rows.append({
+            "user_id": uid,
+            "nickname": row.get("nickname") or user.get("nickname") or "",
+            "is_admin": bool(row.get("is_admin")),
+            "created_at": user.get("created_at"),
+            "last_login_at": user.get("last_login_at"),
+            "ai_mode": row.get("ai_mode"),
+            "ai_mode_label": row.get("ai_mode_label"),
+            "total_value_krw": row.get("total_value_krw"),
+            "total_pnl_krw": row.get("total_pnl_krw"),
+            "total_return_pct": row.get("total_return_pct"),
+            "positions_count": row.get("positions_count"),
+            "us": per.get("US"),
+            "kr": per.get("KR"),
+        })
+    return {
+        "ok": True,
+        "users": rows,
+        "count": len(rows),
+        "fixed_seed_krw": paper_store.FIXED_SEED_KRW,
+        "fx_rate": board.get("fx_rate"),
+        "fx_source": board.get("fx_source"),
+        "as_of": board.get("as_of") or paper_store._now(),
+        "storage_backend": board.get("storage_backend"),
+        "cache": board.get("cache"),
+    }
 
 
 # --- 자동 실행 ---------------------------------------------------------------
@@ -2971,6 +3113,11 @@ def leaderboard_profile(user_id: int, db_path: str | None = None, price_fn=None,
         "fx_source": fx.get("source"),
         "as_of": paper_store._now(),
     }
+
+
+def invalidate_rank_cache() -> None:
+    """🏆 랭킹·관리자 목록의 90초 캐시만 버린다 — 시드 지급·삭제 직후 숫자가 바로 맞게."""
+    _RANK_CACHE.clear()
 
 
 def clear_caches() -> None:

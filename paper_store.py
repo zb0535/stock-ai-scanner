@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import threading
 from contextlib import contextmanager
@@ -45,6 +46,7 @@ TABLE_FCM_TOKENS = "paper_fcm_tokens"
 TABLE_ASK_USAGE = "ask_daily_usage"   # 주식 질문 일일 사용량(일반 사용자 하루 1회)
 TABLE_USERS = "paper_users"          # 닉네임 + PIN 사용자(paper_auth가 만든다)
 TABLE_SETTINGS = "paper_settings"    # 서버 비밀값 보관(토큰 서명 키)
+TABLE_GRANTS = "paper_admin_grants"  # 관리자가 지급한 시드 보너스 기록(누가·언제·얼마·메모)
 # 관리자가 계정을 지운 뒤, 새 유저 id가 지운 id를 다시 쓰지 않도록 남기는 표시.
 DELETED_USER_SETTING = "paper_deleted_user_id"
 
@@ -66,6 +68,13 @@ ACCOUNT_ID = ACCOUNT_US
 DEFAULT_INITIAL_CASH_KRW = 1_000_000.0
 MIN_INITIAL_CASH_KRW = 100_000.0          # 10만 원
 MAX_INITIAL_CASH_KRW = 1_000_000_000.0    # 10억 원
+# v2.19 — 모든 유저가 같은 조건에서 겨루도록 신규·일반 계좌의 시드는 **100만 원으로 고정**한다.
+# 일반 유저는 `initial_cash_krw`를 바꿀 수 없고(403 `admin_only_seed`), 초기화도 관리자가 정해 둔
+# 이 값으로만 돌아간다. 관리자만 계좌별로 올리거나 내릴 수 있다(관리자 페이지).
+FIXED_SEED_KRW = DEFAULT_INITIAL_CASH_KRW
+# 관리자 보너스 지급 한도 — 1천 원 ~ 10억 원(한 번에).
+MIN_GRANT_KRW = 1_000.0
+MAX_GRANT_KRW = MAX_INITIAL_CASH_KRW
 
 MARKETS = ("ALL", "US", "KR")
 DEFAULT_MARKETS = "US"
@@ -178,6 +187,19 @@ CREATE TABLE IF NOT EXISTS {TABLE_ASK_USAGE} (
     updated_at TEXT,
     PRIMARY KEY (day, usage_key)
 );
+
+CREATE TABLE IF NOT EXISTS {TABLE_GRANTS} (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id          INTEGER NOT NULL,
+    account_id       INTEGER NOT NULL,
+    market           TEXT    NOT NULL DEFAULT 'US',
+    amount_krw       REAL    NOT NULL,
+    cash_krw         REAL    NOT NULL,
+    initial_cash_krw REAL    NOT NULL,
+    memo             TEXT    NOT NULL DEFAULT '',
+    admin_id         INTEGER,
+    created_at       TEXT
+);
 """
 
 # PostgreSQL: AUTOINCREMENT 대신 SERIAL, REAL 대신 DOUBLE PRECISION.
@@ -265,6 +287,19 @@ CREATE TABLE IF NOT EXISTS {TABLE_ASK_USAGE} (
     count      INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT,
     PRIMARY KEY (day, usage_key)
+);
+
+CREATE TABLE IF NOT EXISTS {TABLE_GRANTS} (
+    id               SERIAL PRIMARY KEY,
+    user_id          INTEGER NOT NULL,
+    account_id       INTEGER NOT NULL,
+    market           TEXT    NOT NULL DEFAULT 'US',
+    amount_krw       DOUBLE PRECISION NOT NULL,
+    cash_krw         DOUBLE PRECISION NOT NULL,
+    initial_cash_krw DOUBLE PRECISION NOT NULL,
+    memo             TEXT    NOT NULL DEFAULT '',
+    admin_id         INTEGER,
+    created_at       TEXT
 );
 """
 
@@ -1665,7 +1700,7 @@ def delete_user_accounts(user_id: int, db_path: str | None = None) -> dict:
         account_ids = [int(row["id"]) for row in _rows(conn.execute(_sql(
             f"SELECT id FROM {TABLE_ACCOUNT} WHERE user_id = ? ORDER BY id", backend), (uid,)))]
         deleted = {"accounts": 0, "positions": 0, "trades": 0, "equity": 0,
-                   "fcm_tokens": 0, "users": 0}
+                   "fcm_tokens": 0, "users": 0, "grants": 0}
         if account_ids:
             placeholders = ", ".join("?" for _ in account_ids)
             for table, key in ((TABLE_POSITIONS, "positions"), (TABLE_TRADES, "trades"),
@@ -1677,6 +1712,11 @@ def delete_user_accounts(user_id: int, db_path: str | None = None) -> dict:
                 _sql(f"DELETE FROM {TABLE_ACCOUNT} WHERE user_id = ?", backend), (uid,)))
         deleted["fcm_tokens"] = _affected(conn.execute(
             _sql(f"DELETE FROM {TABLE_FCM_TOKENS} WHERE user_id = ?", backend), (uid,)))
+        try:  # 관리자가 지급한 시드 기록도 그 계정의 것만 지운다
+            deleted["grants"] = _affected(conn.execute(
+                _sql(f"DELETE FROM {TABLE_GRANTS} WHERE user_id = ?", backend), (uid,)))
+        except Exception as exc:  # 지급 표가 없는 아주 오래된 저장소
+            logger.warning("시드 지급 기록 삭제 실패: %s: %s", type(exc).__name__, str(exc)[:120])
         try:
             deleted["users"] = _affected(conn.execute(
                 _sql(f"DELETE FROM {TABLE_USERS} WHERE id = ?", backend), (uid,)))
@@ -1687,6 +1727,108 @@ def delete_user_accounts(user_id: int, db_path: str | None = None) -> dict:
             _bump_deleted_user_floor(conn, backend, uid)
     logger.info("모의투자 계정 삭제: #%s 계좌=%s 삭제=%s", uid, account_ids, deleted)
     return {"user_id": uid, "account_ids": account_ids, "deleted": deleted}
+
+
+# --- 관리자 시드 지급 ---------------------------------------------------------
+
+
+def _grant_row(row: dict | None) -> dict | None:
+    """`paper_admin_grants` 한 행 → 화면용 dict(숫자는 float/정수로 정리)."""
+    if not row:
+        return None
+    data = dict(row)
+    return {
+        "id": int(data.get("id") or 0),
+        "user_id": int(data.get("user_id") or 0),
+        "account_id": normalize_account_id(data.get("account_id")),
+        "market": str(data.get("market") or "US").strip().upper(),
+        "amount_krw": round(float(data.get("amount_krw") or 0.0), 2),
+        "cash_krw": round(float(data.get("cash_krw") or 0.0), 2),
+        "initial_cash_krw": round(float(data.get("initial_cash_krw") or 0.0), 2),
+        "memo": str(data.get("memo") or ""),
+        "admin_id": int(data["admin_id"]) if data.get("admin_id") is not None else None,
+        "created_at": data.get("created_at"),
+    }
+
+
+def grant_cash(user_id: int, market: str = "US", amount_krw: float = 0.0,
+               memo: str | None = None, admin_id: int | None = None,
+               db_path: str | None = None) -> dict:
+    """관리자가 한 계좌에 **현금 보너스**를 준다 — 현금과 기준 원금을 함께 올린다.
+
+    `initial_cash_krw`(수익률의 기준 원금)도 같은 금액만큼 올려야, 보너스를 받은 계좌의
+    수익률이 거짓 `+100%`로 부풀지 않는다. 지급 내역은 `paper_admin_grants`에 남긴다.
+    검증: 금액은 1천 원 ~ 10억 원, 시장은 US/KR, 없는 유저·계좌는 `ValueError`.
+    """
+    uid = int(user_id)
+    scope = str(market or "").strip().upper()
+    if scope not in ACCOUNT_MARKETS.values():
+        raise ValueError("market_invalid")
+    try:
+        amount = float(amount_krw)
+    except (TypeError, ValueError):
+        raise ValueError("grant_amount_invalid") from None
+    if not math.isfinite(amount) or amount <= 0:
+        raise ValueError("grant_amount_invalid")
+    if amount < MIN_GRANT_KRW or amount > MAX_GRANT_KRW:
+        raise ValueError("grant_amount_out_of_range")
+    amount = round(amount, 2)
+    accounts = ensure_accounts(db_path, uid)
+    if not accounts:
+        raise ValueError("user_not_found")
+    account = next((acc for acc in accounts.values() if acc["market_scope"] == scope), None)
+    if account is None:
+        raise ValueError("market_invalid")
+    aid = int(account["id"])
+    stamp = _now()
+    note = " ".join(str(memo or "").split())[:200]
+    with _connection(db_path, write=True) as (conn, backend):
+        current = _normalize_account(
+            _row(conn.execute(_sql(f"SELECT * FROM {TABLE_ACCOUNT} WHERE id = ?", backend),
+                              (aid,))) or account)
+        cash = round(float(current["cash_krw"]) + amount, 2)
+        initial = round(float(current["initial_cash_krw"]) + amount, 2)
+        conn.execute(
+            _sql(f"UPDATE {TABLE_ACCOUNT} SET cash_krw = ?, initial_cash_krw = ?, updated_at = ?"
+                 " WHERE id = ?", backend),
+            (cash, initial, stamp, aid),
+        )
+        conn.execute(
+            _sql(f"INSERT INTO {TABLE_GRANTS} (user_id, account_id, market, amount_krw, cash_krw,"
+                 " initial_cash_krw, memo, admin_id, created_at)"
+                 " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", backend),
+            (uid, aid, scope, amount, cash, initial, note,
+             int(admin_id) if admin_id is not None else None, stamp),
+        )
+        grant = _grant_row(_row(conn.execute(_sql(
+            f"SELECT * FROM {TABLE_GRANTS} WHERE account_id = ? ORDER BY id DESC LIMIT 1",
+            backend), (aid,))))
+    logger.info("모의투자 시드 지급: #%s %s +₩%.0f → 현금 ₩%.0f (관리자 #%s)",
+                uid, scope, amount, cash, admin_id)
+    return {
+        "user_id": uid, "account_id": aid, "market": scope, "amount_krw": amount,
+        "cash_krw": cash, "initial_cash_krw": initial, "memo": note,
+        "grant": grant, "created_at": stamp,
+    }
+
+
+def list_grants(db_path: str | None = None, limit: int = 20,
+                user_id: int | None = None) -> list[dict]:
+    """최근 시드 지급 내역(최신이 앞) — 관리자 페이지의 '지급 기록'."""
+    count = max(1, min(int(limit or 20), 200))
+    sql = f"SELECT * FROM {TABLE_GRANTS}"
+    params: tuple = ()
+    if user_id is not None:
+        sql += " WHERE user_id = ?"
+        params = (int(user_id),)
+    sql += " ORDER BY id DESC LIMIT ?"
+    with _connection(db_path) as (conn, backend):
+        try:
+            rows = _rows(conn.execute(_sql(sql, backend), (*params, count)))
+        except Exception as exc:  # 아주 오래된 저장소에 표가 없으면 빈 목록
+            logger.warning("시드 지급 내역 조회 실패: %s: %s", type(exc).__name__, str(exc)[:120])
+            return []
+    return [item for item in (_grant_row(row) for row in rows) if item]
 
 
 def _recent_per_account(conn, backend: str, table: str, order_column: str, limit: int,

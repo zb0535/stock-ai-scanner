@@ -12,11 +12,6 @@ import {
   ReferenceLine,
 } from "recharts";
 
-const MARKETS = [
-  { value: "US", label: "🇺🇸 미국 계좌" },
-  { value: "KR", label: "🇰🇷 한국 계좌" },
-];
-
 const STRATEGIES = [
   { value: "balanced", label: "균형" },
   { value: "momentum", label: "모멘텀(상승 추세)" },
@@ -409,15 +404,12 @@ const kstDateTime = (iso) => {
 
 // 🏆 지인 수익률 랭킹 — 순위·닉네임·AI 모드 배지·합산/미장/국장 수익률. PIN·토큰은 서버가 보내지 않는다.
 // 행을 누르면 그 친구의 보유 종목 팝업이 열리고, 관리자는 PIN 재설정·계정 삭제 버튼도 본다.
-function LeaderboardCard({ rows, me, isAdmin, onOpenProfile, onDelete, onResetPin, onStrategy, busyUserId }) {
+// 🏆 지인 수익률 랭킹 — 순위·닉네임·AI 모드 배지·합산/미장/국장 수익률.
+//   PIN·토큰·전략은 서버가 보내지 않는다. 관리자용 조작(시드·PIN·삭제)은 🛠️ 관리자 페이지로 옮겼다.
+function LeaderboardCard({ rows, me, onOpenProfile }) {
   if (!rows?.length) return <div className="list-empty">아직 참가자가 없어요.</div>;
   return (
     <div className="paper-rank">
-      {isAdmin && (
-        <p className="score-sub paper-rank-hint">
-          관리자는 다른 지인의 PIN을 초기화하거나 계정을 삭제할 수 있습니다.
-        </p>
-      )}
       <div className="table-scroll">
         <table className="paper-table paper-rank-table">
           <thead>
@@ -429,88 +421,43 @@ function LeaderboardCard({ rows, me, isAdmin, onOpenProfile, onDelete, onResetPi
               <th>🇺🇸 미국</th>
               <th>🇰🇷 한국</th>
               <th>총자산</th>
-              {isAdmin && <th>관리</th>}
             </tr>
           </thead>
           <tbody>
-            {rows.map((row) => {
-              const manageable = isAdmin && row.user_id !== me && !row.is_admin;
-              const busy = busyUserId === row.user_id;
-              return (
-                <tr
-                  key={row.user_id}
-                  className={`${row.user_id === me ? "me" : ""} rank-clickable`}
-                  onClick={() => onOpenProfile?.(row)}
-                  title={`${row.nickname}님 보유 종목 보기`}
-                >
-                  <td className="rank-cell">
-                    {row.rank === 1 ? "🥇" : row.rank === 2 ? "🥈" : row.rank === 3 ? "🥉" : row.rank}
-                  </td>
-                  <td>
-                    <b>{row.nickname}</b>
-                    {row.is_admin && <span className="mini-tag">관리자</span>}
-                    {row.user_id === me && <span className="mini-tag">나</span>}
-                  </td>
-                  <td><AiBadge mode={row} /></td>
-                  <td>
-                    <span className={`ret ${retClass(row.total_return_pct)}`}>
-                      {pct(row.total_return_pct)}
-                    </span>
-                  </td>
-                  <td>
-                    <span className={`ret ${retClass(row.us?.total_return_pct)}`}>
-                      {pct(row.us?.total_return_pct)}
-                    </span>
-                  </td>
-                  <td>
-                    <span className={`ret ${retClass(row.kr?.total_return_pct)}`}>
-                      {pct(row.kr?.total_return_pct)}
-                    </span>
-                  </td>
-                  <td>{won(row.total_value_krw)}</td>
-                  {isAdmin && (
-                    <td
-                      className="paper-rank-actions"
-                      onClick={(event) => event.stopPropagation()}
-                    >
-                      {manageable ? (
-                        <>
-                          <button
-                            type="button"
-                            className="ghost"
-                            onClick={() => onStrategy(row)}
-                            disabled={busy}
-                            title="이 지인의 계좌별 맞춤 AI 전략을 보고 고칩니다"
-                          >
-                            전략
-                          </button>
-                          <button
-                            type="button"
-                            className="ghost"
-                            onClick={() => onResetPin(row)}
-                            disabled={busy}
-                            title="이 지인의 PIN을 새 4자리로 초기화합니다"
-                          >
-                            PIN 초기화
-                          </button>
-                          <button
-                            type="button"
-                            className="ghost danger"
-                            onClick={() => onDelete(row)}
-                            disabled={busy}
-                            title="이 지인의 모의투자 계정을 삭제합니다"
-                          >
-                            {busy ? "처리 중..." : "삭제"}
-                          </button>
-                        </>
-                      ) : (
-                        <span className="sub">-</span>
-                      )}
-                    </td>
-                  )}
-                </tr>
-              );
-            })}
+            {rows.map((row) => (
+              <tr
+                key={row.user_id}
+                className={`${row.user_id === me ? "me" : ""} rank-clickable`}
+                onClick={() => onOpenProfile?.(row)}
+                title={`${row.nickname}님 보유 종목 보기`}
+              >
+                <td className="rank-cell">
+                  {row.rank === 1 ? "🥇" : row.rank === 2 ? "🥈" : row.rank === 3 ? "🥉" : row.rank}
+                </td>
+                <td>
+                  <b>{row.nickname}</b>
+                  {row.is_admin && <span className="mini-tag">관리자</span>}
+                  {row.user_id === me && <span className="mini-tag">나</span>}
+                </td>
+                <td><AiBadge mode={row} /></td>
+                <td>
+                  <span className={`ret ${retClass(row.total_return_pct)}`}>
+                    {pct(row.total_return_pct)}
+                  </span>
+                </td>
+                <td>
+                  <span className={`ret ${retClass(row.us?.total_return_pct)}`}>
+                    {pct(row.us?.total_return_pct)}
+                  </span>
+                </td>
+                <td>
+                  <span className={`ret ${retClass(row.kr?.total_return_pct)}`}>
+                    {pct(row.kr?.total_return_pct)}
+                  </span>
+                </td>
+                <td>{won(row.total_value_krw)}</td>
+              </tr>
+            ))}
           </tbody>
         </table>
       </div>
@@ -518,159 +465,6 @@ function LeaderboardCard({ rows, me, isAdmin, onOpenProfile, onDelete, onResetPi
   );
 }
 
-// 🔑 PIN 변경/초기화 시트 — 본인은 현재 PIN을 함께, 관리자는 다른 지인 PIN을 바로 재설정.
-//   (로그인·회원가입은 진입 게이트(LoginGate)가 맡는다 — 이 화면에는 계정 전환/자동 가입 경로가 없다.)
-function PinDialog({ target, needCurrent, busy, error, onSubmit, onClose }) {
-  const [currentPin, setCurrentPin] = useState("");
-  const [newPin, setNewPin] = useState("");
-  const [confirmPin, setConfirmPin] = useState("");
-  const [localError, setLocalError] = useState("");
-
-  const onlyDigits = (value) => value.replace(/[^0-9]/g, "").slice(0, 4);
-
-  const submit = (event) => {
-    event.preventDefault();
-    if (needCurrent && !/^\d{4}$/.test(currentPin)) {
-      setLocalError("현재 PIN 4자리를 입력해 주세요.");
-      return;
-    }
-    if (!/^\d{4}$/.test(newPin)) {
-      setLocalError("새 PIN은 4자리 숫자입니다.");
-      return;
-    }
-    if (newPin !== confirmPin) {
-      setLocalError("새 PIN과 확인 값이 다릅니다.");
-      return;
-    }
-    setLocalError("");
-    onSubmit({ currentPin, newPin });
-  };
-
-  return (
-    <div className="paper-auth-backdrop" role="dialog" aria-modal="true">
-      <form className="panel paper-auth-sheet" onSubmit={submit}>
-        <div className="score-head">
-          <div>
-            <h3 className="score-title">🔑 {target ? `${target}님 PIN 초기화` : "내 PIN 변경"}</h3>
-            <p className="score-sub">
-              {target
-                ? `${target}님의 새 4자리 PIN을 정해 주세요. 그 지인은 새 PIN으로 로그인합니다.`
-                : "지금 쓰는 PIN을 한 번 더 확인한 뒤 새 4자리 PIN으로 바꿉니다."}
-            </p>
-          </div>
-          <button type="button" className="ghost" onClick={onClose} disabled={busy}>
-            닫기
-          </button>
-        </div>
-        <div className="paper-form paper-auth-form">
-          {needCurrent && (
-            <label>
-              현재 PIN
-              <input
-                type="password"
-                inputMode="numeric"
-                maxLength={4}
-                value={currentPin}
-                onChange={(event) => setCurrentPin(onlyDigits(event.target.value))}
-                placeholder="0000"
-                autoFocus
-              />
-            </label>
-          )}
-          <label>
-            새 PIN
-            <input
-              type="password"
-              inputMode="numeric"
-              maxLength={4}
-              value={newPin}
-              onChange={(event) => setNewPin(onlyDigits(event.target.value))}
-              placeholder="0000"
-              autoFocus={!needCurrent}
-            />
-          </label>
-          <label>
-            새 PIN 확인
-            <input
-              type="password"
-              inputMode="numeric"
-              maxLength={4}
-              value={confirmPin}
-              onChange={(event) => setConfirmPin(onlyDigits(event.target.value))}
-              placeholder="0000"
-            />
-          </label>
-        </div>
-        {(localError || error) && <div className="error">⚠️ {localError || error}</div>}
-        <div className="paper-form-actions">
-          <button type="submit" className="run-btn" disabled={busy}>
-            {busy ? "바꾸는 중..." : target ? "PIN 초기화" : "PIN 변경"}
-          </button>
-        </div>
-      </form>
-    </div>
-  );
-}
-
-// 🧠 관리자가 다른 지인의 계좌별 맞춤 전략을 보고 고치는 시트(본인 설정은 아래 패널에서).
-function StrategyDialog({ nickname, market, text, busy, error, onMarket, onChange, onSave, onClose }) {
-  return (
-    <div className="paper-auth-backdrop" role="dialog" aria-modal="true">
-      <form
-        className="panel paper-auth-sheet"
-        onSubmit={(event) => {
-          event.preventDefault();
-          onSave();
-        }}
-      >
-        <div className="score-head">
-          <div>
-            <h3 className="score-title">🧠 {nickname}님 맞춤 AI 전략</h3>
-            <p className="score-sub">
-              이 지인의 계좌에만 적용되는 AI 매매 지침입니다. 다른 지인에게는 보이지 않아요.
-            </p>
-          </div>
-          <button type="button" className="ghost" onClick={onClose} disabled={busy}>
-            닫기
-          </button>
-        </div>
-        <div className="seg paper-account-seg">
-          {MARKETS.map((item) => (
-            <button
-              key={item.value}
-              type="button"
-              className={market === item.value ? "active" : ""}
-              onClick={() => !busy && onMarket(item.value)}
-            >
-              {item.label}
-            </button>
-          ))}
-        </div>
-        <div className="paper-form">
-          <label>
-            맞춤 AI 전략 (선택, 최대 1,500자)
-            <textarea
-              rows={5}
-              maxLength={1500}
-              value={text}
-              onChange={(event) => onChange(event.target.value)}
-              placeholder="반도체·AI 대형주 위주로, 현금 30% 유지"
-            />
-            <em>{text.length} / 1,500</em>
-          </label>
-        </div>
-        {error && <div className="error">⚠️ {error}</div>}
-        <div className="paper-form-actions">
-          <button type="submit" className="run-btn" disabled={busy}>
-            {busy ? "저장 중..." : "이 계좌에 저장"}
-          </button>
-        </div>
-      </form>
-    </div>
-  );
-}
-
-// 접기(아코디언) 패널 — 기본은 접힌 상태로 두고 제목 줄을 누르면 펼친다(v2.18 깔끔화).
 function Accordion({ icon, title, subtitle, badge, open, onToggle, children, className = "" }) {
   return (
     <section className={`panel paper-accordion ${open ? "open" : ""} ${className}`}>
@@ -828,13 +622,12 @@ function FriendProfileModal({ profile, busy, error, onClose }) {
   );
 }
 
-export default function PaperTradingView({ session, onLogout, onUnauthorized }) {
+export default function PaperTradingView({ session, onUnauthorized }) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [running, setRunning] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [seed, setSeed] = useState("");
   const [market, setMarket] = useState("US");
   const [strategy, setStrategy] = useState("balanced");
   // 🤖 AI 모드 4분할 + 매수/매도 규칙 2칸 (v2.18).
@@ -874,23 +667,12 @@ export default function PaperTradingView({ session, onLogout, onUnauthorized }) 
   // 📈 보유 종목 클릭 시트 — `{ row, side }`. 닫으면 null.
   const [positionSheet, setPositionSheet] = useState(null);
   const [ranking, setRanking] = useState(null);
-  // 🔑 PIN 변경/초기화 시트 — null이면 닫혀 있다. `{ mode: "self" }` 또는 `{ mode: "admin", row }`.
-  const [pinDialog, setPinDialog] = useState(null);
-  const [pinBusy, setPinBusy] = useState(false);
-  const [pinError, setPinError] = useState("");
-  const [adminBusyId, setAdminBusyId] = useState(0);
   const [notice, setNotice] = useState("");
-  // 🧠 맞춤 AI 전략 — 본인 설정 패널은 `customPrompt`, 관리자가 남의 계좌를 고칠 뗀 `strategyDialog`.
+  // 🧠 맞춤 AI 전략 — 이 계좌의 AI에게만 전달되는 지침(본인 설정 패널).
   const [customPrompt, setCustomPrompt] = useState("");
-  const [strategyDialog, setStrategyDialog] = useState(null);
-  const [strategyText, setStrategyText] = useState("");
-  const [strategyMarket, setStrategyMarket] = useState("US");
-  const [strategyBusy, setStrategyBusy] = useState(false);
-  const [strategyError, setStrategyError] = useState("");
 
   const apply = useCallback((body) => {
     setData(body);
-    setSeed(String(Math.round(body?.account?.initial_cash_krw ?? 0)));
     setStrategy(body?.account?.strategy ?? "balanced");
     setAutoMode(aiModeOf(body?.account));
     setBuyPrompt(body?.account?.buy_prompt ?? "");
@@ -925,6 +707,22 @@ export default function PaperTradingView({ session, onLogout, onUnauthorized }) 
     [apply, market, session, onUnauthorized]
   );
 
+  // 설정 응답의 `account`(DB 값)만 지금 화면에 합친다 — status 재조회 없이 바로 반영(v2.19).
+  const applyAccountPatch = useCallback((account) => {
+    if (!account) return;
+    setData((prev) => {
+      if (!prev) return prev;
+      const scope = account.market_scope || prev.account?.market_scope;
+      const accounts = prev.accounts && scope
+        ? { ...prev.accounts, [scope]: { ...(prev.accounts[scope] || {}), ...account } }
+        : prev.accounts;
+      const comparison = (prev.comparison || []).map((row) =>
+        row.market === scope ? { ...row, ...account } : row
+      );
+      return { ...prev, account: { ...prev.account, ...account }, accounts, comparison };
+    });
+  }, []);
+
   const loadRanking = useCallback(async (active = session) => {
     try {
       const res = await fetch(`${API_BASE}/api/paper/leaderboard`, {
@@ -948,89 +746,8 @@ export default function PaperTradingView({ session, onLogout, onUnauthorized }) 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [market, session]);
 
-  // 🔑 본인 PIN 변경 / 관리자의 다른 지인 PIN 초기화.
-  const submitPin = async ({ currentPin, newPin }) => {
-    const target = pinDialog?.mode === "admin" ? pinDialog.row : null;
-    setPinBusy(true);
-    setPinError("");
-    try {
-      const payload = target
-        ? { user_id: target.user_id, new_pin: newPin }
-        : { current_pin: currentPin, new_pin: newPin };
-      const res = await fetch(`${API_BASE}/api/paper/password`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...authHeaders(session) },
-        body: JSON.stringify(payload),
-      });
-      const body = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(apiError(body, res.status, "PIN을 바꾸지 못했습니다"));
-      setPinDialog(null);
-      setNotice(
-        target
-          ? `${target.nickname}님의 PIN을 새로 정했어요. 그 지인에게 새 PIN을 알려 주세요.`
-          : "PIN을 바꿨어요. 다음 로그인부터 새 PIN을 써 주세요."
-      );
-      setError("");
-    } catch (err) {
-      setPinError(err.message);
-    } finally {
-      setPinBusy(false);
-    }
-  };
-
-  // 🗑️ 관리자의 다른 지인 계정 삭제 — 확인창을 거쳐 서버에서 두 계좌·기록을 통째로 지운다.
-  const deleteAccount = async (row) => {
-    const accountId = row.us?.account_id ?? row.kr?.account_id;
-    if (!accountId) {
-      setError("삭제할 계좌를 찾지 못했어요. 랭킹을 새로고침해 주세요.");
-      return;
-    }
-    const ok = window.confirm(
-      `${row.nickname}님의 모의투자 계정을 삭제할까요?\n` +
-        "미국·한국 계좌와 보유 종목·체결 내역·수익률 기록이 모두 지워지고, 되돌릴 수 없습니다."
-    );
-    if (!ok) return;
-    setAdminBusyId(row.user_id);
-    setError("");
-    setNotice("");
-    try {
-      const res = await fetch(`${API_BASE}/api/paper/accounts/${accountId}`, {
-        method: "DELETE",
-        headers: authHeaders(session),
-      });
-      const body = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(apiError(body, res.status, "계정을 삭제하지 못했습니다"));
-      setRanking((prev) =>
-        prev
-          ? {
-              ...prev,
-              rows: (prev.rows || []).filter((item) => item.user_id !== row.user_id),
-              count: Math.max(0, (prev.count || 1) - 1),
-            }
-          : prev
-      );
-      setNotice(`${row.nickname}님의 모의투자 계정을 삭제했어요.`);
-      // 지금 보고 있던 계정이 지워졌다면 관리자 계정으로 돌아간다(관리자 본인은 지울 수 없다).
-      if (body.deleted_user_id && body.deleted_user_id === session.userId) {
-        onLogout?.();
-        return;
-      }
-      loadRanking();
-      load(true);
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setAdminBusyId(0);
-    }
-  };
-
   const saveSettings = async (reset = false) => {
-    const amount = Number(String(seed).replace(/[^0-9.]/g, ""));
-    if (!amount) {
-      setError("시드머니를 입력해 주세요.");
-      return;
-    }
-    if (reset && !window.confirm(`${won(amount)}으로 ${market === "KR" ? "한국" : "미국"} 계좌를 초기화할까요? 보유 종목·체결 내역이 모두 지워집니다.`)) {
+    if (reset && !window.confirm(`${market === "KR" ? "한국" : "미국"} 계좌를 초기화할까요? 보유 종목·체결 내역이 모두 지워지고 같은 시드로 다시 시작합니다.`)) {
       return;
     }
     setSaving(true);
@@ -1041,7 +758,6 @@ export default function PaperTradingView({ session, onLogout, onUnauthorized }) 
         headers: { "Content-Type": "application/json", ...authHeaders(session) },
         body: JSON.stringify({
           market,
-          initial_cash_krw: amount,
           strategy,
           auto_enabled: autoMode !== "off",
           auto_mode: autoMode,
@@ -1053,15 +769,10 @@ export default function PaperTradingView({ session, onLogout, onUnauthorized }) 
       });
       const body = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(
-          body.detail === "cash_below_zero"
-            ? "보유 현금보다 크게 줄일 수 없습니다. 계좌 초기화를 사용해 주세요."
-            : body.detail === "initial_cash_krw_out_of_range"
-              ? "시드머니는 10만 원 ~ 10억 원 사이로 설정해 주세요."
-              : apiError(body, res.status, `설정 저장 실패 (${res.status})`)
-        );
+        throw new Error(apiError(body, res.status, `설정 저장 실패 (${res.status})`));
       }
-      apply(body.status || data);
+      if (body.status) apply(body.status);
+      else applyAccountPatch(body.account);
       setRunResult(null);
       setNotice(reset ? "계좌를 초기화했어요." : "설정을 저장했어요.");
       loadRanking();
@@ -1086,9 +797,35 @@ export default function PaperTradingView({ session, onLogout, onUnauthorized }) 
     }
   };
 
-  // 🤖 AI 모드 4분할 전환 — 설정 응답(고속)의 status로 바로 반영한다.
+  // 🤖 AI 모드 4분할 전환 — **누르는 순간** 화면부터 바꾸고(낙관적) 서버엔 조용히 저장한다.
+  //   실패하면 이전 모드로 되돌리고 이유를 알린다. 저장 중 전체 로딩 스피너는 없다.
   const changeAiMode = async (next) => {
     if (modeBusy || next === autoMode) return;
+    const previous = autoMode;
+    const patch = (code) => ({
+      auto_mode: code,
+      auto_mode_label: AI_MODE_LABEL[code] || code,
+      auto_enabled: code !== "off",
+    });
+    // 0ms — 칩·배지·계좌 요약이 한 번에 바뀐다.
+    setAutoMode(next);
+    setData((prev) =>
+      prev
+        ? {
+            ...prev,
+            account: { ...prev.account, ...patch(next) },
+            accounts: prev.accounts
+              ? {
+                  ...prev.accounts,
+                  [market]: { ...(prev.accounts[market] || {}), ...patch(next) },
+                }
+              : prev.accounts,
+            comparison: (prev.comparison || []).map((row) =>
+              row.market === market ? { ...row, ...patch(next) } : row
+            ),
+          }
+        : prev
+    );
     setModeBusy(true);
     setError("");
     try {
@@ -1100,7 +837,7 @@ export default function PaperTradingView({ session, onLogout, onUnauthorized }) 
       const body = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(apiError(body, res.status, "AI 모드를 바꾸지 못했습니다"));
       if (body.status) apply(body.status);
-      else setAutoMode(next);
+      else if (body.account) applyAccountPatch(body.account);
       setNotice(
         next === "buy_only"
           ? "AI 모드를 매수만으로 바꿨어요 — 보유 종목은 규칙·AI 매도로 팔지 않습니다."
@@ -1110,8 +847,26 @@ export default function PaperTradingView({ session, onLogout, onUnauthorized }) 
               ? "AI 매매를 껐어요. 직접 주문만 반영됩니다."
               : "AI 모드를 매수·매도 둘 다로 바꿨어요."
       );
-      loadRanking();
     } catch (err) {
+      // 서버가 거절했으면 화면을 되돌린다.
+      setAutoMode(previous);
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              account: { ...prev.account, ...patch(previous) },
+              accounts: prev.accounts
+                ? {
+                    ...prev.accounts,
+                    [market]: { ...(prev.accounts[market] || {}), ...patch(previous) },
+                  }
+                : prev.accounts,
+              comparison: (prev.comparison || []).map((row) =>
+                row.market === market ? { ...row, ...patch(previous) } : row
+              ),
+            }
+          : prev
+      );
       setError(err.message);
     } finally {
       setModeBusy(false);
@@ -1157,53 +912,6 @@ export default function PaperTradingView({ session, onLogout, onUnauthorized }) 
       setError(err.message);
     } finally {
       setRunning(false);
-    }
-  };
-
-  // 🧠 관리자 — 다른 지인의 그 계좌 맞춤 전략을 읽어 와 시트에 채운다.
-  const openStrategy = async (row, scope = "US") => {
-    setStrategyDialog(row);
-    setStrategyMarket(scope);
-    setStrategyText("");
-    setStrategyError("");
-    setStrategyBusy(true);
-    try {
-      const res = await fetch(`${API_BASE}/api/paper/status?market=${scope}&user_id=${row.user_id}`, {
-        headers: authHeaders(session),
-      });
-      const body = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(apiError(body, res.status, "맞춤 전략을 불러오지 못했습니다"));
-      setStrategyText(body?.account?.custom_prompt || "");
-    } catch (err) {
-      setStrategyError(err.message);
-    } finally {
-      setStrategyBusy(false);
-    }
-  };
-
-  const saveStrategy = async () => {
-    if (!strategyDialog) return;
-    setStrategyBusy(true);
-    setStrategyError("");
-    try {
-      const res = await fetch(`${API_BASE}/api/paper/configure`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...authHeaders(session) },
-        body: JSON.stringify({
-          user_id: strategyDialog.user_id,
-          market: strategyMarket,
-          custom_prompt: strategyText.slice(0, 1500),
-        }),
-      });
-      const body = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(apiError(body, res.status, "맞춤 전략을 저장하지 못했습니다"));
-      setStrategyDialog(null);
-      setNotice(`${strategyDialog.nickname}님의 ${strategyMarket === "KR" ? "한국" : "미국"} 계좌 맞춤 전략을 저장했어요.`);
-      if (strategyDialog.user_id === session.userId) load(true);
-    } catch (err) {
-      setStrategyError(err.message);
-    } finally {
-      setStrategyBusy(false);
     }
   };
 
@@ -1891,27 +1599,21 @@ export default function PaperTradingView({ session, onLogout, onUnauthorized }) 
 
       <Accordion
         icon="⚙️"
-        title="전략·시드 설정"
-        subtitle={`${market === "KR" ? "한국" : "미국"} 계좌 · 시드 · AI 전략 · 매수/매도 규칙`}
+        title="전략·규칙 설정"
+        subtitle={`${market === "KR" ? "한국" : "미국"} 계좌 · AI 전략 · 매수/매도 규칙`}
         badge={AI_MODE_LABEL[autoMode]}
         open={settingsOpen}
         onToggle={() => setSettingsOpen(!settingsOpen)}
       >
         <p className="score-sub">
-          계좌마다 시장이 따로입니다(미국 계좌는 미국 종목만). 시드머니는 언제든 바꿀 수 있고,
-          초기화하면 이 계좌만 새 시드로 다시 시작합니다.
+          계좌마다 시장이 따로입니다(미국 계좌는 미국 종목만). 초기화하면 이 계좌만 같은 시드로 다시 시작합니다.
         </p>
+        <div className="paper-seed-fixed">
+          <span>시작 시드</span>
+          <b>{won(account?.initial_cash_krw)}</b>
+          <em>모든 계좌가 같은 시드로 시작합니다 · 변경은 관리자만</em>
+        </div>
         <div className="paper-form">
-          <label>
-            시드머니 (원)
-            <input
-              inputMode="numeric"
-              value={seed}
-              onChange={(event) => setSeed(event.target.value.replace(/[^0-9]/g, ""))}
-              placeholder="10000000"
-            />
-            <em>{won(seed)}</em>
-          </label>
           <label>
             AI 전략
             <select value={strategy} onChange={(event) => setStrategy(event.target.value)}>
@@ -2096,15 +1798,7 @@ export default function PaperTradingView({ session, onLogout, onUnauthorized }) 
         <LeaderboardCard
           rows={ranking?.rows}
           me={session.userId}
-          isAdmin={Boolean(session.isAdmin)}
           onOpenProfile={openFriendProfile}
-          onDelete={deleteAccount}
-          onResetPin={(row) => {
-            setPinError("");
-            setPinDialog({ mode: "admin", row });
-          }}
-          onStrategy={(row) => openStrategy(row)}
-          busyUserId={adminBusyId}
         />
       </Accordion>
 
@@ -2132,39 +1826,6 @@ export default function PaperTradingView({ session, onLogout, onUnauthorized }) 
           status={broker}
           onClose={() => setRealOpen(false)}
           onChanged={(next) => setBroker(next)}
-        />
-      )}
-
-      {strategyDialog && (
-        <StrategyDialog
-          nickname={strategyDialog.nickname}
-          market={strategyMarket}
-          text={strategyText}
-          busy={strategyBusy}
-          error={strategyError}
-          onMarket={(next) => openStrategy(strategyDialog, next)}
-          onChange={setStrategyText}
-          onSave={saveStrategy}
-          onClose={() => {
-            if (strategyBusy) return;
-            setStrategyDialog(null);
-            setStrategyError("");
-          }}
-        />
-      )}
-
-      {pinDialog && (
-        <PinDialog
-          target={pinDialog.mode === "admin" ? pinDialog.row.nickname : null}
-          needCurrent={pinDialog.mode !== "admin"}
-          busy={pinBusy}
-          error={pinError}
-          onSubmit={submitPin}
-          onClose={() => {
-            if (pinBusy) return;
-            setPinDialog(null);
-            setPinError("");
-          }}
         />
       )}
 

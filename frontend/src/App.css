@@ -1786,3 +1786,75 @@ textarea:focus {
   border-color: #38bdf8;
   box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.18);
 }
+
+/* ===== v2.19 — 🛠️ 관리자 페이지 · 고정 시드 표시 · 낙관적 AI 모드 ===== */
+.paper-seed-fixed {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 2px 0 14px;
+  padding: 12px 14px;
+  border: 1px solid rgba(56, 189, 248, 0.22);
+  border-radius: 14px;
+  background: rgba(56, 189, 248, 0.07);
+}
+.paper-seed-fixed span { font-size: 11px; font-weight: 700; color: #94a3b8; letter-spacing: 0.02em; }
+.paper-seed-fixed b { font-size: 18px; color: #f8fafc; }
+.paper-seed-fixed em { font-style: normal; font-size: 10.5px; color: #64748b; }
+
+.app-tab-admin { border-color: rgba(251, 191, 36, 0.35) !important; }
+
+.admin { display: flex; flex-direction: column; gap: 16px; }
+.admin-hero .score-head { align-items: flex-start; }
+.admin-hero-actions { display: flex; gap: 8px; align-items: center; }
+.admin-metrics { margin-top: 14px; }
+.admin-users { display: flex; flex-direction: column; gap: 14px; }
+.admin-user { padding: 18px 18px 16px; }
+.admin-user-head { display: flex; gap: 12px; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; }
+.admin-user-head h3 { margin: 0 0 4px; font-size: 16px; display: flex; align-items: center; gap: 6px; }
+.admin-user-head .score-sub { margin: 0; font-size: 11.5px; line-height: 1.6; }
+.admin-user-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.admin-accounts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 14px; }
+.admin-account-wrap { display: flex; flex-direction: column; gap: 6px; }
+.admin-account {
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  border-radius: 14px;
+  padding: 12px 14px;
+  background: rgba(11, 17, 32, 0.55);
+}
+.admin-account.empty { color: #64748b; font-size: 12px; }
+.admin-account-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.admin-account-head b { font-size: 13px; }
+.admin-account dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 10px; margin: 0; }
+.admin-account dl div { display: flex; flex-direction: column; gap: 1px; }
+.admin-account dt { font-size: 10px; color: #64748b; }
+.admin-account dd { margin: 0; font-size: 13px; font-weight: 700; color: #e2e8f0; }
+.admin-account-sub { margin: 8px 0 0; font-size: 10.5px; color: #64748b; line-height: 1.5; }
+.admin-account-actions { display: flex; gap: 6px; margin-top: 10px; }
+.admin-account-actions .ghost { flex: 1 1 auto; font-size: 11.5px; padding: 7px 8px; }
+.admin-account-links { display: flex; justify-content: flex-start; padding-left: 2px; }
+.admin-account-links .link-btn {
+  background: none;
+  color: #7dd3fc;
+  font-size: 11px;
+  padding: 2px 4px;
+}
+.admin-account-links .link-btn:disabled { color: #475569; }
+.admin-grants { padding: 16px 18px; }
+.admin-grants .table-scroll { margin-top: 10px; }
+.admin-modal { max-width: 560px; width: min(94vw, 560px); }
+.admin-money { display: flex; align-items: center; gap: 8px; }
+.admin-money input { flex: 1 1 auto; padding: 10px 12px; font-size: 15px; }
+.admin-money span { font-size: 12px; color: #94a3b8; white-space: nowrap; }
+.admin-check { display: flex !important; align-items: center; gap: 8px; font-size: 12px; color: #cbd5e1; }
+.admin-check input { width: 16px; height: 16px; appearance: auto; -webkit-appearance: auto; }
+.admin-market-switch { display: flex; gap: 6px; margin: 4px 0 12px; }
+.admin-market-switch .ghost.active { border-color: #38bdf8; color: #38bdf8; }
+
+@media (max-width: 720px) {
+  .admin-accounts { grid-template-columns: 1fr; }
+  .admin-user-head { flex-direction: column; }
+  .admin-user-actions { width: 100%; }
+  .admin-user-actions .ghost { flex: 1 1 auto; }
+}

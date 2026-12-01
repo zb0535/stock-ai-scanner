@@ -1430,9 +1430,13 @@ class ApiTests(PaperCase):
         self.assertEqual(response.status_code, 200)
         body = response.json()
         self.assertEqual(body["market"], "KR")
-        self.assertEqual(body["status"]["account"]["cash_krw"], 2_000_000)
-        self.assertEqual(body["status"]["account"]["markets"], "KR")
-        self.assertFalse(body["status"]["account"]["auto_enabled"])
+        # v2.19 — 설정 변경은 시세를 다시 부르지 않는다(캐시가 없으면 status=null, account만).
+        self.assertIsNone(body["status"])
+        self.assertFalse(body["account"]["auto_enabled"])
+        account = self.client.get("/api/paper/status?market=KR").json()["account"]
+        self.assertEqual(account["cash_krw"], 2_000_000)
+        self.assertEqual(account["markets"], "KR")
+        self.assertFalse(account["auto_enabled"])
         # 미국 계좌는 그대로.
         us = self.client.get("/api/paper/status?market=US").json()["account"]
         self.assertEqual(us["cash_krw"], SEED)
@@ -1443,9 +1447,9 @@ class ApiTests(PaperCase):
         response = self.client.post("/api/paper/configure",
                                     json={"initial_cash_krw": 1_500_000, "markets": "US"})
         self.assertEqual(response.status_code, 200)
-        body = response.json()
-        self.assertEqual(body["status"]["account"]["cash_krw"], 1_500_000)
-        self.assertEqual(body["status"]["account"]["markets"], "US")
+        account = self.client.get("/api/paper/status?market=US").json()["account"]
+        self.assertEqual(account["cash_krw"], 1_500_000)
+        self.assertEqual(account["markets"], "US")
 
     def test_configure_rejects_bad_seed(self):
         response = self.client.post("/api/paper/configure", json={"initial_cash_krw": 10})

@@ -1663,6 +1663,153 @@ def paper_delete_account(account_id: str, request: Request):
             "deleted": result.get("deleted") or {}}
 
 
+class PaperAdminGrantRequest(BaseModel):
+    """`POST /api/paper/admin/grant-cash` — 관리자의 시드 보너스 지급(관리자 토큰 필수).
+
+    `user_id`: 받는 지인, `market`: "US"|"KR", `amount_krw`: 1천 원~10억 원, `memo`: 선택 메모.
+    """
+
+    user_id: int
+    market: str | None = None
+    amount_krw: float
+    memo: str | None = None
+
+
+class PaperAdminSeedRequest(BaseModel):
+    """`POST /api/paper/admin/set-seed` — 관리자가 계좌의 시작 시드(기준 원금)를 정한다.
+
+    `reset=false`면 보유 종목은 두고 현금을 차액만큼 맞추고, `reset=true`면 그 계좌를 지우고
+    새 시드로 다시 시작한다.
+    """
+
+    user_id: int
+    market: str | None = None
+    seed_krw: float
+    reset: bool = False
+
+
+def _paper_admin_value_error(exc: ValueError) -> HTTPException:
+    """관리자 시드 API의 `ValueError` → HTTP 오류(사람이 읽는 문장)."""
+    code = str(exc)
+    if code == "user_not_found":
+        return HTTPException(status_code=404, detail={
+            "code": "user_not_found", "message": "그 지인의 계좌를 찾지 못했어요."})
+    if code == "market_invalid":
+        return HTTPException(status_code=400, detail={
+            "code": "market_invalid", "message": "시장은 US 또는 KR이어야 합니다."})
+    if code in ("grant_amount_invalid", "initial_cash_krw_invalid"):
+        return HTTPException(status_code=400, detail={
+            "code": code, "message": "금액을 숫자로 입력해 주세요."})
+    if code in ("grant_amount_out_of_range", "initial_cash_krw_out_of_range"):
+        return HTTPException(status_code=400, detail={
+            "code": code,
+            "message": "한 번에 10만 원~10억 원 사이로 넣어 주세요.",
+        })
+    if code == "cash_below_zero":
+        return HTTPException(status_code=400, detail={
+            "code": "cash_below_zero",
+            "message": "보유 현금보다 크게 줄일 수 없어요. 초기화를 함께 켜 주세요.",
+        })
+    if code == "run_in_progress":
+        return HTTPException(status_code=409, detail={
+            "code": "run_in_progress", "message": "AI 매매가 실행 중입니다. 끝난 뒤 다시 시도해 주세요."})
+    return HTTPException(status_code=400, detail={"code": code, "message": code})
+
+
+@app.get("/api/paper/admin/users")
+def paper_admin_users(request: Request, fresh: bool = False):
+    """🛠️ 관리자 — 가입한 모든 유저와 두 계좌의 현금·기준 시드·총자산·AI 모드 + 최근 지급 기록.
+
+    관리자 토큰 필수(미인증 401 · 비관리자 403). 숫자는 🏆 랭킹과 같은 평가(90초 캐시)이고,
+    `fresh=true`면 시세를 새로 받아 다시 계산한다. 맞춤 전략·규칙 **원문**은 담지 않는다.
+    """
+    _paper_admin(request, "관리자 페이지는 관리자 계정에서만 열 수 있어요.")
+    try:
+        body = paper_trading.admin_users(fresh=bool(fresh))
+        body["grants"] = paper_store.list_grants(limit=20)
+    except Exception as exc:
+        logger.exception("관리자 유저 목록 실패: %s", exc)
+        raise HTTPException(status_code=503, detail={
+            "code": "paper_storage_unavailable",
+            "message": "유저 목록을 불러오지 못했어요. 잠시 뒤 다시 시도해 주세요.",
+        }) from exc
+    return body
+
+
+@app.get("/api/paper/admin/grants")
+def paper_admin_grants(request: Request, limit: int = 20, user_id: int | None = None):
+    """🛠️ 관리자 — 시드 지급 기록(최신순). `user_id`로 한 지인 것만 볼 수 있다."""
+    _paper_admin(request, "지급 기록은 관리자만 볼 수 있어요.")
+    try:
+        rows = paper_store.list_grants(limit=limit, user_id=user_id)
+    except Exception as exc:
+        logger.exception("시드 지급 기록 실패: %s", exc)
+        raise HTTPException(status_code=503, detail={
+            "code": "paper_storage_unavailable",
+            "message": "지급 기록을 불러오지 못했어요. 잠시 뒤 다시 시도해 주세요.",
+        }) from exc
+    return {"ok": True, "grants": rows, "count": len(rows)}
+
+
+@app.post("/api/paper/admin/grant-cash")
+def paper_admin_grant_cash(req: PaperAdminGrantRequest, request: Request):
+    """🛠️ 관리자 — 한 지인 계좌에 **현금 보너스**를 준다(현금 + 기준 원금을 함께 증액).
+
+    기준 원금도 같이 올리므로 그 계좌의 수익률이 거짓으로 부풀지 않는다. 지급은
+    `paper_admin_grants`에 기록된다(누가·언제·얼마·메모). 미인증 401 · 비관리자 403.
+    """
+    admin = _paper_admin(request, "시드 지급은 관리자 계정에서만 할 수 있어요.")
+    try:
+        result = paper_store.grant_cash(
+            req.user_id, market=req.market or "US", amount_krw=req.amount_krw,
+            memo=req.memo, admin_id=admin["id"])
+    except ValueError as exc:
+        raise _paper_admin_value_error(exc) from exc
+    except Exception as exc:
+        logger.exception("시드 지급 실패: %s", exc)
+        raise HTTPException(status_code=503, detail={
+            "code": "paper_storage_unavailable",
+            "message": "시드를 지급하지 못했어요. 잠시 뒤 다시 시도해 주세요.",
+        }) from exc
+    # 그 계좌의 상태 캐시와 랭킹 캐시를 버려 지급 금액이 바로 보이게 한다.
+    paper_trading.invalidate_status_cache()
+    paper_trading.invalidate_rank_cache()
+    logger.info("모의투자 시드 지급 API: #%s %s +₩%.0f (관리자 #%s)",
+                req.user_id, result.get("market"), float(req.amount_krw), admin["id"])
+    return {"ok": True, **result, "grants": paper_store.list_grants(limit=10)}
+
+
+@app.post("/api/paper/admin/set-seed")
+def paper_admin_set_seed(req: PaperAdminSeedRequest, request: Request):
+    """🛠️ 관리자 — 한 지인 계좌의 시작 시드를 정하거나 **100만 원으로 고정**한다.
+
+    `reset=false`면 보유 종목은 두고 기준 원금·현금을 차액만큼 맞추며,
+    `reset=true`면 그 계좌의 보유·체결을 지우고 새 시드로 다시 시작한다(실행 중이면 409).
+    일반 유저는 이 경로를 쓸 수 없다(미인증 401 · 비관리자 403).
+    """
+    admin = _paper_admin(request, "시드 설정은 관리자 계정에서만 할 수 있어요.")
+    try:
+        result = paper_trading.admin_set_seed(
+            req.user_id, market=req.market or "US", seed_krw=req.seed_krw, reset=bool(req.reset))
+    except ValueError as exc:
+        raise _paper_admin_value_error(exc) from exc
+    except Exception as exc:
+        logger.exception("관리자 시드 설정 실패: %s", exc)
+        raise HTTPException(status_code=503, detail={
+            "code": "paper_storage_unavailable",
+            "message": "시드를 바꾸지 못했어요. 잠시 뒤 다시 시도해 주세요.",
+        }) from exc
+    paper_trading.invalidate_status_cache()
+    paper_trading.invalidate_rank_cache()
+    logger.info("모의투자 시드 설정 API: #%s %s ₩%.0f (관리자 #%s, 초기화=%s)",
+                req.user_id, result.get("market"), float(req.seed_krw), admin["id"],
+                bool(req.reset))
+    return {"ok": True, **result,
+            "status": paper_trading.status(market=result.get("market") or "US",
+                                           use_cache=False, user_id=int(req.user_id),
+                                           include_broker=True)}
+
+
 @app.get("/api/paper/leaderboard")
 def paper_leaderboard(request: Request, fresh: bool = False):
     """🏆 지인 수익률 랭킹 — 닉네임·미장/국장/합산 수익률 순위(PIN·토큰은 절대 포함하지 않는다).
@@ -1783,8 +1930,10 @@ def paper_configure(req: PaperConfigureRequest, request: Request):
     `buy_prompt`/`sell_prompt`(각 1,000자)는 매수·매도 판단에만 붙는 규칙이다.
     `auto_mode`는 `both`|`buy_only`|`sell_only`|`off`이며 `auto_enabled`는 하위 호환이다.
 
-    단순 설정 변경(초기화 아님)은 실시간 시세 재조회·랭킹 재계산을 건너뛰고 **캐시된 평가에 값만
-    바로 반영**해 0.1~0.2초에 응답한다(v2.18). `status`에도 그 값이 곧바로 보인다.
+    단순 설정 변경(초기화 아님)은 실시간 시세·랭킹을 **절대 다시 계산하지 않는다**(v2.19):
+    캐시가 있으면 그 평가에 값만 갈아 끼운 `status`를 주고, 캐시가 없으면(서버 재시작 직후 등)
+    `status: null` + 갱신된 `account`만 준다 — 화면은 자기가 가진 값을 그대로 두고 AI 모드·
+    전략만 바꿔 그린다(낙관적 UI). 초기화(`reset=true`)만 새 상태를 만든다.
     """
     user = _paper_user(request)
     target, is_self = _paper_target(user, user_id=req.user_id, account_id=req.account_id)
@@ -1802,10 +1951,17 @@ def paper_configure(req: PaperConfigureRequest, request: Request):
             custom_prompt=req.custom_prompt,
             buy_prompt=req.buy_prompt,
             sell_prompt=req.sell_prompt,
+            # v2.19 — 시드머니는 관리자만 바꾼다(일반 유저 403 `admin_only_seed`).
+            allow_seed_change=bool(user.get("is_admin")),
         )
     except ValueError as exc:
         if str(exc) == "user_not_found":
             raise _paper_value_error(exc) from exc
+        if str(exc) == "admin_only_seed":
+            raise HTTPException(status_code=403, detail={
+                "code": "admin_only_seed",
+                "message": "시드머니는 관리자만 바꿀 수 있어요. 모든 계좌가 같은 시드로 시작합니다.",
+            }) from exc
         if str(exc) == "custom_prompt_too_long":
             raise HTTPException(status_code=400, detail={
                 "code": "custom_prompt_too_long",
@@ -1826,13 +1982,21 @@ def paper_configure(req: PaperConfigureRequest, request: Request):
     except Exception as exc:
         logger.exception("모의투자 설정 실패: %s", exc)
         raise HTTPException(status_code=503, detail="paper_storage_unavailable")
-    # 초기화는 캐시를 버렸으니 새로 그린다. 단순 설정 변경은 캐시된 평가를 그대로 쓴다(빠름).
+    # 초기화는 캐시를 버렸으니 새로 그린다. 단순 설정 변경은 캐시된 평가가 있을 때만 돌려주고,
+    # 없으면 **캐시를 새로 만들지 않는다**(외부 시세·환율 호출 금지 — 첫 탭은 다음 조회가 채운다).
     quick = bool(result.get("quick")) and not result.get("reset")
-    return {"ok": True, **result,
-            "status": paper_trading.status(
-                market=market, use_cache=True if quick else False, user_id=target,
-                include_broker=bool(user.get("is_admin")),
-                include_custom_prompt=bool(is_self or user.get("is_admin")))}
+    status = None
+    if quick:
+        status = paper_trading.cached_status(
+            market=market, user_id=target,
+            include_broker=bool(user.get("is_admin")),
+            include_custom_prompt=bool(is_self or user.get("is_admin")))
+    elif result.get("reset"):
+        status = paper_trading.status(
+            market=market, use_cache=False, user_id=target,
+            include_broker=bool(user.get("is_admin")),
+            include_custom_prompt=bool(is_self or user.get("is_admin")))
+    return {"ok": True, **result, "status": status, "light": status is None}
 
 
 @app.post("/api/paper/run")

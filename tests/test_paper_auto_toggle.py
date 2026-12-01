@@ -173,7 +173,8 @@ class ApiToggleTests(AutoToggleCase):
         off = self.toggle(token, {"market": "KR", "auto_enabled": False})
         self.assertEqual(off.status_code, 200, off.text)
         self.assertFalse(off.json()["account"]["auto_enabled"])
-        self.assertFalse(off.json()["status"]["account"]["auto_enabled"])
+        # v2.19 — 설정 변경은 시세를 다시 부르지 않는다. 캐시가 없으면 status는 null이다.
+        self.assertIsNone(off.json()["status"])
         kr = paper_store.get_account(paper_store.account_id_for(user["id"], "KR",
                                                                 self.db_path), self.db_path)
         self.assertFalse(kr["auto_enabled"])

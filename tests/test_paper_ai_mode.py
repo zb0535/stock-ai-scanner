@@ -513,6 +513,37 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(body["status"]["account"]["auto_mode"], "buy_only")
         self.assertTrue(body["status"]["account"]["auto_enabled"])
 
+    def test_configure_without_cache_never_calls_quotes(self):
+        """v2.19 — 캐시가 비어 있어도 설정 변경은 시세·환율을 부르지 않는다(낙관적 UI)."""
+        _, token = self._friend()
+        with patch.object(paper_trading, "default_prices",
+                          side_effect=AssertionError("시세 금지")), \
+             patch.object(paper_trading, "get_usd_krw", side_effect=AssertionError("환율 금지")):
+            response = self._call("POST", "/api/paper/configure",
+                                  {"market": "KR", "auto_mode": "sell_only"}, token=token)
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertFalse(body["quick"])
+        self.assertIsNone(body["status"])
+        self.assertTrue(body["light"])
+        self.assertEqual(body["account"]["auto_mode"], "sell_only")
+        self.assertEqual(body["auto_mode"], "sell_only")
+
+    def test_configure_returns_cached_status_when_warm(self):
+        """캐시가 있으면 재계산 없이 그 스냅샷에서 응답한다(모드가 바로 반영)."""
+        _, token = self._friend()
+        with patch.object(paper_trading, "default_prices",
+                          side_effect=AssertionError("시세 금지")), \
+             patch.object(paper_trading, "get_usd_krw", side_effect=AssertionError("환율 금지")):
+            self._call("GET", "/api/paper/status?market=KR", token=token)
+            response = self._call("POST", "/api/paper/configure",
+                                  {"market": "KR", "auto_mode": "buy_only"}, token=token)
+        body = response.json()
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(body["quick"])
+        self.assertFalse(body["light"])
+        self.assertEqual(body["status"]["account"]["auto_mode"], "buy_only")
+
     def test_auto_enabled_false_is_off_and_does_not_leak_rules(self):
         _, token = self._friend()
         response = self._call("POST", "/api/paper/configure",
