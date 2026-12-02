@@ -99,13 +99,13 @@ def touch(user_id: Any, db_path: str | None = None, force: bool = False,
         with _connection(db_path, write=True) as (conn, backend):
             _ensure_schema(conn, _label(db_path))
             stamp = _iso(now)
-            cursor = conn.execute(paper_store._sql(
-                f"UPDATE {TABLE_PRESENCE} SET last_seen_at = ?, updated_at = ? WHERE user_id = ?",
-                backend), (now, stamp, uid))
-            if not getattr(cursor, "rowcount", 0):
-                conn.execute(paper_store._sql(
-                    f"INSERT INTO {TABLE_PRESENCE} (user_id, last_seen_at, updated_at)"
-                    " VALUES (?, ?, ?)", backend), (uid, now, stamp))
+            # UPSERT — SQLite(3.24+)와 PostgreSQL 모두 같은 문법이다.
+            # (`UPDATE` 뒤 `rowcount`로 INSERT를 가르면 백엔드마다 값이 달라 위험하다.)
+            conn.execute(paper_store._sql(
+                f"INSERT INTO {TABLE_PRESENCE} (user_id, last_seen_at, updated_at)"
+                " VALUES (?, ?, ?) ON CONFLICT (user_id) DO UPDATE SET"
+                " last_seen_at = excluded.last_seen_at, updated_at = excluded.updated_at",
+                backend), (uid, now, stamp))
     except Exception as exc:  # 접속 표시 때문에 로그인·조회가 막히면 안 된다
         with _TOUCH_LOCK:
             _TOUCHED.pop(key, None)
