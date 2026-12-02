@@ -2501,3 +2501,209 @@ textarea:focus {
 
 /* 오른쪽 칸(전리품 + 랭킹) — 왼쪽 입찰 콘솔과 높이를 맞추고 빈 공간을 줄인다. */
 .auction-side { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+
+/* ---------- v2.21: 3품목 카드 · 환전 카드 ---------- */
+.auction-lots {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 16px;
+  position: relative;
+  z-index: 1;
+}
+
+.auction-lot-card {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 15px 16px;
+  border-radius: 18px;
+  text-align: left;
+  color: inherit;
+  background:
+    radial-gradient(240px 120px at 100% 0%, rgba(56, 189, 248, 0.10), transparent 70%),
+    rgba(8, 13, 26, 0.86);
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  cursor: pointer;
+  transition: border-color 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease;
+}
+
+.auction-lot-card:hover { transform: translateY(-2px); }
+
+.auction-lot-card.live { border-color: rgba(251, 191, 36, 0.34); }
+
+.auction-lot-card.selected {
+  border-color: rgba(251, 191, 36, 0.85);
+  box-shadow: 0 0 0 1px rgba(251, 191, 36, 0.35) inset, 0 14px 30px rgba(251, 191, 36, 0.12);
+  background:
+    radial-gradient(260px 140px at 100% 0%, rgba(251, 191, 36, 0.16), transparent 70%),
+    rgba(10, 15, 30, 0.94);
+}
+
+.auction-lot-card .auction-lot-name { font-size: 19px; }
+.auction-lot-card .auction-lot-chips { flex-wrap: wrap; gap: 4px; }
+.auction-lot-card .auction-lot-chips .chip { font-size: 9.5px; padding: 3px 7px; }
+
+.auction-flag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  color: #cbd5e1;
+}
+
+.auction-flag.kr { border-color: rgba(56, 189, 248, 0.45); background: rgba(56, 189, 248, 0.10); }
+.auction-flag.us { border-color: rgba(129, 140, 248, 0.5); background: rgba(129, 140, 248, 0.12); }
+.auction-flag.small { padding: 1px 5px; margin-right: 5px; font-size: 9px; }
+
+.auction-lot-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.lot-top-label { font-size: 9.5px; font-weight: 800; letter-spacing: 0.06em; color: #94a3b8; }
+.auction-lot-top strong { font-size: 19px; font-weight: 900; color: #fde68a; font-variant-numeric: tabular-nums; }
+.auction-lot-top strong.empty { color: #94a3b8; }
+
+.auction-lot-card .auction-leader { align-self: flex-start; font-size: 10px; padding: 3px 8px; }
+
+.auction-lot-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.live-clock { font-size: 12px; font-weight: 800; color: #fbbf24; font-variant-numeric: tabular-nums; }
+.closed-label { font-size: 11px; font-weight: 700; color: #94a3b8; }
+.pick-label { font-size: 10px; font-weight: 800; color: #64748b; }
+.auction-lot-card.selected .pick-label { color: #fde68a; }
+
+.auction-picked {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding: 11px 12px;
+  border-radius: 14px;
+  background: rgba(8, 13, 26, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.18);
+}
+
+.auction-picked strong { font-size: 14px; font-weight: 800; color: #f1f5f9; }
+.auction-picked em { font-style: normal; font-size: 10.5px; color: #94a3b8; }
+
+.auction-fine.warn { color: #fbbf24; }
+
+.auction-fx {
+  padding: 18px 20px;
+  border-radius: 18px;
+  background: rgba(15, 23, 42, 0.72);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(129, 140, 248, 0.28);
+}
+
+.auction-fx-toggle { display: flex; gap: 8px; margin-bottom: 10px; }
+
+.auction-fx-toggle button {
+  flex: 1;
+  padding: 10px 8px;
+  border-radius: 12px;
+  font-size: 11.5px;
+  font-weight: 800;
+  color: #94a3b8;
+  background: rgba(8, 13, 26, 0.7);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+}
+
+.auction-fx-toggle button.active {
+  color: #e0e7ff;
+  border-color: rgba(129, 140, 248, 0.7);
+  background: linear-gradient(135deg, rgba(99, 102, 241, 0.32), rgba(56, 189, 248, 0.18));
+  box-shadow: 0 0 16px rgba(99, 102, 241, 0.2);
+}
+
+.auction-fx-balances {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+  font-size: 10.5px;
+  color: #94a3b8;
+}
+
+.auction-fx-balances strong { color: #e2e8f0; font-variant-numeric: tabular-nums; }
+
+.auction-fx-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 10px 0 12px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(8, 13, 26, 0.7);
+  border: 1px dashed rgba(148, 163, 184, 0.26);
+  font-size: 10.5px;
+  color: #94a3b8;
+}
+
+.auction-fx-preview strong { color: #e2e8f0; font-variant-numeric: tabular-nums; }
+.auction-fx-preview strong.receive { color: #6ee7b7; font-size: 13px; }
+
+.auction-fx-btn {
+  width: 100%;
+  padding: 13px 16px;
+  border-radius: 14px;
+  font-size: 14.5px;
+  font-weight: 900;
+  color: #0b1220;
+  background: linear-gradient(135deg, #c7d2fe, #818cf8 55%, #6366f1);
+  box-shadow: 0 10px 24px rgba(99, 102, 241, 0.26);
+}
+
+.auction-fx-btn:hover:not(:disabled) { filter: brightness(1.06); }
+.auction-fx-btn:disabled { opacity: 0.6; cursor: wait; }
+
+.auction-fx-history {
+  list-style: none;
+  margin: 12px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.auction-fx-history li {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 6px 9px;
+  border-radius: 9px;
+  background: rgba(8, 13, 26, 0.55);
+  font-size: 10.5px;
+  color: #94a3b8;
+}
+
+.auction-fx-history li strong { color: #cbd5e1; font-variant-numeric: tabular-nums; }
+.auction-fx-history li em { font-style: normal; color: #6366f1; font-weight: 800; }
+.auction-fx-history li small { margin-left: auto; color: #64748b; font-size: 9.5px; }
+
+.loot-rows.krw-equivalent { font-size: 10px; color: #64748b; }
+.loot-rows.krw-equivalent .up { color: #34d399; }
+.loot-rows.krw-equivalent .down { color: #f87171; }
+
+.auction-admin-rounds {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+  font-size: 10.5px;
+  color: #94a3b8;
+}
+
+.auction-admin-rounds button { padding: 7px 11px; font-size: 10.5px; }
+
+.ghost.reset { border-color: rgba(248, 113, 113, 0.45); color: #fca5a5; }
+.ghost.reset:hover:not(:disabled) { background: rgba(248, 113, 113, 0.14); }
+
+@media (max-width: 980px) {
+  .auction-lots { grid-template-columns: 1fr; }
+}

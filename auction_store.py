@@ -4,17 +4,21 @@
 - **모의투자와 섞이지 않는다**: 계좌·보유·체결·랭킹이 모두 `auction_*` 테이블에만 있다.
   `paper_account`(미국·한국 계좌)의 현금·보유주식은 경매 입찰로 절대 바뀌지 않고, 그 반대도 같다.
   로그인(`paper_auth` 닉네임 + 4자리 PIN)과 FCM 기기 토큰만 모의투자와 공유한다.
-- **경매 계좌의 시드는 100만 원 고정**: 유저별 `auction_accounts` 행 하나에 현금을 둔다.
-  입찰할 때 그 금액이 **예치(차감)** 되고, 더 높은 입찰이 들어오면 직전 최고가 입찰자의
-  예치금이 **즉시 반환**된다. 낙찰되면 예치금이 그대로 매입 대금이 된다(추가 차감 없음).
+- **경매 계좌는 원화·달러 지갑 두 개**: `cash_krw`(시드 100만 원)와 `cash_usd`(시작 $0)를 따로 둔다.
+  국장 출품작은 원화 지갑으로, 미장 출품작은 달러 지갑으로 입찰·정산한다. 유저가 원할 때
+  `auction_exchanges`에 이력을 남기며 두 지갑 사이를 환전한다(`auction.exchange`).
 - **입찰 경합은 트랜잭션 하나로 처리한다**: 라운드 행을 잠그고(`SELECT … FOR UPDATE`, Postgres)
   현재 최고가·입찰자·가용 현금을 같은 트랜잭션에서 읽어 검증한 뒤 예치·반환·기록을 함께 커밋한다.
   프로세스 안에서는 `paper_store._WRITE_LOCK`(연결 직렬화)까지 겹쳐 두 번 차감되는 일이 없다.
 - **저장 백엔드는 모의투자와 같은 규칙**: `DATABASE_URL`(PostgreSQL/Neon)이 있으면 그쪽에,
   없으면 SQLite(`HISTORY_DB_PATH`, 기본 `data/recommendations.db`)에 쓴다. 연결·SQL 방언 변환·
   스키마 헬퍼는 `paper_store`를 그대로 재사용한다.
-- **금액은 원 단위**: 현금·입찰가·평가액은 float 원이고, 화면 표시는 정수 원으로 반올림한다.
-  수량(주)은 정수다.
+- **금액 단위**: 각 라운드의 `start_price_krw`·`top_price_krw`·`winning_bid_krw`와 입찰의
+  `amount_krw`는 **그 라운드 통화(`currency`) 단위**의 금액이다(국장 KRW, 미장 USD). 컬럼 이름은
+  v2.20 스키마를 그대로 쓰되, 새 코드는 `currency`를 함께 읽어 표시를 나눈다. 보유의
+  `avg_price_krw`·`cost_krw`도 그 종목 통화 단위다(원화 환산은 화면에서 현재 환율로 계산).
+
+v2.21(2026-12-02) — 하루 3품목(국장·미장 혼합 완전 랜덤) · 원화↔달러 환전 · 통화별 예치·반환.
 """
 
 from __future__ import annotations
@@ -39,16 +43,28 @@ TABLE_BIDS = "auction_bids"
 TABLE_POSITIONS = "auction_positions"
 TABLE_TRADES = "auction_trades"
 TABLE_SETTINGS = "auction_settings"
+TABLE_EXCHANGES = "auction_exchanges"
 
-# 경매 계좌 시드머니 — 모든 유저가 같은 조건으로 겨루도록 100만 원 고정.
+# 경매 계좌 시드머니 — 모든 유저가 같은 조건으로 겨루도록 100만 원 고정. 달러 지갑은 $0에서 시작.
 DEFAULT_SEED_KRW = 1_000_000.0
-# 최소 호가 단위(입찰 증가분)와 첫 입찰가 규칙.
+DEFAULT_SEED_USD = 0.0
+# 최소 호가 단위(입찰 증가분) — 국장 1,000원, 미장 $1.
 MIN_BID_STEP_KRW = 1_000.0
+MIN_BID_STEP_USD = 1.0
+# 하루에 동시에 여는 출품작 수.
+DAILY_SLOTS = 3
 # 기본 경매 시간(KST) — 매일 09:00 오픈 ~ 18:00 마감.
 DEFAULT_OPEN_TIME = "09:00"
 DEFAULT_CLOSE_TIME = "18:00"
 SETTING_OPEN_TIME = "open_time"
 SETTING_CLOSE_TIME = "close_time"
+
+MARKET_KR = "KR"
+MARKET_US = "US"
+CURRENCY_KRW = "KRW"
+CURRENCY_USD = "USD"
+MARKET_CURRENCY = {MARKET_KR: CURRENCY_KRW, MARKET_US: CURRENCY_USD}
+MARKET_FLAGS = {MARKET_KR: "🇰🇷", MARKET_US: "🇺🇸"}
 
 ROUND_OPEN = "open"
 ROUND_CLOSED = "closed"
@@ -60,11 +76,15 @@ BID_OUTBID = "outbid"
 BID_WON = "won"
 BID_LOST = "lost"
 
+EXCHANGE_KRW_TO_USD = "KRW_TO_USD"
+EXCHANGE_USD_TO_KRW = "USD_TO_KRW"
+
 _SQLITE_SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS {TABLE_ACCOUNTS} (
     user_id          INTEGER PRIMARY KEY,
     initial_cash_krw REAL    NOT NULL,
     cash_krw         REAL    NOT NULL,
+    cash_usd         REAL    NOT NULL DEFAULT 0,
     created_at       TEXT,
     updated_at       TEXT
 );
@@ -88,7 +108,10 @@ CREATE TABLE IF NOT EXISTS {TABLE_ROUNDS} (
     winning_bid_krw  REAL,
     close_reason     TEXT    NOT NULL DEFAULT '',
     created_by       TEXT    NOT NULL DEFAULT 'schedule',
-    created_at       TEXT
+    created_at       TEXT,
+    market           TEXT    NOT NULL DEFAULT 'KR',
+    currency         TEXT    NOT NULL DEFAULT 'KRW',
+    slot_index       INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS {TABLE_BIDS} (
@@ -111,6 +134,8 @@ CREATE TABLE IF NOT EXISTS {TABLE_POSITIONS} (
     cost_krw      REAL    NOT NULL,
     opened_at     TEXT,
     updated_at    TEXT,
+    market        TEXT    NOT NULL DEFAULT 'KR',
+    currency      TEXT    NOT NULL DEFAULT 'KRW',
     UNIQUE(user_id, ticker)
 );
 
@@ -128,7 +153,22 @@ CREATE TABLE IF NOT EXISTS {TABLE_TRADES} (
     tax_krw          REAL    NOT NULL DEFAULT 0,
     realized_pnl_krw REAL,
     note             TEXT    NOT NULL DEFAULT '',
-    created_at       TEXT
+    created_at       TEXT,
+    currency         TEXT    NOT NULL DEFAULT 'KRW',
+    fx_rate          REAL
+);
+
+CREATE TABLE IF NOT EXISTS {TABLE_EXCHANGES} (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id     INTEGER NOT NULL,
+    direction   TEXT    NOT NULL,
+    amount_from REAL    NOT NULL,
+    amount_to   REAL    NOT NULL,
+    rate        REAL    NOT NULL,
+    fee         REAL    NOT NULL DEFAULT 0,
+    from_currency TEXT  NOT NULL DEFAULT 'KRW',
+    to_currency   TEXT  NOT NULL DEFAULT 'USD',
+    created_at  TEXT
 );
 
 CREATE TABLE IF NOT EXISTS {TABLE_SETTINGS} (
@@ -143,6 +183,7 @@ CREATE TABLE IF NOT EXISTS {TABLE_ACCOUNTS} (
     user_id          INTEGER PRIMARY KEY,
     initial_cash_krw DOUBLE PRECISION NOT NULL,
     cash_krw         DOUBLE PRECISION NOT NULL,
+    cash_usd         DOUBLE PRECISION NOT NULL DEFAULT 0,
     created_at       TEXT,
     updated_at       TEXT
 );
@@ -166,7 +207,10 @@ CREATE TABLE IF NOT EXISTS {TABLE_ROUNDS} (
     winning_bid_krw  DOUBLE PRECISION,
     close_reason     TEXT    NOT NULL DEFAULT '',
     created_by       TEXT    NOT NULL DEFAULT 'schedule',
-    created_at       TEXT
+    created_at       TEXT,
+    market           TEXT    NOT NULL DEFAULT 'KR',
+    currency         TEXT    NOT NULL DEFAULT 'KRW',
+    slot_index       INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS {TABLE_BIDS} (
@@ -189,6 +233,8 @@ CREATE TABLE IF NOT EXISTS {TABLE_POSITIONS} (
     cost_krw      DOUBLE PRECISION NOT NULL,
     opened_at     TEXT,
     updated_at    TEXT,
+    market        TEXT    NOT NULL DEFAULT 'KR',
+    currency      TEXT    NOT NULL DEFAULT 'KRW',
     UNIQUE(user_id, ticker)
 );
 
@@ -206,7 +252,22 @@ CREATE TABLE IF NOT EXISTS {TABLE_TRADES} (
     tax_krw          DOUBLE PRECISION NOT NULL DEFAULT 0,
     realized_pnl_krw DOUBLE PRECISION,
     note             TEXT    NOT NULL DEFAULT '',
-    created_at       TEXT
+    created_at       TEXT,
+    currency         TEXT    NOT NULL DEFAULT 'KRW',
+    fx_rate          REAL
+);
+
+CREATE TABLE IF NOT EXISTS {TABLE_EXCHANGES} (
+    id          SERIAL PRIMARY KEY,
+    user_id     INTEGER NOT NULL,
+    direction   TEXT    NOT NULL,
+    amount_from DOUBLE PRECISION NOT NULL,
+    amount_to   DOUBLE PRECISION NOT NULL,
+    rate        DOUBLE PRECISION NOT NULL,
+    fee         DOUBLE PRECISION NOT NULL DEFAULT 0,
+    from_currency TEXT  NOT NULL DEFAULT 'KRW',
+    to_currency   TEXT  NOT NULL DEFAULT 'USD',
+    created_at  TEXT
 );
 
 CREATE TABLE IF NOT EXISTS {TABLE_SETTINGS} (
@@ -216,8 +277,46 @@ CREATE TABLE IF NOT EXISTS {TABLE_SETTINGS} (
 );
 """
 
+# v2.20 DB에는 없는 새 컬럼 — 기존 테이블에 안전하게 덧붙인다(ALTER TABLE ADD COLUMN).
+_ADDED_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
+    TABLE_ACCOUNTS: (("cash_usd", "REAL NOT NULL DEFAULT 0"),),
+    TABLE_ROUNDS: (("market", "TEXT NOT NULL DEFAULT 'KR'"),
+                   ("currency", "TEXT NOT NULL DEFAULT 'KRW'"),
+                   ("slot_index", "INTEGER")),
+    TABLE_POSITIONS: (("market", "TEXT NOT NULL DEFAULT 'KR'"),
+                      ("currency", "TEXT NOT NULL DEFAULT 'KRW'")),
+    TABLE_TRADES: (("currency", "TEXT NOT NULL DEFAULT 'KRW'"),
+                   ("fx_rate", "REAL")),
+}
+
 _READY: set[str] = set()
 _READY_LOCK = threading.Lock()
+
+
+def _existing_columns(conn, backend: str, table: str) -> set[str]:
+    """테이블의 현재 컬럼 이름 — SQLite는 PRAGMA, Postgres는 information_schema."""
+    if backend == "postgres":
+        rows = _rows(conn.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_name = %s",
+            (table,)))
+        return {str(row.get("column_name") or "") for row in rows}
+    return set(paper_store._sqlite_columns(conn, table))
+
+
+def _ensure_columns(conn, backend: str) -> None:
+    """기존(v2.20) 테이블에 v2.21 컬럼을 덧붙인다. 이미 있으면 건너뛴다."""
+    for table, columns in _ADDED_COLUMNS.items():
+        try:
+            present = _existing_columns(conn, backend, table)
+        except Exception as exc:  # 테이블이 아직 없으면 위 CREATE가 만들었으므로 문제 없다
+            logger.warning("경매 %s 컬럼 확인 실패: %s: %s", table,
+                           type(exc).__name__, str(exc)[:120])
+            continue
+        for name, ddl in columns:
+            if name in present:
+                continue
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+            logger.info("경매 DB 마이그레이션: %s.%s 추가", table, name)
 
 
 def _ensure_schema(conn, backend: str, key: str) -> None:
@@ -230,12 +329,15 @@ def _ensure_schema(conn, backend: str, key: str) -> None:
         schema = _PG_SCHEMA if backend == "postgres" else _SQLITE_SCHEMA
         for statement in paper_store._split_statements(schema):
             conn.execute(statement)
+        _ensure_columns(conn, backend)
         conn.execute(f"CREATE INDEX IF NOT EXISTS auction_bids_round_idx"
                      f" ON {TABLE_BIDS} (round_id, id)")
         conn.execute(f"CREATE INDEX IF NOT EXISTS auction_rounds_date_idx"
                      f" ON {TABLE_ROUNDS} (trade_date, id)")
         conn.execute(f"CREATE INDEX IF NOT EXISTS auction_trades_user_idx"
                      f" ON {TABLE_TRADES} (user_id, id)")
+        conn.execute(f"CREATE INDEX IF NOT EXISTS auction_exchanges_user_idx"
+                     f" ON {TABLE_EXCHANGES} (user_id, id)")
         conn.commit()
         _READY.add(key)
 
@@ -275,7 +377,6 @@ def init_store(db_path: str | None = None) -> dict:
 
 
 # --- 설정 ---------------------------------------------------------------------
-
 
 def get_setting(key: str, db_path: str | None = None) -> str:
     with _connection(db_path) as (conn, backend):
@@ -320,12 +421,12 @@ def save_settings(open_time: str | None = None, close_time: str | None = None,
 
 # --- 계좌 ---------------------------------------------------------------------
 
-
 def _normalize_account(row: dict) -> dict:
     out = dict(row or {})
     out["user_id"] = int(out.get("user_id") or 0)
     out["initial_cash_krw"] = float(out.get("initial_cash_krw") or DEFAULT_SEED_KRW)
     out["cash_krw"] = float(out.get("cash_krw") or 0.0)
+    out["cash_usd"] = float(out.get("cash_usd") or 0.0)
     return out
 
 
@@ -337,7 +438,7 @@ def _read_account(conn, backend: str, user_id: int) -> dict | None:
 
 def ensure_account(conn, backend: str, user_id: int,
                    seed_krw: float | None = None) -> dict:
-    """유저의 경매 계좌 행을 확보한다(없으면 100만 원으로 만든다) — 트랜잭션 안에서 부른다."""
+    """유저의 경매 계좌 행을 확보한다(없으면 100만 원 · $0으로 만든다) — 트랜잭션 안에서 부른다."""
     uid = int(user_id)
     existing = _read_account(conn, backend, uid)
     if existing:
@@ -345,12 +446,12 @@ def ensure_account(conn, backend: str, user_id: int,
     seed = float(DEFAULT_SEED_KRW if seed_krw is None else seed_krw)
     stamp = _now()
     conn.execute(_sql(
-        f"INSERT INTO {TABLE_ACCOUNTS} (user_id, initial_cash_krw, cash_krw, created_at, updated_at)"
-        " VALUES (?, ?, ?, ?, ?) ON CONFLICT (user_id) DO NOTHING", backend),
-        (uid, seed, seed, stamp, stamp))
+        f"INSERT INTO {TABLE_ACCOUNTS} (user_id, initial_cash_krw, cash_krw, cash_usd,"
+        " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (user_id) DO NOTHING",
+        backend), (uid, seed, seed, DEFAULT_SEED_USD, stamp, stamp))
     return _read_account(conn, backend, uid) or {
         "user_id": uid, "initial_cash_krw": seed, "cash_krw": seed,
-        "created_at": stamp, "updated_at": stamp}
+        "cash_usd": DEFAULT_SEED_USD, "created_at": stamp, "updated_at": stamp}
 
 
 def get_account(user_id: int, db_path: str | None = None) -> dict:
@@ -365,19 +466,40 @@ def get_account(user_id: int, db_path: str | None = None) -> dict:
     return account
 
 
+def cash_column(currency: str | None) -> str:
+    """통화 → 계좌의 현금 컬럼 이름."""
+    return "cash_usd" if str(currency or "").strip().upper() == CURRENCY_USD else "cash_krw"
+
+
 def set_cash(conn, backend: str, user_id: int, cash_krw: float) -> None:
-    """트랜잭션 안에서 현금을 덮어쓴다(0원 미만은 막는다)."""
+    """트랜잭션 안에서 원화 지갑을 덮어쓴다(0원 미만은 막는다)."""
     value = max(0.0, round(float(cash_krw), 2))
     conn.execute(_sql(
         f"UPDATE {TABLE_ACCOUNTS} SET cash_krw = ?, updated_at = ? WHERE user_id = ?", backend),
         (value, _now(), int(user_id)))
 
 
+def set_cash_usd(conn, backend: str, user_id: int, cash_usd: float) -> None:
+    """트랜잭션 안에서 달러 지갑을 덮어쓴다($0 미만은 막는다)."""
+    value = max(0.0, round(float(cash_usd), 2))
+    conn.execute(_sql(
+        f"UPDATE {TABLE_ACCOUNTS} SET cash_usd = ?, updated_at = ? WHERE user_id = ?", backend),
+        (value, _now(), int(user_id)))
+
+
+def set_wallet(conn, backend: str, user_id: int, currency: str, value: float) -> None:
+    """통화에 맞는 지갑을 덮어쓴다."""
+    if str(currency or "").strip().upper() == CURRENCY_USD:
+        set_cash_usd(conn, backend, user_id, value)
+    else:
+        set_cash(conn, backend, user_id, value)
+
+
 def all_accounts(db_path: str | None = None) -> list[dict]:
     """모든 경매 계좌 + 닉네임(관리자 여부) — 랭킹용. `paper_users`와 LEFT JOIN."""
     with _connection(db_path) as (conn, backend):
         rows = _rows(conn.execute(_sql(
-            f"SELECT a.user_id, a.initial_cash_krw, a.cash_krw,"
+            f"SELECT a.user_id, a.initial_cash_krw, a.cash_krw, a.cash_usd,"
             f" u.nickname AS nickname, u.is_admin AS is_admin"
             f" FROM {TABLE_ACCOUNTS} a LEFT JOIN {paper_store.TABLE_USERS} u"
             " ON u.id = a.user_id ORDER BY a.user_id", backend)))
@@ -392,7 +514,6 @@ def all_accounts(db_path: str | None = None) -> list[dict]:
 
 # --- 라운드 -------------------------------------------------------------------
 
-
 def _normalize_round(row: dict) -> dict:
     out = dict(row or {})
     out["id"] = int(out.get("id") or 0)
@@ -405,6 +526,9 @@ def _normalize_round(row: dict) -> dict:
     out["winning_bid_krw"] = (float(out["winning_bid_krw"])
                               if out.get("winning_bid_krw") is not None else None)
     out["status"] = str(out.get("status") or ROUND_OPEN)
+    out["market"] = str(out.get("market") or MARKET_KR).upper()
+    out["currency"] = str(out.get("currency") or MARKET_CURRENCY.get(out["market"], CURRENCY_KRW)).upper()
+    out["slot_index"] = int(out["slot_index"]) if out.get("slot_index") else None
     return out
 
 
@@ -441,23 +565,42 @@ def open_rounds(db_path: str | None = None) -> list[dict]:
 
 
 def rounds_on(date_str: str, db_path: str | None = None) -> list[dict]:
+    """그날 연 라운드 전체(마감 포함) — 슬롯 순서(1~3)로 돌려준다."""
     with _connection(db_path) as (conn, backend):
         rows = _rows(conn.execute(_sql(
-            f"SELECT * FROM {TABLE_ROUNDS} WHERE trade_date = ? ORDER BY id", backend),
+            f"SELECT * FROM {TABLE_ROUNDS} WHERE trade_date = ?"
+            " ORDER BY COALESCE(slot_index, 99), id", backend),
             (str(date_str),)))
     return [_normalize_round(row) for row in rows]
 
 
+def previous_rounds(date_str: str, db_path: str | None = None) -> list[dict]:
+    """그날보다 앞선 가장 최근 거래일의 라운드 — '전날 출품 종목 제외'에 쓴다."""
+    with _connection(db_path) as (conn, backend):
+        row = _row(conn.execute(_sql(
+            f"SELECT trade_date FROM {TABLE_ROUNDS} WHERE trade_date < ?"
+            " ORDER BY trade_date DESC LIMIT 1", backend), (str(date_str),)))
+        if not row:
+            return []
+        rows = _rows(conn.execute(_sql(
+            f"SELECT * FROM {TABLE_ROUNDS} WHERE trade_date = ? ORDER BY id", backend),
+            (str(row.get("trade_date") or ""),)))
+    return [_normalize_round(item) for item in rows]
+
+
 def insert_round(conn, backend: str, *, trade_date: str, ticker: str, name: str,
                  shares: int, start_price_krw: float, opened_at: str, ends_at: str,
-                 created_by: str) -> dict:
+                 created_by: str, market: str = MARKET_KR,
+                 currency: str = CURRENCY_KRW, slot_index: int | None = None) -> dict:
     """새 라운드 1건(경매 오픈) — 트랜잭션 안에서 부른다."""
     conn.execute(_sql(
         f"INSERT INTO {TABLE_ROUNDS} (trade_date, ticker, name, shares, start_price_krw,"
-        " status, result, opened_at, ends_at, created_by, created_at)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", backend),
+        " status, result, opened_at, ends_at, created_by, created_at, market, currency,"
+        " slot_index) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", backend),
         (trade_date, ticker, name, int(shares), float(start_price_krw), ROUND_OPEN, "",
-         opened_at, ends_at, created_by, _now()))
+         opened_at, ends_at, created_by, _now(),
+         str(market or MARKET_KR).upper(), str(currency or CURRENCY_KRW).upper(),
+         int(slot_index) if slot_index else None))
     row = _row(conn.execute(_sql(
         f"SELECT * FROM {TABLE_ROUNDS} WHERE trade_date = ? ORDER BY id DESC LIMIT 1", backend),
         (trade_date,)))
@@ -475,7 +618,6 @@ def update_round(conn, backend: str, round_id: int, fields: dict) -> None:
 
 
 # --- 입찰 ---------------------------------------------------------------------
-
 
 def insert_bid(conn, backend: str, round_id: int, user_id: int, nickname: str,
                amount_krw: float) -> dict:
@@ -548,13 +690,15 @@ def round_bid_stats(conn, backend: str, round_id: int) -> dict:
 
 # --- 보유 주식 ----------------------------------------------------------------
 
-
 def _normalize_position(row: dict) -> dict:
     out = dict(row or {})
     out["user_id"] = int(out.get("user_id") or 0)
     out["shares"] = int(out.get("shares") or 0)
     out["avg_price_krw"] = float(out.get("avg_price_krw") or 0.0)
     out["cost_krw"] = float(out.get("cost_krw") or 0.0)
+    out["market"] = str(out.get("market") or MARKET_KR).upper()
+    out["currency"] = str(out.get("currency")
+                          or MARKET_CURRENCY.get(out["market"], CURRENCY_KRW)).upper()
     return out
 
 
@@ -581,12 +725,18 @@ def get_position(conn, backend: str, user_id: int, ticker: str) -> dict | None:
 
 
 def add_position(conn, backend: str, user_id: int, ticker: str, name: str,
-                 shares: int, cost_krw: float) -> dict:
-    """낙찰분을 보유 목록에 더한다(이미 있으면 수량·원가를 합치고 평단가를 다시 계산)."""
+                 shares: int, cost_krw: float, market: str = MARKET_KR,
+                 currency: str = CURRENCY_KRW) -> dict:
+    """낙찰분을 보유 목록에 더한다(이미 있으면 수량·원가를 합치고 평단가를 다시 계산).
+
+    `cost_krw`는 그 종목 통화(국장 원, 미장 달러) 단위의 매입 금액이다.
+    """
     uid = int(user_id)
     sym = str(ticker).upper()
     shares = int(shares)
     cost_krw = float(cost_krw)
+    market = str(market or MARKET_KR).upper()
+    currency = str(currency or MARKET_CURRENCY.get(market, CURRENCY_KRW)).upper()
     if shares <= 0 or cost_krw <= 0:
         raise ValueError("invalid_position")
     existing = get_position(conn, backend, uid, sym)
@@ -597,13 +747,18 @@ def add_position(conn, backend: str, user_id: int, ticker: str, name: str,
         avg = total_cost / total_shares if total_shares else 0.0
         conn.execute(_sql(
             f"UPDATE {TABLE_POSITIONS} SET shares = ?, avg_price_krw = ?, cost_krw = ?,"
-            " name = ?, updated_at = ? WHERE user_id = ? AND ticker = ?", backend),
-            (total_shares, avg, total_cost, name or existing.get("name") or "", stamp, uid, sym))
+            " name = ?, market = ?, currency = ?, updated_at = ?"
+            " WHERE user_id = ? AND ticker = ?", backend),
+            (total_shares, avg, total_cost, name or existing.get("name") or "",
+             market or existing.get("market") or MARKET_KR,
+             currency or existing.get("currency") or CURRENCY_KRW, stamp, uid, sym))
     else:
         conn.execute(_sql(
             f"INSERT INTO {TABLE_POSITIONS} (user_id, ticker, name, shares, avg_price_krw,"
-            " cost_krw, opened_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", backend),
-            (uid, sym, name or "", shares, cost_krw / shares, cost_krw, stamp, stamp))
+            " cost_krw, opened_at, updated_at, market, currency)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", backend),
+            (uid, sym, name or "", shares, cost_krw / shares, cost_krw, stamp, stamp,
+             market, currency))
     return get_position(conn, backend, uid, sym) or {}
 
 
@@ -631,7 +786,6 @@ def reduce_position(conn, backend: str, user_id: int, ticker: str,
 
 # --- 체결(거래 내역) ----------------------------------------------------------
 
-
 def _normalize_trade(row: dict) -> dict:
     out = dict(row or {})
     out["user_id"] = int(out.get("user_id") or 0)
@@ -643,20 +797,24 @@ def _normalize_trade(row: dict) -> dict:
     out["tax_krw"] = float(out.get("tax_krw") or 0.0)
     out["realized_pnl_krw"] = (float(out["realized_pnl_krw"])
                                if out.get("realized_pnl_krw") is not None else None)
+    out["currency"] = str(out.get("currency") or CURRENCY_KRW).upper()
+    out["fx_rate"] = float(out["fx_rate"]) if out.get("fx_rate") else None
     return out
 
 
 def insert_trade(conn, backend: str, *, user_id: int, round_id: int | None, ticker: str,
                  name: str, side: str, shares: int, price_krw: float, amount_krw: float,
                  fee_krw: float = 0.0, tax_krw: float = 0.0,
-                 realized_pnl_krw: float | None = None, note: str = "") -> dict:
+                 realized_pnl_krw: float | None = None, note: str = "",
+                 currency: str = CURRENCY_KRW, fx_rate: float | None = None) -> dict:
     conn.execute(_sql(
         f"INSERT INTO {TABLE_TRADES} (user_id, round_id, ticker, name, side, shares, price_krw,"
-        " amount_krw, fee_krw, tax_krw, realized_pnl_krw, note, created_at)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", backend),
+        " amount_krw, fee_krw, tax_krw, realized_pnl_krw, note, created_at, currency, fx_rate)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", backend),
         (int(user_id), round_id, str(ticker).upper(), name or "", side, int(shares),
          float(price_krw), float(amount_krw), float(fee_krw), float(tax_krw),
-         realized_pnl_krw, note or "", _now()))
+         realized_pnl_krw, note or "", _now(),
+         str(currency or CURRENCY_KRW).upper(), fx_rate))
     row = _row(conn.execute(_sql(
         f"SELECT * FROM {TABLE_TRADES} WHERE user_id = ? ORDER BY id DESC LIMIT 1", backend),
         (int(user_id),)))
@@ -671,10 +829,51 @@ def list_trades(user_id: int, limit: int = 30, db_path: str | None = None) -> li
     return [_normalize_trade(row) for row in rows]
 
 
-def reset_user(user_id: int, db_path: str | None = None) -> dict:
-    """(관리자용) 한 유저의 경매 기록을 지우고 100만 원으로 다시 시작한다.
+# --- 환전 이력 -----------------------------------------------------------------
 
-    보유·체결·입찰을 지운다. 진행 중인 라운드에서 그 유저가 최고가 입찰자였다면
+def _normalize_exchange(row: dict) -> dict:
+    out = dict(row or {})
+    out["id"] = int(out.get("id") or 0)
+    out["user_id"] = int(out.get("user_id") or 0)
+    out["amount_from"] = float(out.get("amount_from") or 0.0)
+    out["amount_to"] = float(out.get("amount_to") or 0.0)
+    out["rate"] = float(out.get("rate") or 0.0)
+    out["fee"] = float(out.get("fee") or 0.0)
+    out["direction"] = str(out.get("direction") or "")
+    out["from_currency"] = str(out.get("from_currency") or CURRENCY_KRW).upper()
+    out["to_currency"] = str(out.get("to_currency") or CURRENCY_USD).upper()
+    return out
+
+
+def insert_exchange(conn, backend: str, *, user_id: int, direction: str,
+                    amount_from: float, amount_to: float, rate: float, fee: float,
+                    from_currency: str, to_currency: str) -> dict:
+    conn.execute(_sql(
+        f"INSERT INTO {TABLE_EXCHANGES} (user_id, direction, amount_from, amount_to, rate,"
+        " fee, from_currency, to_currency, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", backend),
+        (int(user_id), direction, float(amount_from), float(amount_to), float(rate),
+         float(fee), str(from_currency).upper(), str(to_currency).upper(), _now()))
+    row = _row(conn.execute(_sql(
+        f"SELECT * FROM {TABLE_EXCHANGES} WHERE user_id = ? ORDER BY id DESC LIMIT 1", backend),
+        (int(user_id),)))
+    return _normalize_exchange(row or {})
+
+
+def list_exchanges(user_id: int, limit: int = 20, db_path: str | None = None) -> list[dict]:
+    with _connection(db_path) as (conn, backend):
+        rows = _rows(conn.execute(_sql(
+            f"SELECT * FROM {TABLE_EXCHANGES} WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+            backend), (int(user_id), int(limit))))
+    return [_normalize_exchange(row) for row in rows]
+
+
+# --- 초기화 -------------------------------------------------------------------
+
+def reset_user(user_id: int, db_path: str | None = None) -> dict:
+    """(관리자용) 한 유저의 경매 기록을 지우고 100만 원 · $0으로 다시 시작한다.
+
+    보유·체결·입찰·환전을 지운다. 진행 중인 라운드에서 그 유저가 최고가 입찰자였다면
     라운드의 최고가도 비운다(예치금은 계좌를 새로 만들면서 사라진다).
     """
     uid = int(user_id)
@@ -682,12 +881,13 @@ def reset_user(user_id: int, db_path: str | None = None) -> dict:
         conn.execute(_sql(f"DELETE FROM {TABLE_POSITIONS} WHERE user_id = ?", backend), (uid,))
         conn.execute(_sql(f"DELETE FROM {TABLE_TRADES} WHERE user_id = ?", backend), (uid,))
         conn.execute(_sql(f"DELETE FROM {TABLE_BIDS} WHERE user_id = ?", backend), (uid,))
+        conn.execute(_sql(f"DELETE FROM {TABLE_EXCHANGES} WHERE user_id = ?", backend), (uid,))
         conn.execute(_sql(f"DELETE FROM {TABLE_ACCOUNTS} WHERE user_id = ?", backend), (uid,))
         stamp = _now()
         conn.execute(_sql(
-            f"INSERT INTO {TABLE_ACCOUNTS} (user_id, initial_cash_krw, cash_krw, created_at,"
-            " updated_at) VALUES (?, ?, ?, ?, ?)", backend),
-            (uid, DEFAULT_SEED_KRW, DEFAULT_SEED_KRW, stamp, stamp))
+            f"INSERT INTO {TABLE_ACCOUNTS} (user_id, initial_cash_krw, cash_krw, cash_usd,"
+            " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)", backend),
+            (uid, DEFAULT_SEED_KRW, DEFAULT_SEED_KRW, DEFAULT_SEED_USD, stamp, stamp))
         conn.execute(_sql(
             f"UPDATE {TABLE_ROUNDS} SET top_price_krw = NULL, top_user_id = NULL,"
             " top_nickname = '' WHERE status = ? AND top_user_id = ?", backend),
@@ -706,6 +906,7 @@ def delete_user(user_id: int, db_path: str | None = None) -> dict:
         conn.execute(_sql(f"DELETE FROM {TABLE_BIDS} WHERE user_id = ?", backend), (uid,))
         conn.execute(_sql(f"DELETE FROM {TABLE_TRADES} WHERE user_id = ?", backend), (uid,))
         conn.execute(_sql(f"DELETE FROM {TABLE_POSITIONS} WHERE user_id = ?", backend), (uid,))
+        conn.execute(_sql(f"DELETE FROM {TABLE_EXCHANGES} WHERE user_id = ?", backend), (uid,))
         conn.execute(_sql(f"DELETE FROM {TABLE_ACCOUNTS} WHERE user_id = ?", backend), (uid,))
         conn.execute(_sql(
             f"UPDATE {TABLE_ROUNDS} SET top_price_krw = NULL, top_user_id = NULL,"
@@ -717,14 +918,43 @@ def delete_user(user_id: int, db_path: str | None = None) -> dict:
 def reset_all(db_path: str | None = None) -> dict:
     """(테스트용) 경매 테이블을 모두 비운다 — 모의투자 데이터는 건드리지 않는다."""
     with _connection(db_path, write=True) as (conn, backend):
-        for table in (TABLE_BIDS, TABLE_TRADES, TABLE_POSITIONS, TABLE_ROUNDS, TABLE_ACCOUNTS):
+        for table in (TABLE_BIDS, TABLE_TRADES, TABLE_POSITIONS, TABLE_EXCHANGES,
+                      TABLE_ROUNDS, TABLE_ACCOUNTS):
             conn.execute(f"DELETE FROM {table}")
     return {"ok": True}
 
 
+def reset_game(db_path: str | None = None) -> dict:
+    """(관리자) **경매 게임 데이터만** 처음 상태로 되돌린다.
+
+    - 모든 유저의 경매 계좌를 시드(원화 100만 원 · 달러 $0)로 되돌린다.
+    - 라운드·입찰·보유·체결·환전 이력을 지운다.
+    - `auction_settings`(오픈·마감 시각)는 그대로 둔다.
+    - 모의투자 계좌(`paper_*`)·유저 계정·성적표는 절대 건드리지 않는다.
+    """
+    deleted: dict[str, int] = {}
+    with _connection(db_path, write=True) as (conn, backend):
+        for table in (TABLE_BIDS, TABLE_TRADES, TABLE_POSITIONS, TABLE_EXCHANGES,
+                      TABLE_ROUNDS):
+            row = _row(conn.execute(f"SELECT COUNT(*) AS n FROM {table}"))
+            deleted[table] = int((row or {}).get("n") or 0)
+            conn.execute(f"DELETE FROM {table}")
+        account_row = _row(conn.execute(f"SELECT COUNT(*) AS n FROM {TABLE_ACCOUNTS}"))
+        accounts = int((account_row or {}).get("n") or 0)
+        stamp = _now()
+        conn.execute(_sql(
+            f"UPDATE {TABLE_ACCOUNTS} SET initial_cash_krw = ?, cash_krw = ?, cash_usd = ?,"
+            " updated_at = ?", backend), (DEFAULT_SEED_KRW, DEFAULT_SEED_KRW,
+                                         DEFAULT_SEED_USD, stamp))
+    logger.info("경매 게임 전체 초기화: 계좌 %d개 시드 복원, 삭제 %s", accounts, deleted)
+    return {"ok": True, "accounts": accounts, "deleted": deleted,
+            "seed_krw": DEFAULT_SEED_KRW, "seed_usd": DEFAULT_SEED_USD,
+            "settings": settings(db_path)}
+
+
 def snapshot(user_id: int, db_path: str | None = None) -> dict:
-    """경매 화면이 한 번에 쓰는 읽기 묶음 — **연결 한 번**으로 계좌·보유·체결·라운드·입찰·
-    설정·랭킹 원본(모든 계좌·보유)을 읽는다.
+    """경매 화면이 한 번에 쓰는 읽기 묶음 — **연결 한 번**으로 계좌·보유·체결·라운드(오늘 3개)·
+    입찰·설정·랭킹 원본(모든 계좌·보유)·환전 이력을 읽는다.
 
     원격 PostgreSQL(Neon)에서는 연결 하나가 1~2초라, 화면 하나에 연결을 열 개 열면 10초가
     넘게 걸렸다. 상태 조회는 이 함수 하나로 끝내고, 시세 계산·순위는 호출부(`auction.state`)가 한다.
@@ -737,21 +967,28 @@ def snapshot(user_id: int, db_path: str | None = None) -> dict:
         trades = [_normalize_trade(row) for row in _rows(conn.execute(_sql(
             f"SELECT * FROM {TABLE_TRADES} WHERE user_id = ? ORDER BY id DESC LIMIT ?", backend),
             (uid, 24)))]
-        row = _row(conn.execute(_sql(
-            f"SELECT * FROM {TABLE_ROUNDS} ORDER BY id DESC LIMIT 1", backend)))
-        round_row = _normalize_round(row) if row else None
-        bids: list[dict] = []
-        stats: dict = {}
-        if round_row:
-            bids = [_normalize_bid(item) for item in _rows(conn.execute(_sql(
-                f"SELECT * FROM {TABLE_BIDS} WHERE round_id = ? ORDER BY id DESC LIMIT ?", backend),
-                (round_row["id"], 12)))]
-            stats = round_bid_stats(conn, backend, round_row["id"])
+        exchanges = [_normalize_exchange(row) for row in _rows(conn.execute(_sql(
+            f"SELECT * FROM {TABLE_EXCHANGES} WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+            backend), (uid, 10)))]
+        date_row = _row(conn.execute(_sql(
+            f"SELECT MAX(trade_date) AS d FROM {TABLE_ROUNDS}", backend)))
+        trade_date = str((date_row or {}).get("d") or "")
+        rounds: list[dict] = []
+        if trade_date:
+            for round_row in _rows(conn.execute(_sql(
+                    f"SELECT * FROM {TABLE_ROUNDS} WHERE trade_date = ?"
+                    " ORDER BY COALESCE(slot_index, 99), id", backend), (trade_date,))):
+                item = _normalize_round(round_row)
+                item["bids"] = [_normalize_bid(row) for row in _rows(conn.execute(_sql(
+                    f"SELECT * FROM {TABLE_BIDS} WHERE round_id = ? ORDER BY id DESC LIMIT ?",
+                    backend), (item["id"], 8)))]
+                item["bid_stats"] = round_bid_stats(conn, backend, item["id"])
+                rounds.append(item)
         values: dict[str, str] = {}
         for item in _rows(conn.execute(_sql(f"SELECT key, value FROM {TABLE_SETTINGS}", backend))):
             values[str(item.get("key") or "")] = str(item.get("value") or "")
         account_rows = _rows(conn.execute(_sql(
-            f"SELECT a.user_id, a.initial_cash_krw, a.cash_krw,"
+            f"SELECT a.user_id, a.initial_cash_krw, a.cash_krw, a.cash_usd,"
             f" u.nickname AS nickname, u.is_admin AS is_admin"
             f" FROM {TABLE_ACCOUNTS} a LEFT JOIN {paper_store.TABLE_USERS} u"
             " ON u.id = a.user_id ORDER BY a.user_id", backend)))
@@ -767,9 +1004,9 @@ def snapshot(user_id: int, db_path: str | None = None) -> dict:
         "account": account,
         "positions": positions,
         "trades": trades,
-        "round": round_row,
-        "bids": bids,
-        "bid_stats": stats,
+        "exchanges": exchanges,
+        "trade_date": trade_date,
+        "rounds": rounds,
         "settings": {
             "open_time": values.get(SETTING_OPEN_TIME) or DEFAULT_OPEN_TIME,
             "close_time": values.get(SETTING_CLOSE_TIME) or DEFAULT_CLOSE_TIME,

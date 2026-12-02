@@ -2307,14 +2307,17 @@ def paper_fcm_test(request: Request):
 
 # --- 🔨 경매 게임 -------------------------------------------------------------
 #
-# 모의투자와 **완전히 분리된** 경매 전용 계좌(시드 100만 원)·입찰·보유 주식. 로그인(PIN 세션)만
-# 같이 쓴다. 매일 1종목(코스피 200)을 프로그램이 임의 시작가로 올리고, 공개 경쟁 입찰로 낙찰한다.
-#   GET  /api/auction/state           내 계좌·보유(실제 국장가 평가)·현재 라운드·랭킹·시간표
-#   POST /api/auction/bid             공개 경쟁 입찰(예치·반환은 한 트랜잭션)
-#   POST /api/auction/sell            낙찰 보유 주식 실제 국장 현재가 매도
+# 모의투자와 **완전히 분리된** 경매 전용 계좌(원화 시드 100만 원 + 달러 $0)·입찰·보유 주식.
+# 로그인(PIN 세션)만 같이 쓴다. 하루 3종목(코스피 200 + S&P 500 완전 랜덤)을 프로그램이 임의
+# 시작가로 올리고, 공개 경쟁 입찰로 낙찰한다(국장 원화 · 미장 달러 지갑, 필요하면 환전).
+#   GET  /api/auction/state           내 계좌(원화·달러)·보유(실제가 평가)·오늘 라운드 3개·랭킹·환율
+#   POST /api/auction/bid             공개 경쟁 입찰(통화별 예치·반환은 한 트랜잭션)
+#   POST /api/auction/exchange        경매 계좌 원화 ↔ 달러 즉시 환전(스프레드 0.05%)
+#   POST /api/auction/sell            낙찰 보유 주식 실제 현재가 매도(국장 원화 · 미장 달러)
 #   POST /api/auction/admin/settings  (관리자) 경매 오픈·마감 시각 저장
-#   POST /api/auction/admin/open      (관리자) 지금 새 경매 열기
-#   POST /api/auction/admin/close     (관리자) 현재 경매 즉시 마감·낙찰 처리
+#   POST /api/auction/admin/open      (관리자) 지금 경매 3개 채우기
+#   POST /api/auction/admin/close     (관리자) 진행 중 경매 즉시 마감(개별 또는 전체)
+#   POST /api/auction/admin/reset     (관리자) 경매 게임 전체 초기화(계좌 시드 복원, 모의투자 무영향)
 
 
 def _auction_error(exc: auction.AuctionError) -> HTTPException:
@@ -2327,8 +2330,9 @@ def _auction_error(exc: auction.AuctionError) -> HTTPException:
 
 @app.get("/api/auction/state")
 def auction_state(request: Request, fresh: bool = False):
-    """🔨 경매 화면 전체 — 내 경매 계좌·보유(실제 국장 현재가 평가)·거래, 현재/최근 라운드의
-    종목·수량·시작가·현재 최고가·최고가 입찰자 닉네임·입찰 내역, 경매 랭킹, 오픈/마감 시간표.
+    """🔨 경매 화면 전체 — 내 경매 계좌(원화·달러)·보유(실제 현재가 평가)·거래·환전 이력,
+    오늘의 라운드 3개(종목·수량·시작가·현재 최고가·최고가 입찰자·입찰 내역), 경매 랭킹,
+    오픈/마감 시간표, USD/KRW 환율.
 
     `fresh=1`이면 시세·랭킹 캐시(8초)를 버리고 새로 계산한다.
     토큰이 없거나 만료면 401이다.
@@ -2348,18 +2352,22 @@ def auction_state(request: Request, fresh: bool = False):
 
 
 class AuctionBidRequest(BaseModel):
-    """`POST /api/auction/bid` — 대상 라운드와 입찰 금액(원)."""
+    """`POST /api/auction/bid` — 대상 라운드와 입찰 금액(그 라운드 통화).
+
+    `amount`(권장) 또는 옛 이름 `amount_krw`를 받는다. 미장 라운드는 달러 금액이다.
+    """
 
     round_id: int | None = None
+    amount: float | None = None
     amount_krw: float | None = None
 
 
 @app.post("/api/auction/bid")
 def auction_bid(req: AuctionBidRequest, request: Request):
-    """공개 경쟁 입찰 1건 — 첫 입찰은 시작가 이상, 이후는 현재 최고가 + 1,000원 이상.
+    """공개 경쟁 입찰 1건 — 첫 입찰은 시작가 이상, 이후는 현재 최고가 + 호가 단위 이상.
 
-    입찰 금액은 내 경매 계좌에서 즉시 예치(차감)되고, 더 높은 입찰이 들어오면 직전 최고가
-    입찰자에게 즉시 반환한다. 가용 현금이 모자라면 400(`insufficient_cash`)이다.
+    입찰 금액은 내 경매 계좌의 **그 통화 지갑**에서 즉시 예치(차감)되고, 더 높은 입찰이
+    들어오면 직전 최고가 입찰자에게 즉시 반환한다. 잔액이 모자라면 400(`insufficient_cash`).
     """
     user = _paper_user(request)
     if not req.round_id:
@@ -2370,8 +2378,9 @@ def auction_bid(req: AuctionBidRequest, request: Request):
         round_id = int(latest["id"])
     else:
         round_id = int(req.round_id)
+    amount = req.amount if req.amount is not None else req.amount_krw
     try:
-        result = auction.place_bid(user, round_id, req.amount_krw)
+        result = auction.place_bid(user, round_id, amount)
     except auction.AuctionError as exc:
         raise _auction_error(exc) from exc
     except Exception as exc:
@@ -2379,6 +2388,32 @@ def auction_bid(req: AuctionBidRequest, request: Request):
         raise HTTPException(status_code=503, detail={
             "code": "storage_unavailable", "message": "입찰을 처리하지 못했어요."})
     return {"ok": True, "round_id": round_id, **result}
+
+
+class AuctionExchangeRequest(BaseModel):
+    """`POST /api/auction/exchange` — 방향(`KRW_TO_USD`/`USD_TO_KRW`)과 보낼 금액."""
+
+    direction: str | None = None
+    amount: float | None = None
+
+
+@app.post("/api/auction/exchange")
+def auction_exchange(req: AuctionExchangeRequest, request: Request):
+    """경매 계좌 원화 ↔ 달러 즉시 환전 — 실시간 USD/KRW에 스프레드 0.05%를 적용한다.
+
+    `amount`는 보내는 통화의 금액(KRW_TO_USD면 원, USD_TO_KRW면 달러)이다. 이력은
+    `auction_exchanges`에 남고, 응답에 적용 환율·수수료·받은 금액·새 잔액이 들어간다.
+    """
+    user = _paper_user(request)
+    try:
+        result = auction.exchange(user["id"], req.direction or "", req.amount)
+    except auction.AuctionError as exc:
+        raise _auction_error(exc) from exc
+    except Exception as exc:
+        logger.exception("경매 환전 실패: %s", exc)
+        raise HTTPException(status_code=503, detail={
+            "code": "storage_unavailable", "message": "환전을 처리하지 못했어요."})
+    return {"ok": True, **result}
 
 
 class AuctionSellRequest(BaseModel):
@@ -2390,9 +2425,10 @@ class AuctionSellRequest(BaseModel):
 
 @app.post("/api/auction/sell")
 def auction_sell(req: AuctionSellRequest, request: Request):
-    """낙찰받은 경매 보유 주식을 **실제 국장 현재가**로 시장가 매도해 현금화한다.
+    """낙찰받은 경매 보유 주식을 **실제 현재가**로 시장가 매도해 현금화한다.
 
-    수수료 0.015% + 증권거래세 0.18%(모의투자 한국 계좌와 같은 정책)를 떼고 현금으로 들어온다.
+    국장은 원화 지갑(수수료 0.015% + 증권거래세 0.18%), 미장은 달러 지갑(수수료 0.1%)으로
+    들어간다. 달러를 원화로 바꾸고 싶으면 `POST /api/auction/exchange`를 쓴다.
     """
     user = _paper_user(request)
     if not (req.ticker or "").strip():
@@ -2440,10 +2476,9 @@ def auction_admin_settings(req: AuctionSettingsRequest, request: Request):
 
 @app.post("/api/auction/admin/open")
 def auction_admin_open(request: Request):
-    """관리자 — 지금 바로 새 경매를 연다(임의 국장 종목 1개, 임의 시작가).
+    """관리자 — 지금 경매를 3개까지 채운다(부족분만 임의 국장·미장 종목, 임의 시작가).
 
-    입찰이 걸리지 않은 진행 중 경매는 유찰로 정리하고 새로 연다. 입찰이 있는 경매는
-    409(`round_already_open`) — 먼저 '즉시 마감'으로 정산해야 한다.
+    이미 3개가 진행 중이면 409(`round_already_open`) — 먼저 '즉시 마감'으로 정산해야 한다.
     """
     _paper_admin(request, "경매 오픈은 관리자 계정에서만 할 수 있어요.")
     try:
@@ -2455,15 +2490,27 @@ def auction_admin_open(request: Request):
         raise HTTPException(status_code=503, detail={
             "code": "storage_unavailable", "message": "새 경매를 열지 못했어요."})
     auction.clear_caches()
-    return {"ok": True, "round": opened}
+    return {"ok": True, **opened}
+
+
+class AuctionCloseRequest(BaseModel):
+    """`POST /api/auction/admin/close` — `round_id` 하나 또는 `all=true` 전체."""
+
+    round_id: int | None = None
+    all: bool | None = False
 
 
 @app.post("/api/auction/admin/close")
-def auction_admin_close(request: Request):
-    """관리자 — 현재 경매를 즉시 마감하고 낙찰(또는 유찰) 처리한다(낙찰자에게 푸시)."""
+def auction_admin_close(request: Request, req: AuctionCloseRequest | None = None):
+    """관리자 — 경매를 즉시 마감하고 낙찰(또는 유찰) 처리한다(`round_id` 없으면 가장 최근 1개).
+
+    `all=true`면 진행 중인 경매 전부를 마감한다. 낙찰자에게는 푸시가 간다.
+    """
     _paper_admin(request, "경매 마감은 관리자 계정에서만 할 수 있어요.")
+    payload = req or AuctionCloseRequest()
     try:
-        result = auction.admin_close()
+        result = auction.admin_close(round_id=payload.round_id,
+                                     all_rounds=bool(payload.all))
     except auction.AuctionError as exc:
         raise _auction_error(exc) from exc
     except Exception as exc:
@@ -2471,5 +2518,24 @@ def auction_admin_close(request: Request):
         raise HTTPException(status_code=503, detail={
             "code": "storage_unavailable", "message": "경매를 마감하지 못했어요."})
     auction.clear_caches()
+    auction.leaderboard(force=True)
+    return {"ok": True, **result}
+
+
+@app.post("/api/auction/admin/reset")
+def auction_admin_reset(request: Request):
+    """관리자 — 경매 게임 **전체 초기화**: 모든 경매 계좌를 시드(100만 원 · $0)로 되돌리고
+    라운드·입찰·보유·체결·환전 이력을 지운다. 오픈·마감 시각 설정과 모의투자 계좌·유저 계정·
+    성적표는 그대로 둔다. 비관리자 403(`admin_only`)·미인증 401.
+    """
+    _paper_admin(request, "경매 초기화는 관리자 계정에서만 할 수 있어요.")
+    try:
+        result = auction.reset_game()
+    except auction.AuctionError as exc:
+        raise _auction_error(exc) from exc
+    except Exception as exc:
+        logger.exception("경매 전체 초기화 실패: %s", exc)
+        raise HTTPException(status_code=503, detail={
+            "code": "storage_unavailable", "message": "경매를 초기화하지 못했어요."})
     auction.leaderboard(force=True)
     return {"ok": True, **result}

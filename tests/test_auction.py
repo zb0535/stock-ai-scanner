@@ -44,11 +44,11 @@ except Exception:  # pragma: no cover - httpx 미설치
 KST = auction.KST
 SEED = 1_000_000.0
 UNIVERSE = [
-    {"symbol": "005930.KS", "name": "삼성전자"},
-    {"symbol": "000660.KS", "name": "SK하이닉스"},
-    {"symbol": "035420.KS", "name": "NAVER"},
-    {"symbol": "005380.KS", "name": "현대차"},
-    {"symbol": "035720.KS", "name": "카카오"},
+    {"symbol": "005930.KS", "name": "삼성전자", "market": "KR"},
+    {"symbol": "000660.KS", "name": "SK하이닉스", "market": "KR"},
+    {"symbol": "035420.KS", "name": "NAVER", "market": "KR"},
+    {"symbol": "005380.KS", "name": "현대차", "market": "KR"},
+    {"symbol": "035720.KS", "name": "카카오", "market": "KR"},
 ]
 
 
@@ -209,11 +209,13 @@ class OpenRoundTests(AuctionCase):
         self.assertEqual(auction.bundle_shares(2_000_000.0), 1)    # 1주만
         self.assertLessEqual(auction.bundle_shares(1.0), auction.BUNDLE_MAX_SHARES)
 
-    def test_only_one_open_round(self):
-        self.open_round()
+    def test_three_rounds_per_day_and_fourth_is_refused(self):
+        """v2.21 — 하루 3개까지 연다. 네 번째는 `round_limit`."""
+        for _ in range(3):
+            self.open_round()
         with self.assertRaises(auction.AuctionError) as ctx:
             self.open_round()
-        self.assertEqual(ctx.exception.code, "round_already_open")
+        self.assertEqual(ctx.exception.code, "round_limit")
 
 
 # ---------------------------------------------------------------------------
@@ -503,19 +505,23 @@ class AdminTests(AuctionCase):
         self.assertEqual(fresh["ends_at"], kst(hour=15).isoformat(timespec="seconds"))
 
     def test_admin_open_now(self):
-        round_row = auction.admin_open(self.db_path, now=kst(hour=20), rng=random.Random(4))
-        self.assertEqual(round_row["status"], "open")
-        # 마감 시각이 지난 뒤 열면 기본 진행 시간(3시간)을 준다.
-        self.assertEqual(round_row["created_by"], "admin")
-        self.assertGreater(auction.parse_dt(round_row["ends_at"]), kst(hour=20))
+        opened = auction.admin_open(self.db_path, now=kst(hour=20), rng=random.Random(4))
+        rounds = opened["rounds"]
+        self.assertEqual(len(rounds), 3)          # v2.21 — 부족분을 3개까지 채운다
+        self.assertEqual(opened["round"]["id"], rounds[0]["id"])
+        for round_row in rounds:
+            self.assertEqual(round_row["status"], "open")
+            self.assertEqual(round_row["created_by"], "admin")
+            # 마감 시각이 지난 뒤 열면 기본 진행 시간(3시간)을 준다.
+            self.assertGreater(auction.parse_dt(round_row["ends_at"]), kst(hour=20))
 
-    def test_admin_open_replaces_empty_round_but_not_bidded_one(self):
+    def test_admin_open_fills_to_three_and_then_refuses(self):
         me = self.user("현우")
         first = self.open_round(now=kst(hour=10))
-        replaced = auction.admin_open(self.db_path, now=kst(hour=11), rng=random.Random(6))
-        self.assertNotEqual(first["id"], replaced["id"])
-        self.assertEqual(auction_store.get_round(first["id"], self.db_path)["result"], "unsold")
-        auction.place_bid(me, replaced["id"], replaced["start_price_krw"], self.db_path)
+        opened = auction.admin_open(self.db_path, now=kst(hour=11), rng=random.Random(6))
+        self.assertEqual(len(opened["rounds"]), 2)       # 1개 + 부족분 2개 = 3개
+        self.assertEqual(len(auction_store.open_rounds(self.db_path)), 3)
+        auction.place_bid(me, first["id"], first["start_price_krw"], self.db_path)
         with self.assertRaises(auction.AuctionError) as ctx:
             auction.admin_open(self.db_path, now=kst(hour=12))
         self.assertEqual(ctx.exception.code, "round_already_open")
@@ -537,16 +543,17 @@ class AdminTests(AuctionCase):
 
 
 class SchedulerTests(AuctionCase):
-    def test_tick_opens_today_round_inside_window(self):
+    def test_tick_opens_today_rounds_inside_window(self):
         result = auction.tick(now=kst(hour=9, minute=30), db_path=self.db_path)
-        self.assertIsNotNone(result["opened"])
-        self.assertEqual(result["opened"]["trade_date"], "2026-12-02")
+        self.assertEqual(len(result["opened"]), 3)      # v2.21 — 하루 3개 동시 오픈
+        self.assertEqual({row["trade_date"] for row in result["opened"]}, {"2026-12-02"})
+        self.assertEqual(len(auction_store.rounds_on("2026-12-02", self.db_path)), 3)
         again = auction.tick(now=kst(hour=10), db_path=self.db_path)
-        self.assertIsNone(again["opened"])          # 하루 1회
+        self.assertEqual(again["opened"], [])           # 하루 3개로 끝
 
     def test_tick_does_nothing_before_open(self):
         result = auction.tick(now=kst(hour=8), db_path=self.db_path)
-        self.assertIsNone(result["opened"])
+        self.assertEqual(result["opened"], [])
         self.assertIsNone(auction_store.latest_round(self.db_path))
 
     def test_tick_closes_expired_round_and_notifies(self):
@@ -573,8 +580,8 @@ class SchedulerTests(AuctionCase):
             result = auction.tick(now=kst(day=2, hour=9, minute=5), db_path=self.db_path)
         self.assertEqual(len(result["closed"]), 1)
         self.assertEqual(result["closed"][0]["round"]["id"], old["id"])
-        self.assertIsNotNone(result["opened"])
-        self.assertEqual(result["opened"]["trade_date"], "2026-12-02")
+        self.assertEqual(len(result["opened"]), 3)
+        self.assertEqual({row["trade_date"] for row in result["opened"]}, {"2026-12-02"})
 
     def test_scheduler_can_be_started_and_stopped(self):
         with patch.dict(os.environ, {"AUCTION_AUTO": "1"}):
@@ -644,7 +651,9 @@ class StateTests(AuctionCase):
     def test_admin_state_includes_settings(self):
         admin = self.user(admin=True)
         body = auction.state(admin, self.db_path, now=kst(hour=10))
-        self.assertEqual(body["admin"], {"open_time": "09:00", "close_time": "18:00"})
+        self.assertEqual(body["admin"]["open_time"], "09:00")
+        self.assertEqual(body["admin"]["close_time"], "18:00")
+        self.assertEqual(body["admin"]["daily_slots"], 3)
         plain = auction.state(self.user("민수"), self.db_path, now=kst(hour=10))
         self.assertIsNone(plain["admin"])
 

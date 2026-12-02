@@ -455,14 +455,25 @@ def notify_hold(market: str, reason: str | None = None, db_path: str | None = No
 
 
 def build_auction_win_message(round_row: dict) -> dict:
-    """🔨 경매 낙찰 알림 문구 — 제목 `🔨 경매 낙찰!`, 본문 `{종목명} {수량}주 — {낙찰가}원`."""
+    """🔨 경매 낙찰 알림 문구 — 제목 `🔨 경매 낙찰!`.
+
+    본문은 통화에 맞춘다: 국장 `{종목명} {수량}주 — ₩{낙찰가}원`, 미장 `{종목명} {수량}주 — ${낙찰가}`.
+    """
     name = _display_name(round_row)
     shares = _shares(round_row.get("shares"))
-    amount = _won(round_row.get("winning_bid_krw"))
+    currency = str(round_row.get("currency") or "KRW").strip().upper()
+    market = str(round_row.get("market") or ("US" if currency == "USD" else "KR")).upper()
+    raw = round_row.get("winning_bid_krw")
+    if currency == "USD":
+        amount = f"${float(raw or 0):,.2f}".rstrip("0").rstrip(".") if raw else "$0"
+        body = f"{name} {shares}주 — {amount}"
+    else:
+        amount = _won(raw)
+        body = f"{name} {shares}주 — {amount}원"
     return {
         "title": "🔨 경매 낙찰!",
-        "body": f"{name} {shares}주 — {amount}원",
-        "data": {"screen": "auction", "market": "KR",
+        "body": body,
+        "data": {"screen": "auction", "market": market, "currency": currency,
                  "ticker": str(round_row.get("ticker") or "").upper(),
                  "round_id": str(round_row.get("round_id") or "")},
     }
