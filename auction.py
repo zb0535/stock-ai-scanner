@@ -532,21 +532,12 @@ def _valuation(tickers) -> dict[str, dict]:
     return prices_for(tickers)
 
 
-def leaderboard(db_path: str | None = None, force: bool = False) -> list[dict]:
-    """경매 랭킹 — 총자산(현금 + 보유 주식 실제 평가액) 내림차순."""
-    now = time.time()
-    key = paper_store.database_label(db_path)
-    with _LEADER_LOCK:
-        cached = dict(_LEADER_CACHE.get(key) or {})
-    if not force and cached.get("rows") and now - float(cached.get("ts") or 0) < PRICE_CACHE_TTL:
-        return [dict(row) for row in cached["rows"]]
-
-    accounts = auction_store.all_accounts(db_path)
+def _rank_rows(accounts: list[dict], all_positions: list[dict],
+               quotes: dict[str, dict]) -> list[dict]:
+    """계좌·보유·시세 → 순위 목록(총자산 내림차순). DB·네트워크를 부르지 않는다."""
     positions: dict[int, list[dict]] = {}
-    for row in auction_store.all_positions(db_path):
+    for row in all_positions:
         positions.setdefault(row["user_id"], []).append(row)
-    tickers = {row["ticker"] for rows in positions.values() for row in rows}
-    quotes = _valuation(tickers)
     rows: list[dict] = []
     for account in accounts:
         uid = account["user_id"]
@@ -571,6 +562,31 @@ def leaderboard(db_path: str | None = None, force: bool = False) -> list[dict]:
     rows.sort(key=lambda row: (-row["total_value_krw"], row["user_id"]))
     for index, row in enumerate(rows, start=1):
         row["rank"] = index
+    return rows
+
+
+def leaderboard(db_path: str | None = None, force: bool = False,
+                snapshot: dict | None = None) -> list[dict]:
+    """경매 랭킹 — 총자산(현금 + 보유 주식 실제 평가액) 내림차순.
+
+    `snapshot`([auction_store.snapshot])을 주면 DB를 다시 읽지 않고 그 값으로 계산한다(상태 한 번에).
+    8초 캐시는 화면 폴링이 시세를 두들기지 않게 한다.
+    """
+    now = time.time()
+    key = paper_store.database_label(db_path)
+    with _LEADER_LOCK:
+        cached = dict(_LEADER_CACHE.get(key) or {})
+    if not force and cached.get("rows") and now - float(cached.get("ts") or 0) < PRICE_CACHE_TTL:
+        return [dict(row) for row in cached["rows"]]
+    if snapshot is not None:
+        accounts = snapshot["accounts"]
+        all_positions = snapshot["all_positions"]
+    else:
+        accounts = auction_store.all_accounts(db_path)
+        all_positions = auction_store.all_positions(db_path)
+    tickers = {row["ticker"] for row in all_positions}
+    quotes = _valuation(tickers)
+    rows = _rank_rows(accounts, all_positions, quotes)
     with _LEADER_LOCK:
         _LEADER_CACHE[key] = {"ts": now, "rows": rows}
     return [dict(row) for row in rows]
@@ -689,21 +705,27 @@ def state(user: dict, db_path: str | None = None, now: datetime | None = None,
     current = kst_now(now)
     uid = int(user["id"])
     is_admin = bool(user.get("is_admin")) if include_admin is None else bool(include_admin)
-    account = auction_store.get_account(uid, db_path)
-    positions = auction_store.list_positions(uid, db_path)
-    quotes = prices_for({row["ticker"] for row in positions}, db_path)
+    # 연결 한 번으로 화면에 필요한 모든 읽기를 끝낸다(원격 PostgreSQL 연결 비용이 크다).
+    snapshot = auction_store.snapshot(uid, db_path)
+    account = snapshot["account"]
+    if account is None:   # 첫 방문 — 그때만 계좌를 만든다(시드 100만 원).
+        account = auction_store.get_account(uid, db_path)
+    positions = snapshot["positions"]
+    trades = snapshot["trades"]
+    round_row = snapshot["round"]
+    bids = snapshot["bids"]
+    stats = snapshot["bid_stats"]
+    settings = snapshot["settings"]
+
+    held_tickers = {row["ticker"] for row in positions}
+    ranked_tickers = held_tickers | {row["ticker"] for row in snapshot["all_positions"]}
+    quotes = prices_for(ranked_tickers, db_path)
     position_rows = [_position_payload(row, quotes.get(row["ticker"])) for row in positions]
     stock_value = sum(row["market_value_krw"] for row in position_rows)
     cash = float(account["cash_krw"])
     seed = float(account["initial_cash_krw"]) or SEED_KRW
     total = cash + stock_value
-    trades = auction_store.list_trades(uid, 24, db_path)
-
-    round_row = auction_store.latest_round(db_path)
-    bids = auction_store.list_bids(round_row["id"], 12, db_path) if round_row else []
-    stats = auction_store.round_bid_stats_for(round_row["id"], db_path) if round_row else {}
-    settings = auction_store.settings(db_path)
-    ranking = leaderboard(db_path)
+    ranking = leaderboard(db_path, snapshot=snapshot)
     for row in ranking:
         row["is_me"] = row["user_id"] == uid
 

@@ -277,6 +277,26 @@ export default function AuctionView({ session, onUnauthorized }) {
   const closeTime = schedule?.close_time || data?.admin?.close_time || "18:00";
   const minutesLeft = Math.floor(secondsLeft / 60);
 
+  // 첫 응답 전에는 빈 화면 대신 '불러오는 중'을 보여 준다 — '대기 중/—'로 오해하지 않게.
+  if (!data) {
+    return (
+      <div className="auction-view">
+        <section className="auction-hero is-booting">
+          <div className="auction-kicker">🔨 KOSPI AUCTION HOUSE</div>
+          <h2>경매장을 불러오는 중…</h2>
+          <p>
+            오늘의 출품작과 내 경매 계좌를 가져오고 있어요. 서버가 잠들어 있었다면 10초 안팎
+            걸릴 수 있어요.
+          </p>
+          {error ? <div className="auction-banner error">⚠️ {error}</div> : null}
+          <button type="button" className="ghost auction-retry" onClick={() => load({ fresh: true })}>
+            다시 시도
+          </button>
+        </section>
+      </div>
+    );
+  }
+
   return (
     <div className="auction-view">
       {/* ---------- 라이브 무대 ---------- */}

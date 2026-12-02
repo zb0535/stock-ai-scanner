@@ -2493,3 +2493,8 @@ textarea:focus {
   border: 1px solid rgba(251, 191, 36, 0.6);
   box-shadow: 0 0 16px rgba(251, 191, 36, 0.24);
 }
+
+.auction-hero.is-booting { padding-bottom: 26px; }
+.auction-hero.is-booting h2 { margin-bottom: 8px; }
+.auction-hero.is-booting .auction-banner { margin-top: 12px; }
+.auction-retry { margin-top: 14px; position: relative; z-index: 1; }

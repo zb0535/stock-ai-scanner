@@ -722,6 +722,63 @@ def reset_all(db_path: str | None = None) -> dict:
     return {"ok": True}
 
 
+def snapshot(user_id: int, db_path: str | None = None) -> dict:
+    """경매 화면이 한 번에 쓰는 읽기 묶음 — **연결 한 번**으로 계좌·보유·체결·라운드·입찰·
+    설정·랭킹 원본(모든 계좌·보유)을 읽는다.
+
+    원격 PostgreSQL(Neon)에서는 연결 하나가 1~2초라, 화면 하나에 연결을 열 개 열면 10초가
+    넘게 걸렸다. 상태 조회는 이 함수 하나로 끝내고, 시세 계산·순위는 호출부(`auction.state`)가 한다.
+    """
+    uid = int(user_id)
+    with _connection(db_path) as (conn, backend):
+        account = _read_account(conn, backend, uid)
+        positions = [_normalize_position(row) for row in _rows(conn.execute(_sql(
+            f"SELECT * FROM {TABLE_POSITIONS} WHERE user_id = ? ORDER BY id", backend), (uid,)))]
+        trades = [_normalize_trade(row) for row in _rows(conn.execute(_sql(
+            f"SELECT * FROM {TABLE_TRADES} WHERE user_id = ? ORDER BY id DESC LIMIT ?", backend),
+            (uid, 24)))]
+        row = _row(conn.execute(_sql(
+            f"SELECT * FROM {TABLE_ROUNDS} ORDER BY id DESC LIMIT 1", backend)))
+        round_row = _normalize_round(row) if row else None
+        bids: list[dict] = []
+        stats: dict = {}
+        if round_row:
+            bids = [_normalize_bid(item) for item in _rows(conn.execute(_sql(
+                f"SELECT * FROM {TABLE_BIDS} WHERE round_id = ? ORDER BY id DESC LIMIT ?", backend),
+                (round_row["id"], 12)))]
+            stats = round_bid_stats(conn, backend, round_row["id"])
+        values: dict[str, str] = {}
+        for item in _rows(conn.execute(_sql(f"SELECT key, value FROM {TABLE_SETTINGS}", backend))):
+            values[str(item.get("key") or "")] = str(item.get("value") or "")
+        account_rows = _rows(conn.execute(_sql(
+            f"SELECT a.user_id, a.initial_cash_krw, a.cash_krw,"
+            f" u.nickname AS nickname, u.is_admin AS is_admin"
+            f" FROM {TABLE_ACCOUNTS} a LEFT JOIN {paper_store.TABLE_USERS} u"
+            " ON u.id = a.user_id ORDER BY a.user_id", backend)))
+        position_rows = [_normalize_position(item) for item in _rows(conn.execute(_sql(
+            f"SELECT * FROM {TABLE_POSITIONS} ORDER BY user_id, id", backend)))]
+    accounts: list[dict] = []
+    for item in account_rows:
+        account_row = _normalize_account(item)
+        account_row["nickname"] = str(item.get("nickname") or f"유저 {account_row['user_id']}")
+        account_row["is_admin"] = bool(item.get("is_admin"))
+        accounts.append(account_row)
+    return {
+        "account": account,
+        "positions": positions,
+        "trades": trades,
+        "round": round_row,
+        "bids": bids,
+        "bid_stats": stats,
+        "settings": {
+            "open_time": values.get(SETTING_OPEN_TIME) or DEFAULT_OPEN_TIME,
+            "close_time": values.get(SETTING_CLOSE_TIME) or DEFAULT_CLOSE_TIME,
+        },
+        "accounts": accounts,
+        "all_positions": position_rows,
+    }
+
+
 def normalize_user_id(value: Any) -> int:
     """경매 API의 `user_id` 인자 정규화 — 1 이상의 정수만."""
     try:
