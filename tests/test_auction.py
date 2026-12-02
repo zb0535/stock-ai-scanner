@@ -177,31 +177,68 @@ class AccountIsolationTests(AuctionCase):
 
 
 class OpenRoundTests(AuctionCase):
-    def test_round_uses_kospi200_stock_and_random_start_price(self):
+    def test_round_uses_kospi200_stock_and_start_price_below_value(self):
         user = self.user()
-        round_row = self.open_round(rng=random.Random(7))
+        with patch.object(auction, "prices_for",
+                          lambda tickers, db_path=None: {
+                              str(t).upper(): {"price": 75_000.0, "source": "test"}
+                              for t in tickers}):
+            round_row = self.open_round(rng=random.Random(7))
         self.assertIn(round_row["ticker"], {row["symbol"] for row in UNIVERSE})
         self.assertIn(round_row["name"], {row["name"] for row in UNIVERSE})
         self.assertGreaterEqual(round_row["shares"], 1)
-        self.assertGreaterEqual(round_row["start_price_krw"], auction.START_PRICE_MIN_KRW)
-        self.assertLessEqual(round_row["start_price_krw"], auction.START_PRICE_MAX_KRW)
+        total = 75_000.0 * round_row["shares"]          # 고정 실제가 7.5만 원
         self.assertEqual(round_row["start_price_krw"] % 1_000, 0)
+        self.assertLess(round_row["start_price_krw"], total)
+        self.assertGreaterEqual(round_row["start_price_krw"], total * 0.50 - 1_000)
+        self.assertLessEqual(round_row["start_price_krw"], total * 0.80)
         self.assertEqual(round_row["status"], "open")
         self.assertEqual(round_row["ends_at"], kst(hour=18).isoformat(timespec="seconds"))
         self.assertIsNotNone(user)
 
-    def test_start_price_does_not_depend_on_real_price(self):
-        prices = []
+    def test_start_price_follows_real_value(self):
+        """실제가가 다르면 시작가 구간도 따라 움직인다 — 예전처럼 고정 범위가 아니다."""
+        cheap = auction._lot_numbers({"symbol": "005930.KS", "market": "KR"},
+                                     1_000.0, random.Random(2))
+        dear = auction._lot_numbers({"symbol": "005930.KS", "market": "KR"},
+                                    500_000.0, random.Random(2))
+        self.assertLess(cheap["start_price"], dear["start_price"])
 
-        def fake_price(_ticker):
-            return (10_000.0, "naver_realtime")
+    def test_start_price_is_50_to_80_percent_of_real_value(self):
+        """국장·미장 모두 시작가 < 실제 가치(주가×수량), 50~80% 구간."""
+        kr_prices = (300.0, 1_000.0, 3_500.0, 12_000.0, 75_000.0, 400_000.0, 1_234_567.0)
+        for price in kr_prices:
+            for seed in range(8):
+                lot = auction._lot_numbers({"symbol": "005930.KS", "market": "KR"},
+                                           price, random.Random(seed))
+                total = price * lot["shares"]
+                self.assertEqual(lot["start_price"] % 1_000, 0)
+                self.assertLess(lot["start_price"], total)
+                self.assertGreaterEqual(lot["start_price"], total * 0.50 - 1_000)
+                self.assertLessEqual(lot["start_price"], total * 0.80)
 
-        with patch.object(auction, "real_price", fake_price):
-            for seed in range(6):
-                auction_store.reset_all(self.db_path)
-                prices.append(self.open_round(rng=random.Random(seed))["start_price_krw"])
-        self.assertGreater(len(set(prices)), 1)   # 실제가가 같아도 시작가는 매번 다르다
-        self.assertTrue(all(10_000 != price for price in prices))
+        us_prices = (1.0, 5.5, 48.5, 62.0, 230.0, 299.0)
+        for price in us_prices:
+            for seed in range(8):
+                lot = auction._lot_numbers({"symbol": "MKC", "market": "US"},
+                                           price, random.Random(seed))
+                total = price * lot["shares"]
+                self.assertEqual(lot["start_price"] % 1, 0)
+                self.assertLess(lot["start_price"], total)
+                self.assertGreaterEqual(lot["start_price"], total * 0.50 - 1)
+                self.assertLessEqual(lot["start_price"], total * 0.80)
+
+    def test_start_price_falls_back_to_random_range_without_price(self):
+        """시세를 못 받았을 때만 예전 범위(국장 4만~25만 원·미장 $30~$200)를 쓴다."""
+        for price in (None, 0.0, -5.0):
+            lot = auction._lot_numbers({"symbol": "005930.KS", "market": "KR"},
+                                       price, random.Random(1))
+            self.assertGreaterEqual(lot["start_price"], auction.START_PRICE_MIN_KRW)
+            self.assertLessEqual(lot["start_price"], auction.START_PRICE_MAX_KRW)
+            us_lot = auction._lot_numbers({"symbol": "MKC", "market": "US"},
+                                          price, random.Random(1))
+            self.assertGreaterEqual(us_lot["start_price"], auction.START_PRICE_MIN_USD)
+            self.assertLessEqual(us_lot["start_price"], auction.START_PRICE_MAX_USD)
 
     def test_bundle_shares_follow_real_price(self):
         self.assertEqual(auction.bundle_shares(75_000.0), 2)       # 15만 원 / 7.5만 원
@@ -276,7 +313,8 @@ class BidTests(AuctionCase):
         self.assertEqual(leading[0]["amount_krw"], SEED)
 
     def test_bid_cannot_exceed_available_cash(self):
-        auction.place_bid(self.me, self.round["id"], 900_000, self.db_path)
+        auction.place_bid(self.me, self.round["id"], self.round["start_price_krw"],
+                          self.db_path)
         with self.assertRaises(auction.AuctionError) as ctx:
             auction.place_bid(self.friend, self.round["id"], 1_000_001, self.db_path)
         self.assertEqual(ctx.exception.code, "insufficient_cash")
@@ -601,7 +639,11 @@ class StateTests(AuctionCase):
     def test_leaderboard_ranks_by_total_assets(self):
         me = self.user("현우")
         friend = self.user("민수")
-        round_row = self.open_round(rng=random.Random(8))
+        with patch.object(auction, "prices_for",
+                          lambda tickers, db_path=None: {
+                              str(t).upper(): {"price": 75_000.0, "source": "test"}
+                              for t in tickers}):
+            round_row = self.open_round(rng=random.Random(8))
         auction.place_bid(friend, round_row["id"], round_row["start_price_krw"], self.db_path)
         auction.close_round(round_row["id"], "admin", self.db_path, now=kst(hour=12))
         auction_store.get_account(me["id"], self.db_path)   # 내 계좌도 랭킹에 들어간다

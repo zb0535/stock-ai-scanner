@@ -2,7 +2,8 @@
 
 다루는 것
 1. 하루 3개 동시 오픈: 서로 다른 종목, 슬롯 1~3, 국장/미장 혼합 가능, 전날 출품 제외.
-2. 국장은 KRW(시작가 4만~25만 원, 1,000원 단위)·미장은 USD(시작가 $30~$200, $1 단위).
+2. 국장은 KRW·미장은 USD 지갑. 시작가는 실제 가치(주가×수량)의 50~80%(국장 1,000원·미장 $1 단위,
+   언제나 실제 가치보다 낮다). 시세를 못 받았을 때만 국장 4만~25만 원·미장 $30~$200.
 3. 미장 초고가주(1주 > $300)는 출품에서 건너뛴다.
 4. 입찰 예치·반환은 그 라운드 통화 지갑에서만 일어난다(원화↔달러가 섞이지 않는다).
 5. 환전: 실시간 환율 + 스프레드 0.05%, 이력(`auction_exchanges`) 기록, 잔액 부족 거절.
@@ -150,19 +151,21 @@ class DailyThreeTests(AuctionCase):
         self.assertEqual(sorted(row["slot_index"] for row in rounds), [1, 2, 3])
         self.assertEqual(len({row["ticker"] for row in rounds}), 3)   # 중복 없음
         for row in rounds:
+            total = PRICES[row["ticker"]] * row["shares"]
+            self.assertLess(row["start_price_krw"], total)      # 시작가는 실지 가치보다 싸다
             if row["market"] == "US":
                 self.assertEqual(row["currency"], "USD")
-                self.assertGreaterEqual(row["start_price_krw"], auction.START_PRICE_MIN_USD)
-                self.assertLessEqual(row["start_price_krw"], auction.START_PRICE_MAX_USD)
                 self.assertEqual(row["start_price_krw"] % 1, 0)
+                self.assertGreaterEqual(row["start_price_krw"], total * 0.50 - 1)
+                self.assertLessEqual(row["start_price_krw"], total * 0.80)
                 self.assertGreaterEqual(row["shares"], 1)
                 self.assertLessEqual(row["shares"], auction.BUNDLE_MAX_SHARES_US)
             else:
                 self.assertEqual(row["market"], "KR")
                 self.assertEqual(row["currency"], "KRW")
-                self.assertGreaterEqual(row["start_price_krw"], auction.START_PRICE_MIN_KRW)
-                self.assertLessEqual(row["start_price_krw"], auction.START_PRICE_MAX_KRW)
                 self.assertEqual(row["start_price_krw"] % 1_000, 0)
+                self.assertGreaterEqual(row["start_price_krw"], total * 0.50 - 1_000)
+                self.assertLessEqual(row["start_price_krw"], total * 0.80)
             self.assertEqual(row["status"], "open")
         # 미장 묶음은 실제 주가 기준 $110 안팎.
         for row in rounds:
@@ -170,6 +173,20 @@ class DailyThreeTests(AuctionCase):
                 self.assertEqual(row["shares"], 2)     # 62 * 2 = 124
             if row["ticker"] == "AAPL":
                 self.assertEqual(row["shares"], 1)     # 230 * 1
+
+    def test_start_price_is_50_to_80_percent_for_both_markets(self):
+        """실제 주가가 알려진 종목은 국장·미장 모두 시작가 < 주가×수량, 50~80% 구간."""
+        for market, step, seed in (("KR", 1_000, 31), ("US", 1, 32)):
+            for day in range(1, 6):
+                auction_store.reset_all(self.db_path)
+                row = auction.open_round(db_path=self.db_path, now=kst(day=day),
+                                         rng=random.Random(day + seed), market=market)
+                total = PRICES[row["ticker"]] * row["shares"]
+                self.assertEqual(row["market"], market)
+                self.assertEqual(row["start_price_krw"] % step, 0)
+                self.assertLess(row["start_price_krw"], total)
+                self.assertGreaterEqual(row["start_price_krw"], total * 0.50 - step)
+                self.assertLessEqual(row["start_price_krw"], total * 0.80)
 
     def test_market_is_random_across_days(self):
         """국장만/미장만/혼합이 모두 나올 수 있다(시드만 바꿔도 조합이 달라진다)."""

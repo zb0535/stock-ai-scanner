@@ -6,11 +6,12 @@
    쓴다. 기존 모의투자 계좌의 현금·보유주식·랭킹과 절대 섞이지 않는다. 로그인(PIN 세션)은 그대로.
 2. **하루 3품목 동시 오픈 · 국장/미장 완전 랜덤**: 코스피 200과 S&P 500을 합친 전체 풀에서
    서로 다른 3종목을 뽑는다(국장만·미장만·혼합 모두 가능, 전날 출품 종목 제외).
-   - 국장: 통화 KRW, 실제가와 **무관한** 시작가(4만~25만 원, 1,000원 단위), 실제 주가 기준
-     15만 원 안팎 묶음. 원화 지갑(`cash_krw`)으로 입찰(호가 1,000원).
-   - 미장: 통화 USD, 실제가와 무관한 시작가($30~$200, $1 단위), 실제 주가 기준 $110 안팎
-     묶음(1~5주). 1주가 $300을 넘는 초고가주는 시드로 겨루기 어려워 출품 풀에서 건너뛴다.
-     달러 지갑(`cash_usd`)으로 입찰(호가 $1).
+   - 국장: 통화 KRW, 실제 주가 기준 15만 원 안팎 묶음. 시작가는 실제 가치(주가×수량)의
+     **50~80%**에서 1,000원 단위로 뽑아 언제나 실제 가치보다 싸다. 원화 지갑(`cash_krw`)으로
+     입찰(호가 1,000원). 시세를 못 받은 날만 4만~25만 원에서 임의로 뽑는다.
+   - 미장: 통화 USD, 실제 주가 기준 $110 안팎 묶음(1~5주). 시작가는 실제 가치의 **50~80%**에서
+     $1 단위로 뽑는다. 1주가 $300을 넘는 초고가주는 시드로 겨루기 어려워 출품 풀에서 건너뛴다.
+     달러 지갑(`cash_usd`)으로 입찰(호가 $1). 시세를 못 받은 날만 $30~$200에서 임의로 뽑는다.
    경매 중에는 실제 시세를 보여 주지 않는다(낙찰 뒤 보유 주식에서 실제 현재가를 본다).
 3. **공개 경쟁 입찰**: 첫 입찰은 시작가 이상, 이후는 현재 최고가 + 호가 단위 이상. 입찰가는 즉시
    **예치(해당 통화 지갑에서 차감)** 되고, 더 높은 입찰이 들어오면 직전 최고가 입찰자에게 **즉시
@@ -51,8 +52,8 @@ SEED_KRW = auction_store.DEFAULT_SEED_KRW
 MIN_BID_STEP_KRW = auction_store.MIN_BID_STEP_KRW
 MIN_BID_STEP_USD = auction_store.MIN_BID_STEP_USD
 DAILY_SLOTS = auction_store.DAILY_SLOTS
-# 시작가 범위 — 실제 주가와 무관하게 프로그램이 이 범위에서 임의로 정한다(국장 1,000원 단위,
-# 미장 $1 단위).
+# 시작가 fallback 범위 — 실제 시세를 못 받았을 때만 이 범위에서 임의로 정한다(국장 1,000원
+# 단위, 미장 $1 단위). 시세를 받으면 시작가는 실제 가치(주가×수량)의 50~80%가 된다.
 START_PRICE_MIN_KRW = 40_000
 START_PRICE_MAX_KRW = 250_000
 START_PRICE_MIN_USD = 30
@@ -291,6 +292,25 @@ def random_start_price_usd(rng: random.Random | None = None) -> float:
     return float(chooser.randrange(START_PRICE_MIN_USD, START_PRICE_MAX_USD + 1, 1))
 
 
+def start_price_for_value(total_value: float, step: int, floor: float,
+                          rng: random.Random | None = None) -> float | None:
+    """실제 가치(주가×수량)의 50~80%에서 시작가를 뽑는다 — 언제나 실제 가치보다 낮다.
+
+    `step` 단위로 맞춘다(국장 1,000원·미장 $1). 가치가 너무 작아 50~80% 구간에 값이 하나도
+    없으면 `None`을 돌려주고, 호출부가 시세 없음과 같은 fallback을 쓴다.
+    """
+    if total_value <= 0 or not math.isfinite(total_value):
+        return None
+    low = max(floor, int(total_value * 0.50) // step * step)
+    high = max(low, int(total_value * 0.80) // step * step)
+    if high >= total_value:            # 시작가가 실제 가치를 넘지 않도록 한 칸 내린다
+        high = int(total_value - step) // step * step
+    if high < low:
+        return None
+    chooser = rng or random.Random()
+    return float(chooser.randrange(int(low), int(high) + step, step))
+
+
 def real_price(ticker: str) -> tuple[float | None, str]:
     """실제 현재가(국장 원·미장 달러) — 실시간 우선, 실패하면 최근 일봉 종가. `(가격, 출처)`."""
     try:
@@ -392,15 +412,23 @@ def _pick_lot(rng: random.Random | None, exclude: set[str],
 
 
 def _lot_numbers(row: dict, price: float | None, rng: random.Random | None) -> dict:
-    """시장별 수량·시작가·통화."""
+    """시장별 수량·시작가·통화 — 시작가는 실제 가치(주가×수량)의 50~80%.
+
+    시세를 못 받았을 때(`price`가 없거나 0 이하)만 예전처럼 범위에서 임의로 뽑는다.
+    """
     market = _row_market(row)
+    known = price is not None and float(price) > 0
     if market == auction_store.MARKET_US:
+        shares = bundle_shares_usd(price)
+        start = start_price_for_value(float(price) * shares, 1, 1, rng) if known else None
         return {"market": market, "currency": auction_store.CURRENCY_USD,
-                "shares": bundle_shares_usd(price),
-                "start_price": random_start_price_usd(rng)}
+                "shares": shares,
+                "start_price": start if start is not None else random_start_price_usd(rng)}
+    shares = bundle_shares(price, rng)
+    start = start_price_for_value(float(price) * shares, 1_000, 1_000, rng) if known else None
     return {"market": auction_store.MARKET_KR, "currency": auction_store.CURRENCY_KRW,
-            "shares": bundle_shares(price, rng),
-            "start_price": random_start_price(rng)}
+            "shares": shares,
+            "start_price": start if start is not None else random_start_price(rng)}
 
 
 def open_round(user_id: int | None = None, db_path: str | None = None,
