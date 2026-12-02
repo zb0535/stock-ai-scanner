@@ -695,6 +695,25 @@ def reset_user(user_id: int, db_path: str | None = None) -> dict:
     return get_account(uid, db_path)
 
 
+def delete_user(user_id: int, db_path: str | None = None) -> dict:
+    """(계정 삭제 시) 한 유저의 경매 기록을 모두 지운다 — 모의투자 계정 삭제와 함께 부른다.
+
+    지운 유저가 진행 중인 라운드의 최고가 입찰자였다면 라운드의 최고가를 비운다(예치금은 계좌와
+    함께 사라지므로, 남은 사람들이 다시 그 금액부터 입찰할 수 있게 한다).
+    """
+    uid = int(user_id)
+    with _connection(db_path, write=True) as (conn, backend):
+        conn.execute(_sql(f"DELETE FROM {TABLE_BIDS} WHERE user_id = ?", backend), (uid,))
+        conn.execute(_sql(f"DELETE FROM {TABLE_TRADES} WHERE user_id = ?", backend), (uid,))
+        conn.execute(_sql(f"DELETE FROM {TABLE_POSITIONS} WHERE user_id = ?", backend), (uid,))
+        conn.execute(_sql(f"DELETE FROM {TABLE_ACCOUNTS} WHERE user_id = ?", backend), (uid,))
+        conn.execute(_sql(
+            f"UPDATE {TABLE_ROUNDS} SET top_price_krw = NULL, top_user_id = NULL,"
+            " top_nickname = '' WHERE status = ? AND top_user_id = ?", backend),
+            (ROUND_OPEN, uid))
+    return {"ok": True, "user_id": uid}
+
+
 def reset_all(db_path: str | None = None) -> dict:
     """(테스트용) 경매 테이블을 모두 비운다 — 모의투자 데이터는 건드리지 않는다."""
     with _connection(db_path, write=True) as (conn, backend):

@@ -1653,6 +1653,12 @@ def paper_delete_account(account_id: str, request: Request):
             "code": "cannot_delete_admin", "message": "관리자 계정은 삭제할 수 없어요."})
     try:
         result = paper_store.delete_user_accounts(owner["user_id"])
+        try:  # 그 계정의 경매 게임 계좌·입찰·보유도 함께 정리한다(모의투자와 별도 테이블)
+            result["auction"] = auction_store.delete_user(owner["user_id"])
+            auction.clear_caches()
+        except Exception as exc:
+            logger.warning("경매 계정 정리 실패(user %s): %s: %s", owner["user_id"],
+                           type(exc).__name__, str(exc)[:160])
         try:  # 그 계정의 스크리너 추천·성적표 기록도 함께 정리한다
             result["recommendations_removed"] = history_store.delete_user_recommendations(
                 owner["user_id"])

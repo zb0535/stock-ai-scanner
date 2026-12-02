@@ -649,6 +649,26 @@ class StateTests(AuctionCase):
         self.assertIsNone(plain["admin"])
 
 
+class AccountDeleteTests(AuctionCase):
+    def test_deleting_user_clears_auction_side(self):
+        me = self.user("민수")
+        round_row = self.open_round(now=kst(hour=10))
+        auction.place_bid(me, round_row["id"], round_row["start_price_krw"], self.db_path)
+        self.assertEqual(len(auction.leaderboard(self.db_path, force=True)), 1)
+
+        auction_store.delete_user(me["id"], self.db_path)
+        self.assertEqual(auction_store.list_positions(me["id"], self.db_path), [])
+        self.assertEqual(auction_store.list_trades(me["id"], 5, self.db_path), [])
+        auction.clear_caches()
+        self.assertEqual(auction.leaderboard(self.db_path, force=True), [])
+        fresh = auction_store.get_round(round_row["id"], self.db_path)
+        self.assertIsNone(fresh["top_price_krw"])       # 지운 유저의 최고가도 비운다
+        self.assertEqual(fresh["top_nickname"], "")
+        # 남은 사람이 같은 시작가로 다시 입찰할 수 있다.
+        other = self.user("지현")
+        auction.place_bid(other, round_row["id"], round_row["start_price_krw"], self.db_path)
+
+
 # ---------------------------------------------------------------------------
 # 9. HTTP API (인증·권한·응답)
 # ---------------------------------------------------------------------------
