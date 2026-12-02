@@ -12,6 +12,7 @@ import {
 } from "recharts";
 import "./App.css";
 import PaperTradingView from "./PaperTrading";
+import AuctionView from "./Auction";
 import AdminView from "./Admin";
 import AskStockView from "./AskStock";
 import LoginGate from "./LoginGate";
@@ -539,6 +540,15 @@ export default function App() {
           >
             🤖 AI 모의투자
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={view === "auction"}
+            className={`app-tab app-tab-auction ${view === "auction" ? "active" : ""}`}
+            onClick={() => setView("auction")}
+          >
+            🔨 경매 게임
+          </button>
           {session.isAdmin && (
             <button
               type="button"
@@ -556,6 +566,12 @@ export default function App() {
           <AskStockView />
         ) : view === "admin" && session.isAdmin ? (
           <AdminView key={`admin-${session.userId}`} session={session} onUnauthorized={handleLogout} />
+        ) : view === "auction" ? (
+          <AuctionView
+            key={`auction-${session.userId}`}
+            session={session}
+            onUnauthorized={handleLogout}
+          />
         ) : view === "paper" ? (
           <PaperTradingView
             key={`paper-${session.userId}`}

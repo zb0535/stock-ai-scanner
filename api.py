@@ -31,6 +31,8 @@ import sector_pe
 import stock_ask
 import paper_auth
 import paper_store
+import auction_store
+import auction
 import broker
 import broker_credentials
 import paper_trading
@@ -114,6 +116,13 @@ async def lifespan(_app: FastAPI):
     except Exception as exc:  # 저장소 장애가 기동을 막지 않게
         logger.warning("모의투자 계좌 초기화 실패: %s: %s", type(exc).__name__, str(exc)[:200])
     paper_trading.start_auto(ai_call=_paper_ai_call)
+    # 🔨 경매 게임 — 스키마·기본 시간(09:00~18:00)을 확인하고, 백그라운드 루프를 건다.
+    # 루프의 첫 tick이 놓친 오픈/마감을 DB 상태로 복구하고, 이후 30초마다 확인한다.
+    try:
+        auction_store.init_store()
+    except Exception as exc:
+        logger.warning("경매 저장소 초기화 실패: %s: %s", type(exc).__name__, str(exc)[:200])
+    auction.start_scheduler()
     # 첫 탭부터 빠르게: 20초 뒤 상태 스냅샷을 만들고, 이후 60초마다 새로 채워 둔다
     # (사용자가 앱을 열면 캐시를 바로 받는다 — 가장 오래된 값도 1분 안쪽).
     paper_trading.start_status_warm()
@@ -121,6 +130,7 @@ async def lifespan(_app: FastAPI):
         yield
     finally:
         paper_trading.stop_auto()
+        auction.stop_scheduler()
         sp500_scanner.stop_prewarm()
         kospi200_scanner.stop_prewarm()
 
@@ -586,6 +596,7 @@ def health():
                          "ttl_sec": realtime_quotes.REALTIME_TTL},
             "extended_quotes": extended_quotes.status(),
             "paper_auto": paper_trading.auto_status(),
+            "auction_scheduler": auction.scheduler_status(),
             "broker": _health_broker(),
             "broker_credentials": _health_broker_credentials(),
             "fcm": _health_fcm(),
@@ -2286,3 +2297,173 @@ def paper_fcm_test(request: Request):
         logger.exception("테스트 푸시 실패: %s", exc)
         raise HTTPException(status_code=503, detail="push_failed")
     return {"ok": result.get("sent", 0) > 0 or not result.get("configured", False), **result}
+
+
+# --- 🔨 경매 게임 -------------------------------------------------------------
+#
+# 모의투자와 **완전히 분리된** 경매 전용 계좌(시드 100만 원)·입찰·보유 주식. 로그인(PIN 세션)만
+# 같이 쓴다. 매일 1종목(코스피 200)을 프로그램이 임의 시작가로 올리고, 공개 경쟁 입찰로 낙찰한다.
+#   GET  /api/auction/state           내 계좌·보유(실제 국장가 평가)·현재 라운드·랭킹·시간표
+#   POST /api/auction/bid             공개 경쟁 입찰(예치·반환은 한 트랜잭션)
+#   POST /api/auction/sell            낙찰 보유 주식 실제 국장 현재가 매도
+#   POST /api/auction/admin/settings  (관리자) 경매 오픈·마감 시각 저장
+#   POST /api/auction/admin/open      (관리자) 지금 새 경매 열기
+#   POST /api/auction/admin/close     (관리자) 현재 경매 즉시 마감·낙찰 처리
+
+
+def _auction_error(exc: auction.AuctionError) -> HTTPException:
+    """`AuctionError` → HTTP 응답(상태·code·사람이 읽는 문장)."""
+    detail = {"code": exc.code, "message": exc.message}
+    if exc.extra:
+        detail.update(exc.extra)
+    return HTTPException(status_code=exc.status, detail=detail)
+
+
+@app.get("/api/auction/state")
+def auction_state(request: Request, fresh: bool = False):
+    """🔨 경매 화면 전체 — 내 경매 계좌·보유(실제 국장 현재가 평가)·거래, 현재/최근 라운드의
+    종목·수량·시작가·현재 최고가·최고가 입찰자 닉네임·입찰 내역, 경매 랭킹, 오픈/마감 시간표.
+
+    `fresh=1`이면 시세·랭킹 캐시(8초)를 버리고 새로 계산한다.
+    토큰이 없거나 만료면 401이다.
+    """
+    user = _paper_user(request)
+    try:
+        if fresh:
+            auction.clear_caches()
+            auction.leaderboard(force=True)
+        return auction.state(user)
+    except auction.AuctionError as exc:
+        raise _auction_error(exc) from exc
+    except Exception as exc:
+        logger.exception("경매 상태 조회 실패: %s", exc)
+        raise HTTPException(status_code=503, detail={
+            "code": "storage_unavailable", "message": "경매 상태를 불러오지 못했어요."})
+
+
+class AuctionBidRequest(BaseModel):
+    """`POST /api/auction/bid` — 대상 라운드와 입찰 금액(원)."""
+
+    round_id: int | None = None
+    amount_krw: float | None = None
+
+
+@app.post("/api/auction/bid")
+def auction_bid(req: AuctionBidRequest, request: Request):
+    """공개 경쟁 입찰 1건 — 첫 입찰은 시작가 이상, 이후는 현재 최고가 + 1,000원 이상.
+
+    입찰 금액은 내 경매 계좌에서 즉시 예치(차감)되고, 더 높은 입찰이 들어오면 직전 최고가
+    입찰자에게 즉시 반환한다. 가용 현금이 모자라면 400(`insufficient_cash`)이다.
+    """
+    user = _paper_user(request)
+    if not req.round_id:
+        latest = auction_store.latest_round()
+        if not latest:
+            raise HTTPException(status_code=404, detail={
+                "code": "round_not_found", "message": "지금 열린 경매가 없어요."})
+        round_id = int(latest["id"])
+    else:
+        round_id = int(req.round_id)
+    try:
+        result = auction.place_bid(user, round_id, req.amount_krw)
+    except auction.AuctionError as exc:
+        raise _auction_error(exc) from exc
+    except Exception as exc:
+        logger.exception("경매 입찰 실패: %s", exc)
+        raise HTTPException(status_code=503, detail={
+            "code": "storage_unavailable", "message": "입찰을 처리하지 못했어요."})
+    return {"ok": True, "round_id": round_id, **result}
+
+
+class AuctionSellRequest(BaseModel):
+    """`POST /api/auction/sell` — 낙찰 보유 주식 매도(수량을 비우면 전량)."""
+
+    ticker: str | None = None
+    shares: int | None = None
+
+
+@app.post("/api/auction/sell")
+def auction_sell(req: AuctionSellRequest, request: Request):
+    """낙찰받은 경매 보유 주식을 **실제 국장 현재가**로 시장가 매도해 현금화한다.
+
+    수수료 0.015% + 증권거래세 0.18%(모의투자 한국 계좌와 같은 정책)를 떼고 현금으로 들어온다.
+    """
+    user = _paper_user(request)
+    if not (req.ticker or "").strip():
+        raise HTTPException(status_code=400, detail={
+            "code": "position_not_found", "message": "매도할 종목을 지정해 주세요."})
+    try:
+        result = auction.sell(user["id"], req.ticker, req.shares)
+    except auction.AuctionError as exc:
+        raise _auction_error(exc) from exc
+    except Exception as exc:
+        logger.exception("경매 매도 실패: %s", exc)
+        raise HTTPException(status_code=503, detail={
+            "code": "storage_unavailable", "message": "매도를 처리하지 못했어요."})
+    auction.clear_caches()
+    return {"ok": True, **result}
+
+
+class AuctionSettingsRequest(BaseModel):
+    """`POST /api/auction/admin/settings` — 경매 오픈·마감 시각(`"HH:MM"`, KST)."""
+
+    open_time: str | None = None
+    close_time: str | None = None
+
+
+@app.post("/api/auction/admin/settings")
+def auction_admin_settings(req: AuctionSettingsRequest, request: Request):
+    """관리자 — 경매 오픈·마감 시각 저장(DB 영속화). 진행 중인 라운드의 마감도 새 시각으로 맞춘다.
+
+    미인증 401 · 비관리자 403(`admin_only`) · 잘못된 시간 400(`time_invalid`·`time_range_invalid`).
+    """
+    _paper_admin(request, "경매 설정은 관리자 계정에서만 바꿀 수 있어요.")
+    if req.open_time is None and req.close_time is None:
+        raise HTTPException(status_code=400, detail={
+            "code": "time_invalid", "message": "오픈·마감 시각 중 하나는 보내 주세요."})
+    try:
+        saved = auction.save_schedule(req.open_time, req.close_time)
+    except auction.AuctionError as exc:
+        raise _auction_error(exc) from exc
+    except Exception as exc:
+        logger.exception("경매 설정 저장 실패: %s", exc)
+        raise HTTPException(status_code=503, detail={
+            "code": "storage_unavailable", "message": "경매 설정을 저장하지 못했어요."})
+    return {"ok": True, **saved}
+
+
+@app.post("/api/auction/admin/open")
+def auction_admin_open(request: Request):
+    """관리자 — 지금 바로 새 경매를 연다(임의 국장 종목 1개, 임의 시작가).
+
+    입찰이 걸리지 않은 진행 중 경매는 유찰로 정리하고 새로 연다. 입찰이 있는 경매는
+    409(`round_already_open`) — 먼저 '즉시 마감'으로 정산해야 한다.
+    """
+    _paper_admin(request, "경매 오픈은 관리자 계정에서만 할 수 있어요.")
+    try:
+        opened = auction.admin_open()
+    except auction.AuctionError as exc:
+        raise _auction_error(exc) from exc
+    except Exception as exc:
+        logger.exception("경매 즉시 오픈 실패: %s", exc)
+        raise HTTPException(status_code=503, detail={
+            "code": "storage_unavailable", "message": "새 경매를 열지 못했어요."})
+    auction.clear_caches()
+    return {"ok": True, "round": opened}
+
+
+@app.post("/api/auction/admin/close")
+def auction_admin_close(request: Request):
+    """관리자 — 현재 경매를 즉시 마감하고 낙찰(또는 유찰) 처리한다(낙찰자에게 푸시)."""
+    _paper_admin(request, "경매 마감은 관리자 계정에서만 할 수 있어요.")
+    try:
+        result = auction.admin_close()
+    except auction.AuctionError as exc:
+        raise _auction_error(exc) from exc
+    except Exception as exc:
+        logger.exception("경매 즉시 마감 실패: %s", exc)
+        raise HTTPException(status_code=503, detail={
+            "code": "storage_unavailable", "message": "경매를 마감하지 못했어요."})
+    auction.clear_caches()
+    auction.leaderboard(force=True)
+    return {"ok": True, **result}

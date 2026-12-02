@@ -454,6 +454,33 @@ def notify_hold(market: str, reason: str | None = None, db_path: str | None = No
                 "error": "push_failed"}
 
 
+def build_auction_win_message(round_row: dict) -> dict:
+    """🔨 경매 낙찰 알림 문구 — 제목 `🔨 경매 낙찰!`, 본문 `{종목명} {수량}주 — {낙찰가}원`."""
+    name = _display_name(round_row)
+    shares = _shares(round_row.get("shares"))
+    amount = _won(round_row.get("winning_bid_krw"))
+    return {
+        "title": "🔨 경매 낙찰!",
+        "body": f"{name} {shares}주 — {amount}원",
+        "data": {"screen": "auction", "market": "KR",
+                 "ticker": str(round_row.get("ticker") or "").upper(),
+                 "round_id": str(round_row.get("round_id") or "")},
+    }
+
+
+def notify_auction_win(round_row: dict, db_path: str | None = None,
+                       user_id: int | None = None) -> dict:
+    """경매 낙찰 확정 직후 — 낙찰자 기기로만 푸시한다. 실패는 마감 결과를 깨지 않는다."""
+    try:
+        message = build_auction_win_message(round_row)
+        return _dispatch(message["title"], message["body"], message["data"],
+                         db_path, user_id)
+    except Exception as exc:  # 발송은 부가 기능
+        logger.warning("낙찰 푸시 처리 실패: %s: %s", type(exc).__name__, str(exc)[:200])
+        return {"configured": False, "sent": 0, "failed": 0, "removed": 0, "tokens": 0,
+                "error": "push_failed"}
+
+
 def send_test(db_path: str | None = None, user_id: int | None = None) -> dict:
     """`POST /api/paper/fcm/test` — 이 유저의 등록 기기로 테스트 푸시 1건. 체결·계좌에는 손대지 않는다."""
     title = "🔔 테스트 알림 · AI 모의투자"
