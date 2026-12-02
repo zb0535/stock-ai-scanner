@@ -152,6 +152,11 @@ yfinance 실시간 주가·재무 데이터와 Gemini AI를 결합한 종목 스
     - **🏆 `GET /api/paper/leaderboard`**: 로그인한 유저에게 모든 지인의 `nickname`·미국/한국/합산 수익률·총자산·순위를
       합산 수익률 내림차순으로 돌려준다. 시세·환율은 **한 번만** 조회해 전원을 평가하고(`PAPER_RANK_TTL` 기본 90초 캐시, 상태 예열 루프가 60초마다 함께 미리 계산), PIN·토큰·
       실계좌 비밀값은 응답에 절대 넣지 않는다(랭킹 전용 `accounts_bulk` 1회 연결).
+    - **🟢 실시간 접속 중인 사람(v2.22)**: `user_presence` 표에 마지막 활동 시각을 남긴다(인증 요청마다 15초 스로틀,
+      `POST /api/presence/ping`은 45초 주기 하트비트, `/api/presence/leave`는 탭 닫기·로그아웃 시 즉시 오프라인).
+      접속 중 기준은 **최근 120초**. `GET /api/auction/state`에는 `online_users`·`online_count`와 랭킹 행별
+      `is_online`, `GET /api/paper/leaderboard`에도 같은 값, `GET /api/paper/admin/users`에는 유저별
+      `is_online`·`last_seen_at`이 실린다(랭킹 캐시 밖에서 매번 새로 칠한다).
     - **자동 실행**: 활성 유저 전체의 미국/한국 계좌를 한국 15:40 · 미국 06:20 KST에 하루 1회
       순서대로 돌린다. 같은 `(시장, 전략)`의 스크리너 후보는 한 번만 수집해 모든 유저가 재사용하고,
       계좌 사이마다 `memory_guard.headroom`(32MB)을 확인해 Render 512MB에서 메모리 피크가 겹치지 않게
@@ -355,7 +360,8 @@ yfinance 실시간 주가·재무 데이터와 Gemini AI를 결합한 종목 스
 - **낙찰 알림(FCM)**: 국장 `{종목명} {수량}주 — ₩{낙찰가}원`, 미장 `{종목명} {수량}주 — ${낙찰가}`.
 - API: `GET /api/auction/state` · `POST /api/auction/bid`(`amount` 또는 `amount_krw`) ·
   `POST /api/auction/exchange` · `POST /api/auction/sell` ·
-  `POST /api/auction/admin/{settings,open,close,reset}`(관리자 403).
+  `POST /api/auction/admin/{settings,open,close,reset}`(관리자 403) ·
+  `POST /api/presence/{ping,leave}`(🟢 접속 표시).
 
 ## 브로커 구조 (모의투자 → 실계좌)
 - **주문은 전부 `broker.py`의 어댑터를 지난다.** 전략·후보·현금 한도 같은 판단은
