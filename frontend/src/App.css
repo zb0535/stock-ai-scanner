@@ -2498,3 +2498,6 @@ textarea:focus {
 .auction-hero.is-booting h2 { margin-bottom: 8px; }
 .auction-hero.is-booting .auction-banner { margin-top: 12px; }
 .auction-retry { margin-top: 14px; position: relative; z-index: 1; }
+
+/* 오른쪽 칸(전리품 + 랭킹) — 왼쪽 입찰 콘솔과 높이를 맞추고 빈 공간을 줄인다. */
+.auction-side { display: flex; flex-direction: column; gap: 14px; min-width: 0; }

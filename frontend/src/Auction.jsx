@@ -492,7 +492,8 @@ export default function AuctionView({ session, onUnauthorized }) {
           </div>
         </section>
 
-        {/* ---------- 전리품(보유 주식) ---------- */}
+        {/* ---------- 오른쪽 칸: 전리품 + 랭킹 ---------- */}
+        <div className="auction-side">
         <section className="auction-loot-wrap">
           <div className="auction-card-head">
             <h3>🎒 내 전리품</h3>
@@ -575,8 +576,6 @@ export default function AuctionView({ session, onUnauthorized }) {
             </div>
           ) : null}
         </section>
-      </div>
-
       {/* ---------- 랭킹 ---------- */}
       <section className="auction-rank">
         <div className="auction-card-head">
@@ -617,6 +616,9 @@ export default function AuctionView({ session, onUnauthorized }) {
           <p className="auction-empty-line">랭킹은 경매장에 들어온 사람부터 차례로 쌓여요.</p>
         )}
       </section>
+
+        </div>
+      </div>
 
       {/* ---------- 관리자 설정 ---------- */}
       {data?.admin ? (
