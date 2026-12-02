@@ -31,6 +31,7 @@ import sector_pe
 import stock_ask
 import paper_auth
 import paper_store
+import presence
 import auction_store
 import auction
 import broker
@@ -1338,8 +1339,10 @@ def _ask_caller(request: Request) -> dict | None:
     payload = paper_auth.verify_token(token)
     if not payload:
         return None
-    return {"id": int(payload["user_id"]), "nickname": payload.get("nickname") or "",
-            "is_admin": bool(payload.get("is_admin"))}
+    caller = {"id": int(payload["user_id"]), "nickname": payload.get("nickname") or "",
+              "is_admin": bool(payload.get("is_admin"))}
+    presence.touch(caller["id"])   # 🟢 주식 질문도 접속 활동이다(스로틀됨).
+    return caller
 
 
 def _ask_usage_keys(request: Request, caller: dict | None) -> list[str]:
@@ -1466,8 +1469,11 @@ def _paper_user(request: Request) -> dict:
             "message": "로그인이 만료됐어요. 닉네임과 PIN으로 다시 로그인해 주세요.",
         })
     # 서명이 확인된 토큰의 값만 쓴다 — 요청마다 DB를 열지 않아 status가 빨라진다.
-    return {"id": payload["user_id"], "nickname": payload["nickname"],
+    user = {"id": payload["user_id"], "nickname": payload["nickname"],
             "is_admin": payload["is_admin"]}
+    # 🟢 접속 중 표시 — 인증된 요청이면 마지막 활동 시각을 남긴다(15초 스로틀, 실패해도 무시).
+    presence.touch(user["id"])
+    return user
 
 
 def _paper_value_error(exc: ValueError) -> HTTPException:
@@ -1744,6 +1750,7 @@ def paper_admin_users(request: Request, fresh: bool = False):
     try:
         body = paper_trading.admin_users(fresh=bool(fresh))
         body["grants"] = paper_store.list_grants(limit=20)
+        presence.decorate_admin_users(body)
     except Exception as exc:
         logger.exception("관리자 유저 목록 실패: %s", exc)
         raise HTTPException(status_code=503, detail={
@@ -1841,6 +1848,8 @@ def paper_leaderboard(request: Request, fresh: bool = False):
         logger.exception("모의투자 랭킹 계산 실패: %s", exc)
         raise HTTPException(status_code=503, detail="paper_storage_unavailable")
     body["me"] = user["id"]
+    # 🟢 접속 중 — 랭킹은 30초 캐시지만 접속 표시는 캐시 밖에서 매번 새로 칠한다.
+    presence.decorate_body(body)
     return body
 
 
@@ -1864,6 +1873,32 @@ def paper_leaderboard_profile(user_id: int, request: Request):
         raise HTTPException(status_code=404, detail={
             "code": "user_not_found", "message": "그 지인의 계좌를 찾지 못했어요."})
     return body
+
+
+# --- 🟢 접속 중인 사람 ---------------------------------------------------------
+
+
+@app.post("/api/presence/ping")
+def presence_ping(request: Request):
+    """🟢 하트비트 — 로그인한 사람의 마지막 활동 시각을 지금으로 남긴다.
+
+    웹·앱은 화면이 보이는 동안 45초마다 부른다. 기준은 최근 `WINDOW_SEC`(120초)이고,
+    응답에는 내 접속 시각과 지금 접속 중인 수만 넣는다(토큰 없으면 401).
+    """
+    user = _paper_user(request)
+    return presence.ping_payload(user)
+
+
+@app.post("/api/presence/leave")
+def presence_leave(request: Request):
+    """🟢 오프라인 처리 — 탭을 닫거나 로그아웃할 때 즉시 접속자 목록에서 뺀다.
+
+    실패해도 200(`ok`)으로 답한다 — 남은 시각은 2분 창이 지나면 저절로 사라진다.
+    """
+    user = _paper_user(request)
+    presence.leave(user["id"])
+    snap = presence.snapshot()
+    return {"ok": True, "user_id": int(user["id"]), "online_count": int(snap.get("count") or 0)}
 
 
 class PaperConfigureRequest(BaseModel):
@@ -2342,7 +2377,16 @@ def auction_state(request: Request, fresh: bool = False):
         if fresh:
             auction.clear_caches()
             auction.leaderboard(force=True)
-        return auction.state(user)
+        body = auction.state(user)
+        # 🟢 접속 중 — 경매 랭킹(8초 캐시)은 그대로 두고 접속 표시만 새로 칠한다.
+        snap = presence.snapshot()
+        presence.decorate_body(body.setdefault("leaderboard", {}), snap)
+        body["online_users"] = snap["users"]
+        body["online_count"] = snap["count"]
+        body["online_window_sec"] = snap["window_sec"]
+        if isinstance(body.get("user"), dict):
+            body["user"]["is_online"] = presence.is_online(snap, user["id"])
+        return body
     except auction.AuctionError as exc:
         raise _auction_error(exc) from exc
     except Exception as exc:

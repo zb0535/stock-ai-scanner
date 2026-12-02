@@ -71,6 +71,9 @@ PROTECTED = [
     ("DELETE", "/api/paper/accounts/3", None),
     ("POST", "/api/paper/password", {"current_pin": "1234", "new_pin": "5678"}),
     ("POST", "/api/paper/password", {"user_id": 2, "new_pin": "5678"}),
+    # v2.22 — 🟢 접속 표시(하트비트·오프라인)도 로그인 필수다.
+    ("POST", "/api/presence/ping", None),
+    ("POST", "/api/presence/leave", None),
 ]
 
 
@@ -212,7 +215,9 @@ class AuthRequiredTests(unittest.TestCase):
         headers = {HEADER: self.friend_token()}
         for method, path, body in [("GET", "/api/paper/status", None),
                                    ("GET", "/api/paper/leaderboard", None),
-                                   ("GET", "/api/paper/fcm/status", None)]:
+                                   ("GET", "/api/paper/fcm/status", None),
+                                   ("POST", "/api/presence/ping", None),
+                                   ("POST", "/api/presence/leave", None)]:
             with self.subTest(method=method, path=path):
                 self.assertEqual(self.call(method, path, body, headers=headers).status_code, 200)
 

@@ -2707,3 +2707,77 @@ textarea:focus {
 @media (max-width: 980px) {
   .auction-lots { grid-template-columns: 1fr; }
 }
+
+/* ---------- 🟢 접속 중인 사람 (v2.22) ---------- */
+.online-badge {
+  position: relative;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.online-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 11px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #86efac;
+  background: rgba(16, 185, 129, 0.12);
+  border: 1px solid rgba(16, 185, 129, 0.34);
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.online-pill b { color: #f0fdf4; font-variant-numeric: tabular-nums; }
+.online-pill:hover { background: rgba(16, 185, 129, 0.2); }
+.online-pill.empty { color: #94a3b8; background: rgba(148, 163, 184, 0.1); border-color: rgba(148, 163, 184, 0.24); }
+.online-pill.empty b { color: #cbd5f5; }
+.online-caret { font-size: 9px; color: #6ee7b7; }
+
+.online-pop {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 340px;
+  padding: 9px 11px;
+  background: rgba(8, 13, 26, 0.96);
+  border: 1px solid rgba(16, 185, 129, 0.26);
+  border-radius: 11px;
+}
+
+.online-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+
+.online-chip {
+  padding: 3px 8px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #d1fae5;
+  background: rgba(16, 185, 129, 0.16);
+  border: 1px solid rgba(16, 185, 129, 0.3);
+  border-radius: 999px;
+}
+
+.online-chip.admin { color: #c7d2fe; background: rgba(129, 140, 248, 0.16); border-color: rgba(129, 140, 248, 0.32); }
+.online-empty { font-size: 11px; color: #94a3b8; font-style: normal; }
+.online-note { font-size: 9.5px; color: #64748b; }
+
+.online-dot {
+  margin-right: 4px;
+  font-size: 8.5px;
+  line-height: 1;
+  vertical-align: middle;
+}
+
+.paper-rank-online { display: flex; justify-content: flex-end; margin-bottom: 8px; }
+.paper-rank-online .online-badge { margin-top: 0; align-items: flex-end; }
+
+.admin-online {
+  margin: 4px 0 0;
+  font-size: 11px;
+  color: #94a3b8;
+}
+.admin-online.is-online { color: #6ee7b7; font-weight: 700; }

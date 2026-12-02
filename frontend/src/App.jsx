@@ -24,6 +24,7 @@ import {
   readSession,
   saveSession,
 } from "./session";
+import { PRESENCE_HEARTBEAT_MS, leavePresence, pingPresence } from "./presence";
 
 // 종목 선택 모달의 시장 토글 값 (목록 출처: /api/sp500, /api/kospi200)
 const MARKET_US = "sp500";
@@ -206,6 +207,7 @@ export default function App() {
   };
 
   const handleLogout = () => {
+    leavePresence(session);   // 🟢 로그아웃하면 바로 오프라인으로
     clearSession();
     setSession(null);
     // 다른 계정으로 들어오면 스크리너·성적표 상태가 남지 않게 초기화한다.
@@ -217,6 +219,36 @@ export default function App() {
     setDetail(null);
     setView("screener");
   };
+
+  // 🟢 접속 중인 사람 — 로그인 상태에서 **화면이 보이는 동안** 45초마다 하트비트를 보낸다.
+  // (탭을 다른 창 뒤로 보내면 브라우저가 타이머를 며춰도, 다시 보이는 순간 바로 한 번 보낸다.)
+  useEffect(() => {
+    if (!session?.token) return undefined;
+    const beat = () => {
+      if (document.visibilityState !== "visible") return;
+      pingPresence(session);
+    };
+    beat();
+    const timer = setInterval(beat, PRESENCE_HEARTBEAT_MS);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") beat();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session?.token]);
+
+  // 탭을 닫거나 다른 페이지로 떠나면 오프라인으로 표시한다(2분을 기다리지 않게).
+  useEffect(() => {
+    if (!session?.token) return undefined;
+    const onLeave = () => { leavePresence(session); };
+    window.addEventListener("pagehide", onLeave);
+    return () => window.removeEventListener("pagehide", onLeave);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session?.token]);
 
   const [perf, setPerf] = useState(null);
   const [perfLoading, setPerfLoading] = useState(false);

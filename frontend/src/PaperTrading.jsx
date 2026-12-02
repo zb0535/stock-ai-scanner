@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { RealAccountCard, RealAccountModal } from "./RealAccount";
 import { API_BASE, apiError, authHeaders } from "./session";
+import OnlineBadge, { OnlineDot } from "./OnlineBadge";
 import {
   ResponsiveContainer,
   LineChart,
@@ -406,10 +407,14 @@ const kstDateTime = (iso) => {
 // 행을 누르면 그 친구의 보유 종목 팝업이 열리고, 관리자는 PIN 재설정·계정 삭제 버튼도 본다.
 // 🏆 지인 수익률 랭킹 — 순위·닉네임·AI 모드 배지·합산/미장/국장 수익률.
 //   PIN·토큰·전략은 서버가 보내지 않는다. 관리자용 조작(시드·PIN·삭제)은 🛠️ 관리자 페이지로 옮겼다.
-function LeaderboardCard({ rows, me, onOpenProfile }) {
+//   v2.22 — 접속 중인 사람은 닉네임 앞 초록 점(🟢)으로 표시한다.
+function LeaderboardCard({ rows, me, onlineCount = 0, onlineUsers = [], onOpenProfile }) {
   if (!rows?.length) return <div className="list-empty">아직 참가자가 없어요.</div>;
   return (
     <div className="paper-rank">
+      <div className="paper-rank-online">
+        <OnlineBadge count={onlineCount} users={onlineUsers} hint="지금 접속 중인 지인 보기" />
+      </div>
       <div className="table-scroll">
         <table className="paper-table paper-rank-table">
           <thead>
@@ -435,6 +440,7 @@ function LeaderboardCard({ rows, me, onOpenProfile }) {
                   {row.rank === 1 ? "🥇" : row.rank === 2 ? "🥈" : row.rank === 3 ? "🥉" : row.rank}
                 </td>
                 <td>
+                  <OnlineDot online={row.is_online} />
                   <b>{row.nickname}</b>
                   {row.is_admin && <span className="mini-tag">관리자</span>}
                   {row.user_id === me && <span className="mini-tag">나</span>}
@@ -745,6 +751,14 @@ export default function PaperTradingView({ session, onUnauthorized }) {
     setRunResult(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [market, session]);
+
+  // 랭킹을 펼쳐 둔 동안에는 60초마다 다시 받아 접속 중 표시를 새로 칠한다.
+  useEffect(() => {
+    if (!rankOpen || !session?.token) return undefined;
+    const timer = setInterval(() => loadRanking(), 60_000);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rankOpen, session?.token]);
 
   const saveSettings = async (reset = false) => {
     if (reset && !window.confirm(`${market === "KR" ? "한국" : "미국"} 계좌를 초기화할까요? 보유 종목·체결 내역이 모두 지워지고 같은 시드로 다시 시작합니다.`)) {
@@ -1791,13 +1805,17 @@ export default function PaperTradingView({ session, onUnauthorized }) {
         icon="🏆"
         title="수익률 랭킹"
         subtitle="미국·한국 두 계좌 합산 순위 · 행을 누르면 친구 보유 종목"
-        badge={ranking?.count ? `${ranking.count}명` : "아직 없음"}
+        badge={ranking?.count
+          ? `${ranking.count}명${ranking.online_count ? ` · 🟢${ranking.online_count}` : ""}`
+          : "아직 없음"}
         open={rankOpen}
         onToggle={() => setRankOpen(!rankOpen)}
       >
         <LeaderboardCard
           rows={ranking?.rows}
           me={session.userId}
+          onlineCount={ranking?.online_count || 0}
+          onlineUsers={ranking?.online_users || []}
           onOpenProfile={openFriendProfile}
         />
       </Accordion>

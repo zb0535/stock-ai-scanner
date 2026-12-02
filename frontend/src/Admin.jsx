@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { API_BASE, apiError, authHeaders } from "./session";
+import { OnlineDot } from "./OnlineBadge";
+import { timeAgo } from "./relativeTime";
 
 // 🛠️ 관리자 전용 페이지 — 모든 유저의 두 계좌를 한 화면에서 보고 시드를 지급·고정한다.
 //   일반 유저에게는 탭 자체가 보이지 않고, 서버도 관리자 토큰이 없으면 403을 준다.
@@ -581,6 +583,11 @@ export default function AdminView({ session, onUnauthorized }) {
             <em>계좌 {accountCount}개</em>
           </div>
           <div className="metric">
+            <span>접속 중</span>
+            <strong>🟢 {data?.online_count ?? 0}명</strong>
+            <em>최근 2분 안에 접속</em>
+          </div>
+          <div className="metric">
             <span>최근 지급</span>
             <strong>{won(grantedTotal)}</strong>
             <em>최근 {grants.length}건 합계</em>
@@ -620,6 +627,10 @@ export default function AdminView({ session, onUnauthorized }) {
                     합산 {won(row.total_value_krw)} ·{" "}
                     <span className={retClass(row.total_return_pct)}>{pct(row.total_return_pct)}</span> ·{" "}
                     {row.ai_mode_label || "-"} · 가입 {kstDateTime(row.created_at)}
+                  </p>
+                  <p className={`admin-online ${row.is_online ? "is-online" : ""}`}>
+                    <OnlineDot online={row.is_online} />
+                    {row.is_online ? "지금 접속 중" : `마지막 접속 ${timeAgo(row.last_seen_at)}`}
                   </p>
                 </div>
                 <div className="admin-user-actions">

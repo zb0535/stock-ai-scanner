@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { API_BASE, apiError, authHeaders } from "./session";
+import OnlineBadge, { OnlineDot } from "./OnlineBadge";
 
 // 🔨 경매 게임 v2.21 — 기존 모의투자(미국/한국 계좌)와 **완전히 별개**인 경매 전용 계좌만 다룬다.
 // 하루 3개 출품작(국장 🇰🇷 원화 / 미장 🇺🇸 달러)이 동시에 열리고, 계좌에는 원화·달러 지갑이 따로 있다.
@@ -402,6 +403,7 @@ export default function AuctionView({ session, onUnauthorized }) {
               상관없고, 낙찰 뒤 보유 주식에서 실제 현재가를 확인합니다. 국장은 원화, 미장은 달러
               지갑으로 입찰해요.
             </p>
+            <OnlineBadge count={data.online_count} users={data.online_users} />
           </div>
           <div className="auction-hero-right">
             {liveRounds.length ? (
@@ -517,7 +519,10 @@ export default function AuctionView({ session, onUnauthorized }) {
         <div className="auction-stat">
           <span>내 경매 순위</span>
           <strong>{myRank ? `${MEDALS[myRank.rank - 1] || ""} ${myRank.rank}위` : "—"}</strong>
-          <em>{ranking.length ? `참가 ${ranking.length}명` : "첫 참가자가 되어 보세요"}</em>
+          <em>
+            {ranking.length ? `참가 ${ranking.length}명` : "첫 참가자가 되어 보세요"}
+            {data.online_count ? ` · 🟢 접속 ${data.online_count}명` : ""}
+          </em>
         </div>
       </section>
 
@@ -855,6 +860,7 @@ export default function AuctionView({ session, onUnauthorized }) {
                       <tr key={row.user_id} className={row.is_me ? "me" : ""}>
                         <td className="rank-cell">{MEDALS[row.rank - 1] || `${row.rank}위`}</td>
                         <td>
+                          <OnlineDot online={row.is_online} />
                           {row.nickname}
                           {row.is_me ? <span className="mini-tag">나</span> : null}
                         </td>
