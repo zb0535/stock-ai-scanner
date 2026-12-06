@@ -387,8 +387,9 @@ class PushAndAutoTests(MultiUserCase):
 
     def test_auto_due_accounts_includes_other_users(self):
         a, _, _ = self.login("민수")
+        # 2026-12-01은 화요일 — 주말(토·일)은 자동 실행에서 빠지므로 평일로 본다.
         due = paper_trading.auto_due_accounts(
-            now=datetime(2026, 11, 28, 16, 0, tzinfo=paper_trading.KST))
+            now=datetime(2026, 12, 1, 16, 0, tzinfo=paper_trading.KST))
         uid_markets = {(uid, market) for uid, market in due}
         self.assertIn((a["id"], "KR"), uid_markets)
         self.assertIn((a["id"], "US"), uid_markets)

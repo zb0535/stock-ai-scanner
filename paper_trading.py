@@ -38,8 +38,10 @@
 `auto_due_markets()`가 KST 시각과 계좌별 `last_run_*_date`를 보고 지금 돌릴 시장을 알려준다.
 - 한국 계좌: 15:40 이후(한국 정규장 마감 15:30 + 여유) — 한국 종목만
 - 미국 계좌: 06:20 이후(미국 정규장 마감 16:00 ET = KST 05:00~06:00 + 여유) — 미국 종목만
+- **주말 제외**: `is_auto_trading_day()`가 그 시장의 요일을 보고 토·일에는 자동 실행을 건너뛴다
+  (한국은 KST 월~금, 미국은 **미국 동부시간** 월~금 — 한국 토요일 06:20은 미국 금요일 장 마감이다).
 `start_auto()`가 5분 간격으로 이 함수를 확인해 시장별로 하루 한 번씩 실행한다(`PAPER_AUTO=0`으로 끔).
-수동 `POST /api/paper/run`은 `force`를 주면 같은 날에도 다시 돈다.
+수동 `POST /api/paper/run`은 `force`를 주면 요일과 상관없이 같은 날에도 다시 돈다.
 """
 
 from __future__ import annotations
@@ -77,6 +79,13 @@ import stock_tools
 logger = logging.getLogger("paper_trading")
 
 KST = timezone(timedelta(hours=9))
+
+try:  # 미국 동부시간(서머타임 자동). tz 데이터가 없으면 EST 고정으로 물러난다.
+    from zoneinfo import ZoneInfo
+
+    US_EASTERN = ZoneInfo("America/New_York")
+except Exception:  # pragma: no cover - 표준 라이브러리 tz가 없는 극단 환경
+    US_EASTERN = timezone(timedelta(hours=-5))
 
 # --- 매매 규칙 ---------------------------------------------------------------
 STOP_LOSS_PCT = float(os.environ.get("PAPER_STOP_LOSS_PCT", "-8"))
@@ -2444,6 +2453,7 @@ def next_auto_info(account: dict, now: datetime | None = None) -> dict:
     # 지금 시각이 이미 지난 실행 시각이고 오늘 아직 안 돌았으면, 다음 일정이 아니라 '곧 실행'이다
     # (서버가 그 시각에 꺼져 있었다가 켜지면 자동 루프가 따라잡아 실행한다).
     if (current.hour * 60 + current.minute) >= hour * 60 + minute and \
+            is_auto_trading_day(scope, current) and \
             (account.get(f"last_run_{scope.lower()}_date") or "") != today and \
             _AUTO_FAILURES.get((scope, today), 0) < 3:
         return {"enabled": True, "market": scope,
@@ -2452,6 +2462,11 @@ def next_auto_info(account: dict, now: datetime | None = None) -> dict:
     target = current.replace(hour=hour, minute=minute, second=0, microsecond=0)
     done = (account.get(f"last_run_{scope.lower()}_date") or "") == target.date().isoformat()
     if target <= current or done:
+        target += timedelta(days=1)
+    # 주말에는 자동 실행이 없으니 안내도 다음 거래일로 넘긴다(최대 한 주).
+    for _ in range(7):
+        if is_auto_trading_day(scope, target):
+            break
         target += timedelta(days=1)
     return {"enabled": True, "market": scope,
             "at": target.isoformat(timespec="minutes"),
@@ -2688,6 +2703,29 @@ def admin_users(db_path: str | None = None, fresh: bool = False,
 # --- 자동 실행 ---------------------------------------------------------------
 
 
+def is_auto_trading_day(market: str, now: datetime | None = None) -> bool:
+    """그 시장의 자동 매매를 오늘 돌릴 요일인가 — 주말에는 자동 스케줄러를 건너뛴다.
+
+    - `KR`: KST 기준 월~금(`weekday() < 5`). 토·일은 자동 실행하지 않는다.
+    - `US`: **미국 동부시간** 기준 월~금(`eastern.weekday() < 5`). KST와 요일이 어긋나므로
+      KST 토요일 06:20은 미국 금요일 장 마감(ET 금 16:20)이라 실행하고(`True`),
+      KST 일요일 06:20(ET 토요일)·KST 월요일 06:20(ET 일요일)은 건너뛴다(`False`).
+
+    수동 실행(`trigger="manual"`·`force=True`)은 이 함수를 보지 않고 언제나 돈다 —
+    여기서는 자동 스케줄러(`auto_due_markets`·`auto_due_accounts`)만 막는다.
+    모르는 시장 값은 기존 동작을 지키려고 막지 않는다(`True`).
+    """
+    current = now or datetime.now(KST)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=KST)
+    scope = str(market or "").strip().upper()
+    if scope == "KR":
+        return current.astimezone(KST).weekday() < 5
+    if scope == "US":
+        return current.astimezone(US_EASTERN).weekday() < 5
+    return True
+
+
 def auto_due_markets(now: datetime | None = None) -> list[str]:
     """지금 자동 실행해야 할 시장 계좌 목록(계좌별 설정·시각·오늘 실행 여부).
 
@@ -2701,6 +2739,8 @@ def auto_due_markets(now: datetime | None = None) -> list[str]:
     minutes = current.hour * 60 + current.minute
     due: list[str] = []
     for market in ACCOUNT_ORDER:
+        if not is_auto_trading_day(market, current):  # 주말 — 자동 매매 없음
+            continue
         hour, minute = RUN_AT[market]
         if minutes < hour * 60 + minute:
             continue
@@ -2752,6 +2792,8 @@ def auto_due_accounts(now: datetime | None = None,
             continue
         by_market = {acc["market_scope"]: acc for acc in accounts.values()}
         for market in ACCOUNT_ORDER:
+            if not is_auto_trading_day(market, current):  # 주말 — 자동 매매 없음
+                continue
             hour, minute = RUN_AT[market]
             if minutes < hour * 60 + minute:
                 continue
