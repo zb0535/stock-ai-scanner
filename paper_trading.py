@@ -40,6 +40,8 @@
 - 미국 계좌: 06:20 이후(미국 정규장 마감 16:00 ET = KST 05:00~06:00 + 여유) — 미국 종목만
 - **주말 제외**: `is_auto_trading_day()`가 그 시장의 요일을 보고 토·일에는 자동 실행을 건너뛴다
   (한국은 KST 월~금, 미국은 **미국 동부시간** 월~금 — 한국 토요일 06:20은 미국 금요일 장 마감이다).
+  요일은 `now`가 아니라 **그날의 자동 실행 시각**(한국 15:40·미국 06:20)으로 판정한다 — 미국
+  계좌가 KST 월요일 오후(ET 월요일 새벽·장 닫힘)에 밀린 몫을 뒤늦게 사는 일이 없다.
 `start_auto()`가 5분 간격으로 이 함수를 확인해 시장별로 하루 한 번씩 실행한다(`PAPER_AUTO=0`으로 끔).
 수동 `POST /api/paper/run`은 `force`를 주면 요일과 상관없이 같은 날에도 다시 돈다.
 """
@@ -2450,16 +2452,17 @@ def next_auto_info(account: dict, now: datetime | None = None) -> dict:
     current = current.astimezone(KST)
     hour, minute = RUN_AT[scope]
     today = current.date().isoformat()
+    slot = current.replace(hour=hour, minute=minute, second=0, microsecond=0)
     # 지금 시각이 이미 지난 실행 시각이고 오늘 아직 안 돌았으면, 다음 일정이 아니라 '곧 실행'이다
     # (서버가 그 시각에 꺼져 있었다가 켜지면 자동 루프가 따라잡아 실행한다).
-    if (current.hour * 60 + current.minute) >= hour * 60 + minute and \
-            is_auto_trading_day(scope, current) and \
+    # 단 주말(미국은 동부시간 요일)에는 그날 몫이 없으니 '곧 실행'이 아니다.
+    if current >= slot and is_auto_trading_day(scope, slot) and \
             (account.get(f"last_run_{scope.lower()}_date") or "") != today and \
             _AUTO_FAILURES.get((scope, today), 0) < 3:
         return {"enabled": True, "market": scope,
                 "at": current.isoformat(timespec="minutes"),
                 "label": f"{label} 계좌 · 곧 자동 실행(오늘 몫 따라잡기)"}
-    target = current.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    target = slot
     done = (account.get(f"last_run_{scope.lower()}_date") or "") == target.date().isoformat()
     if target <= current or done:
         target += timedelta(days=1)
@@ -2713,6 +2716,10 @@ def is_auto_trading_day(market: str, now: datetime | None = None) -> bool:
 
     수동 실행(`trigger="manual"`·`force=True`)은 이 함수를 보지 않고 언제나 돈다 —
     여기서는 자동 스케줄러(`auto_due_markets`·`auto_due_accounts`)만 막는다.
+
+    스케줄러는 `now`가 아니라 **그날의 자동 실행 시각**(예: 미국 06:20)을 넣어 부른다.
+    그래야 KST 월요일 낮(ET 월요일 새벽·장 닫힘)처럼, 전날 밀린 미국 몫을 장이
+    닫힌 시각에 뒤늦게 사는 일이 없다 — 그날 몫은 그날 실행 시각의 요일로 정한다.
     모르는 시장 값은 기존 동작을 지키려고 막지 않는다(`True`).
     """
     current = now or datetime.now(KST)
@@ -2739,9 +2746,11 @@ def auto_due_markets(now: datetime | None = None) -> list[str]:
     minutes = current.hour * 60 + current.minute
     due: list[str] = []
     for market in ACCOUNT_ORDER:
-        if not is_auto_trading_day(market, current):  # 주말 — 자동 매매 없음
-            continue
         hour, minute = RUN_AT[market]
+        # 그날의 자동 실행 시각이 주말이면 그날은 건너뛴다(미국은 동부시간 요일로 본다).
+        if not is_auto_trading_day(market, current.replace(hour=hour, minute=minute,
+                                                          second=0, microsecond=0)):
+            continue
         if minutes < hour * 60 + minute:
             continue
         if _AUTO_FAILURES.get((market, today), 0) >= 3:
@@ -2792,9 +2801,11 @@ def auto_due_accounts(now: datetime | None = None,
             continue
         by_market = {acc["market_scope"]: acc for acc in accounts.values()}
         for market in ACCOUNT_ORDER:
-            if not is_auto_trading_day(market, current):  # 주말 — 자동 매매 없음
-                continue
             hour, minute = RUN_AT[market]
+            # 그날의 자동 실행 시각이 주말이면 그날은 건너뛴다(미국은 동부시간 요일로 본다).
+            if not is_auto_trading_day(market, current.replace(hour=hour, minute=minute,
+                                                              second=0, microsecond=0)):
+                continue
             if minutes < hour * 60 + minute:
                 continue
             if _AUTO_FAILURES.get(_failure_key(uid, market, today), 0) >= 3:

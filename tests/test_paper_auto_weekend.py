@@ -6,7 +6,9 @@
    - 미국(US): **미국 동부시간** 월~금 True → KST 토요일 06:20(미국 금요일 장 마감)은 True,
      KST 일요일 06:20(ET 토요일)·KST 월요일 06:20(ET 일요일)은 False, KST 화요일 06:20은 True
 2. `auto_due_markets`·`auto_due_accounts`가 주말에는 아무 계좌도 돌려주지 않는다
-   (평일에는 예전처럼 시각·설정만 본다 — 관리자·지인 계정 모두)
+   (평일에는 예전처럼 시각·설정만 본다 — 관리자·지인 계정 모두). 요일은 `now`가 아니라
+   **그날의 자동 실행 시각**(한국 15:40·미국 06:20)으로 판정하므로, KST 월요일 오후처럼
+   미국 장이 닫힌 시각에 밀린 미국 몫이 뒤늦게 돌아가는 일이 없다.
 3. 수동 실행(`POST /api/paper/run` → `run(force=...)`)은 주말에도 매매를 건너뛰지 않는다
 4. `next_auto_info` 안내도 다음 거래일을 가리킨다(주말 "곧 자동 실행"으로 잘못 안내하지 않는다)
 
@@ -109,12 +111,20 @@ class DueMarketsWeekendTests(WeekendCase):
         super().setUp()
         paper_store.init_store()
 
-    def test_no_market_is_due_on_saturday_or_sunday(self):
-        self.assertEqual(paper_trading.auto_due_markets(at(SAT, 16, 0)), [])
-        self.assertEqual(paper_trading.auto_due_markets(at(SUN, 16, 0)), [])
+    def test_saturday_only_the_us_account_is_due(self):
+        """토요일은 미국 계좌의 날이다(KST 토 06:20 = ET 금 16:20, 미국 금요일 장 마감)."""
+        self.assertEqual(paper_trading.auto_due_markets(at(SAT, 6, 21)), ["US"])
+        self.assertEqual(paper_trading.auto_due_markets(at(SAT, 16, 0)), ["US"])
+        self.assertEqual(paper_trading.auto_due_markets(at(SAT, 23, 0)), ["US"])
 
-    def test_saturday_morning_does_not_run_the_kr_account(self):
-        self.assertEqual(paper_trading.auto_due_markets(at(SAT, 15, 41)), [])
+    def test_saturday_never_runs_the_kr_account(self):
+        self.assertNotIn("KR", paper_trading.auto_due_markets(at(SAT, 15, 41)))
+        self.assertNotIn("KR", paper_trading.auto_due_markets(at(SAT, 23, 0)))
+
+    def test_sunday_has_no_auto_run_at_all(self):
+        for hour in (6, 15, 16, 23):
+            market_due = paper_trading.auto_due_markets(at(SUN, hour, 0))
+            self.assertEqual(market_due, [], f"{hour}시")
 
     def test_saturday_morning_still_runs_the_us_account(self):
         """"미국 금요일 장 마감" 몫은 KST 토요일 아침에 그대로 돈다."""
@@ -127,15 +137,20 @@ class DueMarketsWeekendTests(WeekendCase):
 
     def test_monday_morning_skips_us_but_runs_kr_after_close(self):
         self.assertEqual(paper_trading.auto_due_markets(at(MON, 6, 21)), [])
-        due = paper_trading.auto_due_markets(at(MON, 16, 0))
-        self.assertIn("KR", due)
+        self.assertEqual(paper_trading.auto_due_markets(at(MON, 16, 0)), ["KR"])
 
-    def test_us_account_catches_up_later_on_monday_kst(self):
-        """월요일 KST 06:20(ET 일)은 건너뛰지만, 하루 따라잡기 창 안에서 ET 월요일이 되면
-        (KST 월요일 오후) 미국 계좌가 한 번 더 돌아간다 — 기존 '밀린 하루 따라잡기' 동작 그대로다.
+    def test_us_stays_out_all_monday_kst(self):
+        """KST 월요일의 06:20 몫은 ET 일요일이라 그날은 미국 계좌가 아예 안 돈다.
+
+        (KST 월요일 오후는 ET 월요일 새벽·장 닫힘이다 — 밀린 금요일 몫을 그때 사지 않는다.)
         """
         self.assertNotIn("US", paper_trading.auto_due_markets(at(MON, 13, 0)))  # ET 일 23:00
-        self.assertIn("US", paper_trading.auto_due_markets(at(MON, 16, 0)))     # ET 월 03:00
+        self.assertNotIn("US", paper_trading.auto_due_markets(at(MON, 16, 0)))  # ET 월 03:00
+        self.assertNotIn("US", paper_trading.auto_due_markets(at(MON, 23, 0)))  # ET 월 10:00
+
+    def test_us_catches_up_later_on_saturday_after_a_missed_morning(self):
+        """서버가 토요일 06:20을 놓쳤어도 그날(미국 금요일 장 마감) 몫은 토요일 안에 따라잡는다."""
+        self.assertEqual(paper_trading.auto_due_markets(at(SAT, 20, 0)), ["US"])
 
     def test_weekday_schedule_is_unchanged(self):
         self.assertEqual(paper_trading.auto_due_markets(at(TUE, 6, 21)), ["US"])
@@ -147,13 +162,15 @@ class DueAccountsWeekendTests(WeekendCase):
         super().setUp()
         paper_store.init_store()
 
-    def test_weekend_returns_no_user_account(self):
+    def test_saturday_skips_the_kr_account_of_every_user(self):
         user, _ = paper_auth.authenticate("민수", "1234", self.db_path)
-        self.assertEqual(paper_trading.auto_due_accounts(at(SAT, 16, 0)), [])
+        due = paper_trading.auto_due_accounts(at(SAT, 16, 0))
+        self.assertEqual(due, [(user["id"], "US")])
+        self.assertNotIn("KR", [market for _, market in due])
         self.assertEqual(paper_trading.auto_due_accounts(at(SUN, 16, 0)), [])
         self.assertEqual(paper_trading.auto_due_accounts(at(SUN, 16, 0), include_admin=True), [])
         self.assertNotIn(user["id"], [uid for uid, _ in
-                                      paper_trading.auto_due_accounts(at(SAT, 16, 0))])
+                                      paper_trading.auto_due_accounts(at(SUN, 6, 21))])
 
     def test_saturday_morning_only_the_us_account_is_due(self):
         user, _ = paper_auth.authenticate("민수", "1234", self.db_path)
