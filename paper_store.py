@@ -137,6 +137,7 @@ CREATE TABLE IF NOT EXISTS {TABLE_POSITIONS} (
     reason     TEXT    NOT NULL DEFAULT '',
     opened_at  TEXT,
     partial_tp_at TEXT,
+    peak_pnl_pct REAL,
     UNIQUE(account_id, ticker)
 );
 
@@ -238,6 +239,7 @@ CREATE TABLE IF NOT EXISTS {TABLE_POSITIONS} (
     reason     TEXT    NOT NULL DEFAULT '',
     opened_at  TEXT,
     partial_tp_at TEXT,
+    peak_pnl_pct DOUBLE PRECISION,
     UNIQUE(account_id, ticker)
 );
 
@@ -379,6 +381,9 @@ def _ensure_pg_schema(conn, key: str) -> None:
                      "DOUBLE PRECISION NOT NULL DEFAULT 0")
         # 분할 익절을 한 포지션 표시(없던 시절 행은 NULL = 아직 안 함).
         conn.execute(f"ALTER TABLE {TABLE_POSITIONS} ADD COLUMN IF NOT EXISTS partial_tp_at TEXT")
+        # 트레일링 스탑용 보유 중 최고 순수익률(없던 시절 행은 NULL = 아직 고점 기록 전).
+        conn.execute(f"ALTER TABLE {TABLE_POSITIONS} ADD COLUMN IF NOT EXISTS peak_pnl_pct "
+                     "DOUBLE PRECISION")
         conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN IF NOT EXISTS market_scope TEXT")
         # 계좌별 맞춤 AI 전략(친구끼리 전략 대결) — 기존 계좌는 빈 문자열.
         conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN IF NOT EXISTS custom_prompt "
@@ -465,6 +470,9 @@ def _ensure_sqlite_schema(conn, key: str) -> None:
         # 2-1) 분할 익절 표시 컬럼(계좌 분리 재구성 뒤에 확인한다).
         if "partial_tp_at" not in _sqlite_columns(conn, TABLE_POSITIONS):
             conn.execute(f"ALTER TABLE {TABLE_POSITIONS} ADD COLUMN partial_tp_at TEXT")
+        # 2-2) 트레일링 스탑용 보유 중 최고 순수익률.
+        if "peak_pnl_pct" not in _sqlite_columns(conn, TABLE_POSITIONS):
+            conn.execute(f"ALTER TABLE {TABLE_POSITIONS} ADD COLUMN peak_pnl_pct REAL")
         # 3) 계좌 테이블의 market_scope.
         account_columns = _sqlite_columns(conn, TABLE_ACCOUNT)
         if "market_scope" not in account_columns:
@@ -532,6 +540,7 @@ _SQLITE_REBUILDS = {
             reason     TEXT    NOT NULL DEFAULT '',
             opened_at  TEXT,
             partial_tp_at TEXT,
+            peak_pnl_pct REAL,
             UNIQUE(account_id, ticker)
         )""",
         "id, ticker, market, name, currency, shares, avg_price, fx_rate, cost_krw, reason, opened_at",
@@ -834,6 +843,9 @@ def _normalize_position(row: dict) -> dict:
     out["avg_price"] = float(out.get("avg_price") or 0.0)
     out["fx_rate"] = float(out.get("fx_rate") or 1.0)
     out["cost_krw"] = float(out.get("cost_krw") or 0.0)
+    # 트레일링 스탑용 고점 — 아직 기록 전(고점 미달·구버전 행)이면 None.
+    out["peak_pnl_pct"] = (None if out.get("peak_pnl_pct") is None
+                           else float(out["peak_pnl_pct"]))
     return out
 
 
@@ -870,9 +882,11 @@ def add_position(ticker: str, market: str, currency: str, shares: float, price: 
             total_cost = existing["cost_krw"] + cost_krw
             avg_price = (existing["avg_price"] * existing["shares"] + price * shares) / total_shares
             fx = (existing["fx_rate"] * existing["cost_krw"] + float(fx_rate) * cost_krw) / total_cost
+            # 추가 매수로 평단가·원가가 바뀌면 고점 순수익률은 비교 기준이 달라지므로 지운다.
             conn.execute(
                 _sql(f"UPDATE {TABLE_POSITIONS} SET shares = ?, avg_price = ?, fx_rate = ?,"
-                     " cost_krw = ?, reason = ? WHERE account_id = ? AND ticker = ?", backend),
+                     " cost_krw = ?, reason = ?, peak_pnl_pct = NULL"
+                     " WHERE account_id = ? AND ticker = ?", backend),
                 (total_shares, avg_price, fx, total_cost,
                  (reason or existing.get("reason") or "")[:400], aid, sym),
             )
@@ -918,6 +932,35 @@ def reduce_position(ticker: str, shares: float, db_path: str | None = None,
                                 " AND ticker = ?", backend), (aid, sym))
         stored = _row(cur)
     return _normalize_position(stored or {})
+
+
+def update_peak_pnl(ticker: str, peak_pnl_pct: float, db_path: str | None = None,
+                    account_id: Any = ACCOUNT_US) -> bool:
+    """트레일링 스탑용 **보유 중 최고 순수익률**을 기록한다(낮아지지 않게 올리기만).
+
+    `peak_pnl_pct`는 수수료·세금·환차를 반영한 `net_pnl_pct` 기준이다. 이미 기록된 고점보다
+    낮은 값을 줘도 DB에서는 큰 값이 남는다(`GREATEST`/`MAX`) — 실행 중 가격이 흔들려도 고점은
+    내려가지 않는다. 포지션이 없으면 False.
+    """
+    aid = normalize_account_id(account_id)
+    sym = str(ticker or "").strip().upper()
+    if not sym or peak_pnl_pct is None:
+        return False
+    value = round(float(peak_pnl_pct), 4)
+    with _connection(db_path, write=True) as (conn, backend):
+        if backend == "postgres":
+            cur = conn.execute(
+                _sql(f"UPDATE {TABLE_POSITIONS} SET peak_pnl_pct ="
+                     " GREATEST(COALESCE(peak_pnl_pct, ?), ?)"
+                     " WHERE account_id = ? AND ticker = ?", backend),
+                (value, value, aid, sym))
+        else:
+            cur = conn.execute(
+                f"UPDATE {TABLE_POSITIONS} SET peak_pnl_pct ="
+                " MAX(COALESCE(peak_pnl_pct, ?), ?)"
+                " WHERE account_id = ? AND ticker = ?",
+                (value, value, aid, sym))
+        return int(getattr(cur, "rowcount", 0) or 0) > 0
 
 
 def mark_partial_tp(ticker: str, db_path: str | None = None,
@@ -1033,9 +1076,11 @@ def _upsert_position(conn, backend: str, aid: int, sym: str, market: str, name: 
         total_cost = float(existing["cost_krw"]) + cost_krw
         avg_price = (float(existing["avg_price"]) * float(existing["shares"]) + price * shares) / total_shares
         fx = (float(existing["fx_rate"]) * float(existing["cost_krw"]) + float(fx_rate) * cost_krw) / total_cost
+        # 추가 매수로 평단가·원가가 바뀌면 고점 순수익률은 비교 기준이 달라지므로 지운다.
         conn.execute(
             _sql(f"UPDATE {TABLE_POSITIONS} SET shares = ?, avg_price = ?, fx_rate = ?,"
-                 " cost_krw = ?, reason = ? WHERE account_id = ? AND ticker = ?", backend),
+                 " cost_krw = ?, reason = ?, peak_pnl_pct = NULL"
+                 " WHERE account_id = ? AND ticker = ?", backend),
             (total_shares, avg_price, fx, total_cost,
              (reason or existing.get("reason") or "")[:400], aid, sym),
         )

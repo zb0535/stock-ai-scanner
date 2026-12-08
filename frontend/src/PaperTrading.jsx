@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { RealAccountCard, RealAccountModal } from "./RealAccount";
 import { API_BASE, apiError, authHeaders } from "./session";
 import OnlineBadge, { OnlineDot } from "./OnlineBadge";
@@ -387,7 +387,7 @@ function FeePolicyNote({ policy }) {
         </span>
       )}
       <em className="paper-fee-rule">
-        매도 판단(손절/익절)은 주가 등락이 아니라 수수료·세금·환차를 모두 뺀 순수익률 기준입니다.
+        매도 판단(손절/익절/트레일링 스탑)은 주가 등락이 아니라 수수료·세금·환차를 모두 뺀 순수익률 기준입니다.
       </em>
     </div>
   );
@@ -402,6 +402,108 @@ const kstDateTime = (iso) => {
   const pad = (value) => String(value).padStart(2, "0");
   return `${pad(kst.getUTCMonth() + 1)}-${pad(kst.getUTCDate())} ${pad(kst.getUTCHours())}:${pad(kst.getUTCMinutes())}`;
 };
+
+// 🔔 매매 내역 팝업의 "지난번 확인" 기준 — 브라우저(localStorage)에 계정·시장별로 저장한다.
+//   seen: 마지막으로 본 체결 id(이보다 큰 id만 새 거래로 본다)
+//   hide: "오늘 하루 그만보기"를 누른 KST 날짜(YYYY-MM-DD)
+const kstToday = () => new Date(Date.now() + 9 * 60 * 60 * 1000).toISOString().slice(0, 10);
+const TRADE_SEEN_KEY = (userId, market) =>
+  `stockai.paperTrades.seen.v1:${userId ?? "me"}:${market || "US"}`;
+const TRADE_HIDE_KEY = (userId, market) =>
+  `stockai.paperTrades.hide.v1:${userId ?? "me"}:${market || "US"}`;
+const storageGet = (key) => {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null; // 사생활 보호 모드 등 저장소를 못 쓰는 브라우저
+  }
+};
+const storageSet = (key, value) => {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // 저장에 실패하면 다음 접속에 또 뜰 뿐 — 매매 화면은 그대로 쓴다.
+  }
+};
+
+// 매도 체결의 수익률 — `settle_krw - realized_pnl_krw`가 그 매도분의 원가다(수수료·세금 반영 순액).
+const tradeReturnPct = (trade) => {
+  if (trade?.realized_pnl_krw === null || trade?.realized_pnl_krw === undefined) return null;
+  const cost = Number(trade.settle_krw) - Number(trade.realized_pnl_krw);
+  if (!(cost > 0)) return null;
+  return (Number(trade.realized_pnl_krw) / cost) * 100;
+};
+
+// 🔔 AI 모의투자 탭에 들어올 때 — 지난번 확인 이후 **새로 체결된** 매수·매도만 보여 주는 팝업.
+//   처음 방문(저장된 기준 없음)에는 최근 내역을 보여 주고, 닫을 때 그 시점까지를 "확인함"으로 저장한다.
+function TradeHistoryModal({ items, firstRun, market, onClose, onHideToday }) {
+  const label = market === "KR" ? "한국" : "미국";
+  return (
+    <div className="paper-modal-backdrop" role="presentation" onClick={onClose}>
+      <div
+        className="paper-modal paper-trades-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="새 매매 내역"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="paper-modal-head">
+          <div>
+            <h3>🔔 {firstRun ? "최근 매매 내역" : "새 매매 내역"}</h3>
+            <p>
+              {label} 계좌 · {items.length}건 ·{" "}
+              {firstRun
+                ? "처음 확인이라 최근 체결을 보여 드려요. 닫으면 다음부터는 그 뒤에 생긴 것만 알려 드립니다."
+                : "지난번 확인 이후 체결된 내역입니다."}
+            </p>
+          </div>
+          <button type="button" className="ghost" onClick={onClose}>닫기</button>
+        </div>
+        <div className="trades-modal-list">
+          {items.map((trade) => {
+            const sell = String(trade.side).toUpperCase() === "SELL";
+            const returnPct = sell ? tradeReturnPct(trade) : null;
+            return (
+              <div className={`trades-modal-row ${sell ? "sell" : "buy"}`} key={trade.id}>
+                <div className="trades-modal-line">
+                  <span className={`side ${sell ? "sell" : "buy"}`}>{sell ? "매도" : "매수"}</span>
+                  <b>{trade.name && trade.name !== trade.ticker ? trade.name : trade.ticker}</b>
+                  {trade.name && trade.name !== trade.ticker && (
+                    <span className={`mini-tag ${trade.market === "KR" ? "kr" : ""}`}>{trade.ticker}</span>
+                  )}
+                  <em className="sub">{kstDateTime(trade.traded_at)}</em>
+                </div>
+                <div className="trades-modal-line">
+                  <span>{sharesLabel(trade)}</span>
+                  <span className="sub">{nativePrice(trade.price, trade.currency)}</span>
+                  <span>{won(trade.amount_krw)}</span>
+                  {sell ? (
+                    trade.realized_pnl_krw === null || trade.realized_pnl_krw === undefined ? null : (
+                      <span className={`ret ${retClass(trade.realized_pnl_krw)}`}>
+                        {won(trade.realized_pnl_krw)}
+                        {returnPct === null ? "" : ` (${pct(returnPct)})`}
+                      </span>
+                    )
+                  ) : (
+                    <span className="sub">지출 {won(trade.settle_krw)}</span>
+                  )}
+                </div>
+                {trade.reason && <p className="trades-modal-reason">{trade.reason}</p>}
+              </div>
+            );
+          })}
+        </div>
+        <div className="trades-modal-actions">
+          <button type="button" className="run-btn" onClick={onClose}>확인</button>
+          <button type="button" className="ghost" onClick={onHideToday}>오늘 하루 그만보기</button>
+        </div>
+        <p className="paper-modal-foot">
+          새 거래가 없으면 팝업은 뜨지 않아요. 지난 매매는 아래 📜 거래 내역에서 언제든 볼 수 있습니다.
+        </p>
+      </div>
+    </div>
+  );
+}
 
 // 🏆 지인 수익률 랭킹 — 순위·닉네임·AI 모드 배지·합산/미장/국장 수익률. PIN·토큰은 서버가 보내지 않는다.
 // 행을 누르면 그 친구의 보유 종목 팝업이 열리고, 관리자는 PIN 재설정·계정 삭제 버튼도 본다.
@@ -674,6 +776,10 @@ export default function PaperTradingView({ session, onUnauthorized }) {
   const [positionSheet, setPositionSheet] = useState(null);
   const [ranking, setRanking] = useState(null);
   const [notice, setNotice] = useState("");
+  // 🔔 매매 내역 팝업 — 지난번 확인 이후 새로 체결된 매수·매도만 보여 준다.
+  //   `{ items, firstRun, latestId }`이고, 이번 탭 진입에서 한 번만 판단한다(`tradePopupChecked`).
+  const [tradePopup, setTradePopup] = useState(null);
+  const tradePopupChecked = useRef("");
   // 🧠 맞춤 AI 전략 — 이 계좌의 AI에게만 전달되는 지침(본인 설정 패널).
   const [customPrompt, setCustomPrompt] = useState("");
 
@@ -751,6 +857,44 @@ export default function PaperTradingView({ session, onUnauthorized }) {
     setRunResult(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [market, session]);
+
+  // 🔔 모의투자 탭에 들어왔을 때 — 지난번 확인(localStorage) 이후 새 체결이 있으면 매매 내역 팝업을 띄운다.
+  //   · 저장된 기준이 없으면(처음) 최근 내역을 보여 주고, 닫을 때 그 시점을 저장해 다음부터는 변경점만.
+  //   · "오늘 하루 그만보기"를 누른 날에는 새 거래가 있어도 띄우지 않는다.
+  //   · 이번 진입에서는 한 번만 판단한다(`tradePopupChecked`) — 화면이 갱신돼도 다시 뜨지 않는다.
+  useEffect(() => {
+    if (!session?.token || !data?.trades) return;
+    if (data.market !== market) return;                   // 다른 시장의 옛 응답으로 판단하지 않는다
+    const key = `${session.userId ?? "me"}:${market}`;
+    if (tradePopupChecked.current === key) return;
+    tradePopupChecked.current = key;
+    if (storageGet(TRADE_HIDE_KEY(session.userId, market)) === kstToday()) return;
+    const trades = (data.trades || []).filter((trade) => Number.isFinite(Number(trade.id)));
+    if (trades.length === 0) return;                     // 체결이 없으면 팝업도 없다
+    const lastSeen = Number(storageGet(TRADE_SEEN_KEY(session.userId, market)));
+    const hasSeen = Number.isFinite(lastSeen) && lastSeen > 0;
+    const items = hasSeen
+      ? trades.filter((trade) => Number(trade.id) > lastSeen)
+      : trades.slice(0, 12);
+    if (items.length === 0) return;                      // 새 거래 0건 → 팝업 생략
+    setTradePopup({
+      items,
+      firstRun: !hasSeen,
+      latestId: Math.max(...trades.map((trade) => Number(trade.id))),
+    });
+  }, [data, market, session]);
+
+  // 팝업을 닫으면 "여기까지 봤다"를 저장한다(오늘 하루 그만보기는 날짜도 함께).
+  const closeTradePopup = useCallback(
+    (hideToday = false) => {
+      if (tradePopup) {
+        storageSet(TRADE_SEEN_KEY(session?.userId, market), String(tradePopup.latestId));
+        if (hideToday) storageSet(TRADE_HIDE_KEY(session?.userId, market), kstToday());
+      }
+      setTradePopup(null);
+    },
+    [tradePopup, session, market]
+  );
 
   // 랭킹을 펼쳐 둔 동안에는 60초마다 다시 받아 접속 중 표시를 새로 칠한다.
   useEffect(() => {
@@ -1201,7 +1345,7 @@ export default function PaperTradingView({ session, onUnauthorized }) {
                   ? "매도만 — 후보 스크리닝·신규 매수를 하지 않습니다"
                   : autoMode === "off"
                     ? "끄기 — 직접 주문만 반영됩니다"
-                    : "매도(손절·분할 익절·익절·AI) 후 남은 현금 안에서 매수"}
+                    : "매도(손절·분할 익절·트레일링 스탑·AI) 후 남은 현금 안에서 매수"}
             </em>
           </div>
           <div className="paper-ai-chips" role="group" aria-label="AI 매매 모드">
@@ -1658,7 +1802,7 @@ export default function PaperTradingView({ session, onUnauthorized }) {
               onChange={(event) => setSellPrompt(event.target.value)}
               placeholder="예: +10%에서 절반 익절, 5일선 이탈 시 매도"
             />
-            <em>{sellPrompt.length} / 1,000 · 매도 판단에만 적용(손절·익절은 유지)</em>
+            <em>{sellPrompt.length} / 1,000 · 매도 판단에만 적용(손절·분할 익절·트레일링 스탑은 유지)</em>
           </label>
           <label className="paper-custom-prompt">
             맞춤 AI 전략 (선택, 최대 1,500자)
@@ -1825,6 +1969,16 @@ export default function PaperTradingView({ session, onUnauthorized }) {
         수수료·증권거래세·환전 스프레드가 붙어 현금과 손익에 그대로 반영됩니다. 과거 수익률이 미래 수익을
         보장하지 않습니다.
       </p>
+
+      {tradePopup && (
+        <TradeHistoryModal
+          items={tradePopup.items}
+          firstRun={tradePopup.firstRun}
+          market={market}
+          onClose={() => closeTradePopup(false)}
+          onHideToday={() => closeTradePopup(true)}
+        />
+      )}
 
       {profile && (
         <FriendProfileModal

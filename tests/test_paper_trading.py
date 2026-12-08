@@ -6,7 +6,7 @@
 3. 현금 한도: AI가 현금보다 큰 금액을 말해도 체결 금액 합계가 그 계좌 현금을 넘지 않는다
 4. 수량 단위: 미국은 소수점 4자리, 한국은 1주 정수
 5. 손익 계산: 미국 종목은 매수 환율(원가) 대비 현재 환율로 원화 손익이 계산된다(환차 포함)
-6. 매도: 손절(-8%)·익절(+25%)이 수수료·세금 반영 순수익률로 판정된다
+6. 매도: 손절(-5%)·1차 분할 익절(+7%에 절반)·트레일링 스탑(고점 -4%p)이 수수료·세금 반영 순수익률로 판정된다
 7. 중복 실행 방지: 같은 날 `force=False`면 그 계좌는 건너뛰고, `force=True`면 다시 돈다
 8. 폴백·관망: AI가 실패했을 때만 정량 점수 상위 종목으로 매수하고, AI가 정상 응답으로 `"buys": []`를
    주면(관망) 매수 0건으로 현금을 보유한다
@@ -14,7 +14,8 @@
 10. HTTP 표면: GET /api/paper/status?market=, POST /api/paper/configure, POST /api/paper/run
 11. 거래 비용: 매수 예산에 수수료 포함(현금 음수 금지)·매도 수수료+증권거래세·실현손익 순액
 12. DB 마이그레이션: 예전 단일 계좌 SQLite 파일을 계좌 2개 구조로 안전하게 옮긴다
-13. 공통 규칙: 분할 익절(+12%에 절반, 포지션당 1회, 한국 1주 예외) · 매도 후 추격 매수 금지(5일·직전 매도가 -5%)
+13. 공통 규칙: 1차 분할 익절(+7%에 절반, 포지션당 1회, 한국 1주 예외) · 트레일링 스탑(고점 -4%p) ·
+    매도 후 추격 매수 금지(5일·직전 매도가 -5%)
 
 실행: python -m unittest discover -s tests -v
 """
@@ -414,7 +415,8 @@ class RunTests(PaperCase):
         self.assertAlmostEqual(paper_store.get_account("US")["cash_krw"],
                                7_400_000 + 2_336_490, places=2)
 
-    def test_take_profit_rule_sells(self):
+    def test_first_partial_take_profit_sells_half(self):
+        """1차 분할 익절 기준(+7%)을 넘으면 10주 중 절반(5주)만 먼저 판다."""
         paper_store.add_position("005930.KS", "KR", "KRW", 10.0, 70_000.0, 1.0, 700_000.0,
                                  account_id=2)
         paper_store.update_account({"cash_krw": 9_300_000}, account_id=2)
@@ -422,9 +424,11 @@ class RunTests(PaperCase):
                                    candidate_fn=self.candidates({"KR": []}),
                                    price_fn=self.prices({"005930.KS": 90_000}), fx_fn=self.fx())
         self.assertEqual(len(result["sells"]), 1)
-        # 총대금 900,000 - 한국 매도비용 0.195%(1,755) = 898,245 → 실현 198,245
-        self.assertAlmostEqual(result["sells"][0]["fee_krw"], 1_755, places=2)
-        self.assertAlmostEqual(result["sells"][0]["realized_pnl_krw"], 198_245, places=2)
+        self.assertEqual(result["sells"][0]["shares"], 5.0)
+        self.assertIn("1차 분할 익절", result["sells"][0]["reason"])
+        # 총대금 450,000 - 한국 매도비용 0.195%(877.5) = 449,122.5 → 실현 99,122.5
+        self.assertAlmostEqual(result["sells"][0]["fee_krw"], 877.5, places=2)
+        self.assertAlmostEqual(result["sells"][0]["realized_pnl_krw"], 99_122.5, places=2)
 
     def test_ai_partial_sell_keeps_fraction(self):
         paper_store.add_position("AAPL", "US", "USD", 10.0, 100.0, 1300.0, 1_300_000.0,
@@ -827,10 +831,7 @@ class FeeTests(PaperCase):
         self.assertIn("순손익", result["sells"][0]["reason"])
 
     def test_take_profit_rule_counts_fees_too(self):
-        """+25%에 딱 걸친 종목은 수수료를 빼면 전량 익절 기준에 못 미쳐 **전량**으로 팔지 않는다.
-
-        다만 순수익률 24.8%는 분할 익절 기준(+12%)을 넘으므로 절반만 먼저 판다(포지션당 1회).
-        """
+        """주가 +25%에 딱 걸친 종목도 순수익률은 수수료·세금만큼 낮다 — 절반만 1차 분할 익절한다."""
         paper_store.add_position("005930.KS", "KR", "KRW", 10.0, 70_000.0, 1.0, 700_000.0,
                                  account_id=2)
         paper_store.update_account({"cash_krw": 930_000}, account_id=2)
@@ -845,7 +846,7 @@ class FeeTests(PaperCase):
                                    price_fn=self.prices({"005930.KS": 87_500}), fx_fn=self.fx())
         self.assertEqual(len(result["sells"]), 1)
         self.assertEqual(result["sells"][0]["shares"], 5.0)          # 전량(10주)이 아니라 절반
-        self.assertIn("분할 익절", result["sells"][0]["reason"])
+        self.assertIn("1차 분할 익절", result["sells"][0]["reason"])
         remaining = paper_store.list_positions(account_id=2)[0]
         self.assertEqual(remaining["shares"], 5.0)
 
@@ -924,7 +925,7 @@ def kst_before(days: float) -> str:
 
 
 class PartialTakeProfitTests(PaperCase):
-    """분할 익절: 순수익률 +12%에서 절반만 팔고(포지션당 1회), 나머지는 기존 규칙으로."""
+    """1차 분할 익절: 순수익률 +7%에서 절반만 팔고(포지션당 1회), 나머지는 트레일링 스탑으로."""
 
     def _hold_us(self, shares=10.0, price=100.0):
         paper_store.add_position("AAPL", "US", "USD", shares, price, 1300.0,
@@ -954,9 +955,10 @@ class PartialTakeProfitTests(PaperCase):
 
     def test_below_the_threshold_keeps_the_whole_position(self):
         self._hold_us()
-        result = self._run_us(111.0)        # 순수익률 ~10.8% — 아직 분할 기준 미달
+        result = self._run_us(106.0)        # 순수익률 ~5.6% — 아직 1차 분할 기준(+7%) 미달
         self.assertEqual(result["sells"], [])
         self.assertEqual(paper_store.list_positions(account_id=1)[0]["shares"], 10.0)
+        self.assertIsNone(paper_store.list_positions(account_id=1)[0]["peak_pnl_pct"])
 
     def test_partial_runs_only_once_per_position(self):
         self._hold_us()
@@ -966,18 +968,20 @@ class PartialTakeProfitTests(PaperCase):
         self.assertEqual(second["sells"], [])
         self.assertEqual(paper_store.list_positions(account_id=1)[0]["shares"], 5.0)
 
-    def test_remaining_half_still_goes_at_full_take_profit(self):
+    def test_remaining_half_goes_out_at_the_trailing_stop(self):
         self._hold_us()
-        self._run_us(113.0)
-        result = self._run_us(140.0)        # 순수익률 ~39% → 전량 익절
+        self._run_us(113.0)                 # 1차 분할 익절(절반)
+        self._run_us(120.0)                 # 고점 갱신(~19.8%) — 아직 팔지 않는다
+        self.assertEqual(paper_store.list_positions(account_id=1)[0]["shares"], 5.0)
+        result = self._run_us(112.0)        # 고점 대비 -7.9%p → 트레일링 스탑
         self.assertEqual(len(result["sells"]), 1)
         self.assertEqual(result["sells"][0]["shares"], 5.0)   # 남은 5주 전량
         self.assertEqual(result["sells"][0]["remaining_shares"], 0.0)
-        self.assertIn("익절 기준", result["sells"][0]["reason"])
+        self.assertIn("트레일링 스탑", result["sells"][0]["reason"])
         self.assertEqual(paper_store.list_positions(account_id=1), [])
 
-    def test_one_korean_share_waits_for_the_full_take_profit(self):
-        """한국은 1주 정수 — 1주만 들고 있으면 절반을 팔 수 없으니 +25% 전량 익절까지 기다린다."""
+    def test_one_korean_share_waits_for_the_trailing_stop(self):
+        """한국은 1주 정수 — 1주만 들고 있으면 절반을 팔 수 없으니 고점 -4% 트레일링까지 들고 간다."""
         paper_store.add_position("005930.KS", "KR", "KRW", 1.0, 70_000.0, 1.0, 70_000.0,
                                  account_id=2)
         paper_store.update_account({"cash_krw": 930_000}, account_id=2)
@@ -986,15 +990,17 @@ class PartialTakeProfitTests(PaperCase):
                                   candidate_fn=self.candidates({"KR": []}),
                                   price_fn=self.prices({"005930.KS": 80_000}), fx_fn=self.fx())
         self.assertEqual(first["sells"], [])                       # +14%지만 1주는 그대로
-        self.assertEqual(paper_store.list_positions(account_id=2)[0]["shares"], 1.0)
+        position = paper_store.list_positions(account_id=2)[0]
+        self.assertEqual(position["shares"], 1.0)
+        self.assertAlmostEqual(position["peak_pnl_pct"], 14.06, places=2)   # 고점은 기록해 둔다
 
         second = paper_trading.run(market="KR", force=True,
                                    ai_call=self.ai({"sells": [], "buys": []}),
                                    candidate_fn=self.candidates({"KR": []}),
-                                   price_fn=self.prices({"005930.KS": 90_000}), fx_fn=self.fx())
+                                   price_fn=self.prices({"005930.KS": 75_000}), fx_fn=self.fx())
         self.assertEqual(len(second["sells"]), 1)
         self.assertEqual(second["sells"][0]["shares"], 1.0)
-        self.assertIn("익절 기준", second["sells"][0]["reason"])
+        self.assertIn("트레일링 스탑", second["sells"][0]["reason"])
 
     def test_odd_korean_share_count_sells_floor_half_and_keeps_the_rest(self):
         """3주는 1.5주를 팔 수 없다 → 1주만 팔고 2주를 남긴다(0주·전량 매도가 되지 않게)."""
@@ -1021,9 +1027,93 @@ class PartialTakeProfitTests(PaperCase):
 
     def test_rules_are_exposed_in_the_run_result(self):
         result = self._run_us(None)
-        self.assertEqual(result["rules"]["partial_take_profit_pct"], 12)
-        self.assertEqual(result["rules"]["take_profit_pct"], 25)
+        self.assertEqual(result["rules"]["partial_take_profit_pct"], 7)
+        self.assertEqual(result["rules"]["trailing_start_pct"], 7)
+        self.assertEqual(result["rules"]["trailing_stop_pct"], 4)
+        self.assertEqual(result["rules"]["stop_loss_pct"], -5)
+        self.assertNotIn("take_profit_pct", result["rules"])
         self.assertEqual(result["rules"]["reentry_cooldown_days"], 5)
+
+
+class TrailingStopTests(PaperCase):
+    """트레일링 스탑: +7%에 닿은 포지션의 고점을 기록하고, 고점에서 -4%p 내려오면 남은 물량을 전량 판다."""
+
+    def _hold_us(self, shares=10.0, price=100.0):
+        paper_store.add_position("AAPL", "US", "USD", shares, price, 1300.0,
+                                 shares * price * 1300.0, account_id=1)
+        paper_store.update_account({"cash_krw": 5_000_000}, account_id=1)
+
+    def _run_us(self, price):
+        return paper_trading.run(
+            market="US", force=True,
+            ai_call=self.ai({"sells": [], "buys": []}),
+            candidate_fn=self.candidates({"US": []}),
+            price_fn=self.prices({"AAPL": price}) if price else self.prices({}),
+            fx_fn=self.fx())
+
+    def test_peak_is_recorded_once_the_position_reaches_the_start(self):
+        self._hold_us()
+        self._run_us(113.0)                 # 순수익률 ~12.7% → 고점 기록 + 1차 분할
+        position = paper_store.list_positions(account_id=1)[0]
+        self.assertAlmostEqual(position["peak_pnl_pct"], 12.83, places=1)
+
+    def test_no_peak_before_the_trailing_start(self):
+        self._hold_us()
+        self._run_us(106.0)                 # ~5.6% — 아직 +7% 미달
+        self.assertIsNone(paper_store.list_positions(account_id=1)[0]["peak_pnl_pct"])
+
+    def test_no_trailing_sell_without_ever_reaching_the_start(self):
+        """+7%에 한 번도 닿지 않은 포지션은 고점이 없으니 트레일링 스탑도 돌지 않는다."""
+        self._hold_us()
+        result = self._run_us(104.0)        # ~3.6% — 기준 미달
+        self.assertEqual(result["sells"], [])
+        self.assertEqual(paper_store.list_positions(account_id=1)[0]["shares"], 10.0)
+
+    def test_peak_only_moves_up(self):
+        self._hold_us()
+        self._run_us(113.0)                 # 고점 ~12.7%, 1차 분할(5주 남음)
+        self._run_us(110.0)                 # ~9.8% — 고점에서 -4%p까지는 안 내려옴
+        position = paper_store.list_positions(account_id=1)[0]
+        self.assertAlmostEqual(position["peak_pnl_pct"], 12.83, places=1)   # 고점은 그대로
+        result = self._run_us(108.0)        # ~7.8% → 고점 대비 -4%p 초과 → 트레일링 스탑
+        self.assertEqual(len(result["sells"]), 1)
+        self.assertEqual(result["sells"][0]["shares"], 5.0)
+        self.assertIn("트레일링 스탑", result["sells"][0]["reason"])
+
+    def test_stop_loss_uses_the_new_minus_five_percent(self):
+        self._hold_us()
+        above = self._run_us(95.5)          # 순수익률 ~-4.6% — 새 손절선(-5%)보다 위
+        self.assertEqual(above["sells"], [])
+        result = self._run_us(94.0)         # ~-6.1% → 전량 손절
+        self.assertEqual(len(result["sells"]), 1)
+        self.assertEqual(result["sells"][0]["shares"], 10.0)
+        self.assertIn("손절 기준(-5%)", result["sells"][0]["reason"])
+        self.assertEqual(paper_store.list_positions(account_id=1), [])
+
+    def test_update_peak_never_lowers_the_value(self):
+        self._hold_us()
+        paper_store.update_peak_pnl("AAPL", 9.5, account_id=1)
+        paper_store.update_peak_pnl("AAPL", 4.0, account_id=1)
+        self.assertAlmostEqual(paper_store.list_positions(account_id=1)[0]["peak_pnl_pct"], 9.5,
+                               places=2)
+
+    def test_adding_shares_resets_the_peak(self):
+        self._hold_us()
+        self._run_us(113.0)
+        self.assertIsNotNone(paper_store.list_positions(account_id=1)[0]["peak_pnl_pct"])
+        paper_store.add_position("AAPL", "US", "USD", 1.0, 110.0, 1300.0, 143_000.0,
+                                 account_id=1)   # 평단가가 바뀌면 고점 비교 기준도 바뀐다
+        self.assertIsNone(paper_store.list_positions(account_id=1)[0]["peak_pnl_pct"])
+
+    def test_prompt_explains_the_automatic_rules(self):
+        self._hold_us()
+        body = paper_trading.status(price_fn=self.prices({"AAPL": 100}), fx_fn=self.fx())
+        prompt = paper_trading.build_prompt(
+            paper_store.get_account("US"), ["US"], 5_000_000, 6_300_000,
+            body["positions"], {"US": []}, {"rate": 1300.0, "source": "test"})
+        self.assertIn("+7%", prompt)
+        self.assertIn("트레일링 스탑", prompt)
+        self.assertIn("-5%", prompt)
 
 
 class ReentryBlockTests(PaperCase):
@@ -1273,6 +1363,15 @@ class MigrationTests(PaperCase):
         self.assertAlmostEqual(trades[0]["settle_krw"], 390_000.0, places=2)
         self.assertEqual(len(paper_store.list_positions(account_id=1)), 1)
 
+    def test_legacy_position_gains_the_peak_column(self):
+        """기존 포지션 표에 트레일링 스탑용 고점 컬럼이 붙고, 예전 행은 NULL(고점 미기록)이다."""
+        self._legacy_db()
+        position = paper_store.list_positions(account_id=1)[0]
+        self.assertIsNone(position["peak_pnl_pct"])
+        paper_store.update_peak_pnl("AAPL", 6.5, account_id=1)
+        self.assertAlmostEqual(paper_store.list_positions(account_id=1)[0]["peak_pnl_pct"],
+                               6.5, places=2)
+
     def test_layout_is_stable_on_second_open(self):
         self._legacy_db()
         paper_store.get_account("US")
@@ -1370,6 +1469,7 @@ class PostgresSqlTests(unittest.TestCase):
         paper_store._ensure_pg_schema(conn, key)
         joined = "\n".join(query for query, _ in conn.queries)
         self.assertIn("ADD COLUMN IF NOT EXISTS partial_tp_at", joined)
+        self.assertIn("ADD COLUMN IF NOT EXISTS peak_pnl_pct", joined)
         self.assertIn("CREATE TABLE IF NOT EXISTS paper_positions", joined)
         self.assertNotIn("?", joined)
 

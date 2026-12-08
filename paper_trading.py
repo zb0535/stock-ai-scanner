@@ -9,7 +9,7 @@
 무엇을 하나
 -----------
 1. **매도 판단**: 그 계좌의 보유 포지션 현재가(미국은 시간외 포함 실시간, 한국은 네이버)를 받아
-   손절(-8%)·익절(+25%) 규칙과 AI 판단으로 전량/부분 매도해 현금을 만든다.
+   손절(-5%)·1차 분할 익절(+7%, 절반)·트레일링 스탑(고점 -4%) 규칙과 AI 판단으로 매도해 현금을 만든다.
 2. **매수 판단**: 그 시장의 스크리너 상위 후보(S&P 500 · 코스피 200 + 정량 점수 + Gemini)를
    보고 **남은 현금 한도 안에서만** 종목·금액을 정해 현재가로 체결한다. Gemini가 죽거나
    429면 정량 점수 상위 종목을 균등 배분하는 폴백으로 내려간다(AI 없이도 매매는 돈다).
@@ -90,12 +90,16 @@ except Exception:  # pragma: no cover - 표준 라이브러리 tz가 없는 극�
     US_EASTERN = timezone(timedelta(hours=-5))
 
 # --- 매매 규칙 ---------------------------------------------------------------
-STOP_LOSS_PCT = float(os.environ.get("PAPER_STOP_LOSS_PCT", "-8"))
-TAKE_PROFIT_PCT = float(os.environ.get("PAPER_TAKE_PROFIT_PCT", "25"))
-# 분할 익절: 순수익률이 이 기준을 넘으면 보유의 절반을 먼저 팔고(포지션당 1회), 나머지는
-# 기존 전량 익절(+25%)·손절(-8%)·AI 판단에 맡긴다. 이익을 한 번은 챙기고 더 오르면 태우는 구조.
-PARTIAL_TAKE_PROFIT_PCT = float(os.environ.get("PAPER_PARTIAL_TAKE_PROFIT_PCT", "12"))
+# 손절: 순수익률이 이 값(-5%) 이하이면 전량 매도한다.
+STOP_LOSS_PCT = float(os.environ.get("PAPER_STOP_LOSS_PCT", "-5"))
+# 1차 분할 익절: 순수익률이 이 기준(+7%)을 넘으면 보유의 절반을 먼저 판다(포지션당 1회).
+PARTIAL_TAKE_PROFIT_PCT = float(os.environ.get("PAPER_PARTIAL_TAKE_PROFIT_PCT", "7"))
 PARTIAL_TAKE_PROFIT_FRACTION = float(os.environ.get("PAPER_PARTIAL_TAKE_PROFIT_FRACTION", "0.5"))
+# 트레일링 스탑: 1차 분할 익절 기준(+7%)에 닿은(또는 1차 반익절을 마친) 포지션부터 보유 중 최고
+# 순수익률을 DB(`paper_positions.peak_pnl_pct`)에 기록해 두고, 고점에서 이만큼(-4%p) 내려오면
+# 남은 물량을 전량 판다. 고점이 계속 오르는 동안에는 팔지 않고 태운다(전량 익절 상한 없음).
+TRAILING_STOP_PCT = float(os.environ.get("PAPER_TRAILING_STOP_PCT", "4"))
+TRAILING_START_PCT = float(os.environ.get("PAPER_TRAILING_START_PCT", str(PARTIAL_TAKE_PROFIT_PCT)))
 # 매도 후 추격 매수 금지: 최근에 판 종목은 직전 매도가보다 이만큼은 내려와야 다시 살 수 있다.
 REENTRY_COOLDOWN_DAYS = float(os.environ.get("PAPER_REENTRY_COOLDOWN_DAYS", "5"))
 REENTRY_PULLBACK_PCT = float(os.environ.get("PAPER_REENTRY_PULLBACK_PCT", "5"))
@@ -286,9 +290,10 @@ def paper_rules() -> dict:
     """이 실행에 적용되는 매매 규칙 — 프롬프트·응답·README가 같은 값을 본다."""
     return {
         "stop_loss_pct": STOP_LOSS_PCT,
-        "take_profit_pct": TAKE_PROFIT_PCT,
         "partial_take_profit_pct": PARTIAL_TAKE_PROFIT_PCT,
         "partial_take_profit_fraction": _partial_fraction(),
+        "trailing_start_pct": TRAILING_START_PCT,
+        "trailing_stop_pct": TRAILING_STOP_PCT,
         "reentry_cooldown_days": REENTRY_COOLDOWN_DAYS,
         "reentry_pullback_pct": REENTRY_PULLBACK_PCT,
     }
@@ -659,6 +664,11 @@ def build_prompt(account: dict, markets: list[str], cash_krw: float, total_value
             "- price_pnl_pct는 주가 등락만 본 수익률이다. 매도 판단은 수수료·세금·환차를 반영한 "
             "net_pnl_pct를 기준으로 하라. 미국 종목은 fx_change_pct(환율 변동)도 함께 보라.",
             "- 수익률이 나쁘거나 근거가 약해지면 보유 종목을 팔아 현금을 만들어도 된다.",
+            f"- **서버 자동 매도 규칙(모든 계좌 공통, 너와 무관하게 집행됨)**: 순수익률 "
+            f"{STOP_LOSS_PCT:+.0f}% 이하면 전량 손절, +{PARTIAL_TAKE_PROFIT_PCT:.0f}%에 닿으면 "
+            f"절반 1차 분할 익절(포지션당 1회), 그 뒤 보유 중 최고 순수익률에서 "
+            f"{TRAILING_STOP_PCT:.0f}%p 내려오면 트레일링 스탑으로 전량 매도. 이미 규칙이 잡은 "
+            "포지션을 또 팔라고 할 필요는 없다 — 규칙에 걸리지 않은 종목의 매매 판단에 집중하라.",
         ]
     if allow_buys:
         lines += [
@@ -705,7 +715,8 @@ def build_prompt(account: dict, markets: list[str], cash_krw: float, total_value
         lines += [
             "[계좌 맞춤 매도 규칙] 이 계좌의 **매도 판단에만** 적용되는 규칙이다 — 우선으로 따르라.",
             sell_rule,
-            f"단, 최소 안전장치인 손절 {STOP_LOSS_PCT:.0f}%·익절 {TAKE_PROFIT_PCT:.0f}% 규칙과 "
+            f"단, 최소 안전장치인 손절 {STOP_LOSS_PCT:.0f}%·1차 분할 익절 "
+            f"+{PARTIAL_TAKE_PROFIT_PCT:.0f}%·트레일링 스탑(고점 -{TRAILING_STOP_PCT:.0f}%) 규칙과 "
             "JSON 출력 형식은 시스템이 그대로 유지한다.",
             "",
         ]
@@ -819,8 +830,8 @@ def _partial_tp_fraction(position: dict) -> float | None:
     """분할 익절로 팔 비중 — 팔 수 없으면 None.
 
     한국처럼 1주 단위로만 거래되는 시장에서 1주만 들고 있으면 절반을 팔 수 없다. 이때는 억지로
-    전량을 팔지 않고(수익을 더 키울 여지를 남긴다) 기존 전량 익절 기준(+25%)까지 그대로 들고 간다.
-    미국 소수점 거래는 0.5주 단위로 나눌 수 있으므로 그대로 절반을 판다.
+    전량을 팔지 않고(수익을 더 키울 여지를 남긴다) 트레일링 스탑(+7% 도달 뒤 고점 -4%)까지 그대로
+    들고 간다. 미국 소수점 거래는 0.5주 단위로 나눌 수 있으므로 그대로 절반을 판다.
     """
     held = float(position.get("shares") or 0.0)
     if held <= 0:
@@ -1539,6 +1550,7 @@ def _valuation(positions: list[dict], prices: dict, sources: dict, fx_rate: floa
             "net_proceeds_krw": net_proceeds,
             "net_pnl_krw": net_pnl,
             "net_pnl_pct": net_pnl_pct,
+            "peak_pnl_pct": position.get("peak_pnl_pct"),
             "reason": position.get("reason") or "",
             "opened_at": position.get("opened_at"),
         })
@@ -1718,7 +1730,7 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
             if symbol and why:
                 reentry_blocks[symbol] = why
 
-    # --- 2) 매도 판단: 규칙(손절·익절) 먼저 — 수수료·세금·환차를 반영한 순손익으로 본다 ---
+    # --- 2) 매도 판단: 규칙(손절·트레일링 스탑·분할 익절) 먼저 — 수수료·세금·환차를 반영한 순손익으로 본다 ---
     rule_sells: list[dict] = []
     ai_sells: list[dict] = []
     for position in (positions if allow_sells else []):
@@ -1728,23 +1740,39 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
         pnl_pct = view.get("net_pnl_pct")      # 수수료·세금·환차 반영 순수익률
         if pnl_pct is None:
             continue
+        symbol = position["ticker"]
         gross_pct = view.get("pnl_pct")
         gross_note = f", 주가 {gross_pct:+.1f}%" if gross_pct is not None else ""
+
+        # 트레일링 스탑 — 1차 분할 기준(+7%)에 닿았거나 1차 반익절을 마친 포지션부터 고점을 기록한다.
+        # (고점은 낮아지지 않게 `update_peak_pnl`이 큰 값만 남긴다.)
+        stored_peak = _num(position.get("peak_pnl_pct"))
+        armed = (stored_peak is not None or pnl_pct >= TRAILING_START_PCT
+                 or bool(position.get("partial_tp_at")))
+        peak = -math.inf
+        if armed:
+            peak = pnl_pct if stored_peak is None else max(stored_peak, pnl_pct)
+            if stored_peak is None or peak > stored_peak:
+                paper_store.update_peak_pnl(symbol, peak, db_path, account_id)
+                position["peak_pnl_pct"] = peak
+
         if pnl_pct <= STOP_LOSS_PCT:
-            rule_sells.append({"ticker": position["ticker"], "fraction": 1.0,
+            rule_sells.append({"ticker": symbol, "fraction": 1.0,
                                "reason": f"손절 기준({STOP_LOSS_PCT:.0f}%) 도달 — 수수료·세금 반영 "
                                          f"순손익 {pnl_pct:.1f}%{gross_note}"})
-        elif pnl_pct >= TAKE_PROFIT_PCT:
-            rule_sells.append({"ticker": position["ticker"], "fraction": 1.0,
-                               "reason": f"익절 기준(+{TAKE_PROFIT_PCT:.0f}%) 도달 — 수수료·세금 반영 "
-                                         f"순손익 {pnl_pct:.1f}%{gross_note}"})
+        elif armed and peak >= TRAILING_START_PCT and pnl_pct <= peak - TRAILING_STOP_PCT:
+            # 고점에서 -4%p 내려왔다 — 이익을 지키며 남은 물량을 전량 정리한다.
+            rule_sells.append({"ticker": symbol, "fraction": 1.0, "trailing_stop": True,
+                               "reason": (f"트레일링 스탑 — 고점 {peak:.1f}%에서 "
+                                          f"-{TRAILING_STOP_PCT:.0f}%p 내려온 {pnl_pct:.1f}%"
+                                          f"{gross_note}, 남은 물량 전량 매도")})
         elif pnl_pct >= PARTIAL_TAKE_PROFIT_PCT and not position.get("partial_tp_at"):
-            # 분할 익절: 이익이 났을 때 절반을 먼저 챙긴다(포지션당 1회). 남은 물량은 전량 익절·손절·AI 판단으로.
+            # 1차 분할 익절: 이익이 났을 때 절반을 먼저 챙긴다(포지션당 1회). 남은 물량은 트레일링 스탑·손절·AI 판단으로.
             fraction = _partial_tp_fraction(position)
             if fraction:
-                rule_sells.append({"ticker": position["ticker"], "fraction": fraction,
+                rule_sells.append({"ticker": symbol, "fraction": fraction,
                                    "partial_tp": True,
-                                   "reason": (f"분할 익절 기준(+{PARTIAL_TAKE_PROFIT_PCT:.0f}%) 도달 — "
+                                   "reason": (f"1차 분할 익절 기준(+{PARTIAL_TAKE_PROFIT_PCT:.0f}%) 도달 — "
                                               f"수수료·세금 반영 순수익률 {pnl_pct:.1f}%{gross_note}, "
                                               f"보유의 {fraction * 100:.0f}% 매도(포지션당 1회)")})
 
