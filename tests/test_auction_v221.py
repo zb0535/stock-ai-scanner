@@ -65,6 +65,11 @@ def kst(year=2026, month=12, day=2, hour=10, minute=0):
     return datetime(year, month, day, hour, minute, tzinfo=KST)
 
 
+# 테스트는 시계를 고정한다 — `now`를 넘기지 않는 호출(입찰·매도·조회)도
+# 고정 기준 시각을 쓰게 해야 날짜가 지나도 결과가 같다.
+_REAL_KST_NOW = auction.kst_now
+
+
 def quotes(tickers, db_path=None):
     return {str(t).upper(): {"price": PRICES.get(str(t).upper()), "source": "test"}
             for t in (tickers or [])}
@@ -92,6 +97,12 @@ class AuctionCase(unittest.TestCase):
         paper_auth._SECRET_CACHE.clear()
         paper_auth._ADMIN_CACHE.clear()
         paper_auth.reset_attempts()
+        # now를 안 넘기는 호출은 고정 시각(기본 kst())으로 — 날짜가 지나도 같은 결과.
+        self.clock_patch = patch.object(
+            auction, "kst_now",
+            lambda now=None: _REAL_KST_NOW(now) if now is not None else kst())
+        self.clock_patch.start()
+        self.addCleanup(self.clock_patch.stop)
         # 종목 목록·실제가·환율은 네트워크 없이 고정한다.
         self.universe_patch = patch.object(auction, "_universe", lambda: list(self.universe))
         self.universe_patch.start()
