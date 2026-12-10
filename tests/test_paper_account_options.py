@@ -239,6 +239,30 @@ class MonthlyAutoGrantTests(PaperOptionsCase):
         self.assertAlmostEqual(paper_store.get_account("KR", self.db_path)["cash_krw"],
                                1_400_000.0, places=2)
 
+    def test_enabling_after_the_day_skips_this_month(self):
+        """10일에 켜면서 지급일 1일이면 이번 달 몫은 주지 않고 다음 달부터 준다(소급 없음)."""
+        self.enable_grant(200_000, 1)   # paper_store 직접 설정 — 소급 표시 없음
+        account = paper_store.get_account("KR", self.db_path)
+        self.assertIsNone(account["last_auto_grant_ym"])
+        paper_store.update_account({"auto_grant_enabled": False}, self.db_path, account["id"])
+        out = paper_trading.admin_account_settings(
+            paper_store.DEFAULT_USER_ID, "KR", auto_grant_enabled=True,
+            auto_grant_krw=200_000, auto_grant_day=1)
+        self.assertEqual(out["settings"]["last_auto_grant_ym"],
+                         datetime.now(KST).strftime("%Y-%m"))
+        granted = paper_store.run_auto_grants(db_path=self.db_path)
+        self.assertEqual(granted, [])
+        # 지급일이 아직 안 온 달이면(오늘보다 뒤) 이번 달에 준다.
+        account = paper_store.get_account("KR", self.db_path)
+        paper_store.update_account({"auto_grant_enabled": False, "last_auto_grant_ym": None},
+                                   self.db_path, account["id"])
+        future_day = min(datetime.now(KST).day + 3, 28)
+        if future_day > datetime.now(KST).day:
+            paper_trading.admin_account_settings(
+                paper_store.DEFAULT_USER_ID, "KR", auto_grant_enabled=True,
+                auto_grant_krw=200_000, auto_grant_day=future_day)
+            self.assertIsNone(paper_store.get_account("KR", self.db_path)["last_auto_grant_ym"])
+
     def test_only_the_enabled_account_is_granted(self):
         self.enable_grant(200_000, 1, market="KR")
         paper_store.run_auto_grants(now=datetime(2026, 12, 10, 9, 0, tzinfo=KST),

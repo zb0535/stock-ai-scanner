@@ -2872,6 +2872,14 @@ def admin_account_settings(user_id: int, market: str = "KR", allow_min_one_share
         if enabled and amount < paper_store.MIN_GRANT_KRW:
             raise ValueError("auto_grant_amount_invalid")
         patch["auto_grant_enabled"] = enabled
+        # 이번 달 지급일이 **이미 지났는데** 지금 켰다면, 이번 달 몫은 주지 않고 다음 달부터 준다
+        # (설정을 켜기 전 날짜의 지급을 소급하지 않는다). 지급일이 아직 안 왔으면 이번 달에 준다.
+        if enabled and not current.get("auto_grant_enabled"):
+            today = history_store.kst_now().astimezone(KST)
+            grant_day = paper_store.normalize_auto_grant_day(patch.get("auto_grant_day",
+                                                                      current.get("auto_grant_day")))
+            if today.day >= grant_day:
+                patch["last_auto_grant_ym"] = today.strftime("%Y-%m")
 
     updated = paper_store.update_account(patch, db_path, int(current["id"])) if patch else current
     if patch:
