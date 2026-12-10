@@ -30,6 +30,7 @@ import fcm
 import sector_pe
 import stock_ask
 import paper_auth
+import paper_dividends
 import paper_store
 import presence
 import auction_store
@@ -597,6 +598,8 @@ def health():
                          "ttl_sec": realtime_quotes.REALTIME_TTL},
             "extended_quotes": extended_quotes.status(),
             "paper_auto": paper_trading.auto_status(),
+            # 💰 보유 종목 배당금 자동 입금 — 이번 주기 점검 시각·입금 합계·종목 캐시 상태.
+            "paper_dividends": paper_dividends.cache_status(),
             "auction_scheduler": auction.scheduler_status(),
             "broker": _health_broker(),
             "broker_credentials": _health_broker_credentials(),

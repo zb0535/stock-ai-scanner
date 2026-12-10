@@ -347,6 +347,7 @@ def process_all(db_path: str | None = None, now: datetime | None = None,
         positions = data.get("positions") or {}
         accounts = data.get("accounts") or {}
         paid: list[dict] = []
+        errors: list[dict] = []
         checked = 0
         for by_market in accounts.values():
             for aid in by_market:
@@ -358,10 +359,12 @@ def process_all(db_path: str | None = None, now: datetime | None = None,
                 except Exception as exc:  # 계좌 하나 실패 → 다음 계좌
                     logger.warning("배당 점검 실패(계좌 #%s): %s: %s", aid,
                                    type(exc).__name__, str(exc)[:160])
+                    errors.append({"account_id": aid, "type": type(exc).__name__,
+                                   "message": str(exc)[:160]})
                     continue
                 paid.extend(result.get("paid") or [])
                 checked += int(result.get("checked") or 0)
-        STATE["last_error"] = None
+        STATE["last_error"] = errors[0] if errors else None
         if paid:
             STATE["last_paid"] = {"at": STATE["last_check"], "count": len(paid),
                                   "net_krw": round(sum(float(item.get("net_krw") or 0.0)
@@ -369,7 +372,7 @@ def process_all(db_path: str | None = None, now: datetime | None = None,
         logger.info("배당 점검 완료: 계좌 %d · 대상 %d건 · 입금 %d건", len(accounts), checked,
                     len(paid))
         return {"ok": True, "paid": paid, "accounts": len(accounts), "checked": checked,
-                "as_of": STATE["last_check"],
+                "errors": errors, "as_of": STATE["last_check"],
                 "net_krw": round(sum(float(item.get("net_krw") or 0.0) for item in paid), 2)}
     finally:
         _PROCESS_LOCK.release()
