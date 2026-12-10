@@ -113,6 +113,9 @@ MAX_POSITIONS = int(os.environ.get("PAPER_MAX_POSITIONS", "8"))
 # 한 종목이 총자산에서 차지할 수 있는 비중 상한(AI가 몰빵하는 것을 막는 안전장치).
 MAX_POSITION_WEIGHT = float(os.environ.get("PAPER_MAX_POSITION_WEIGHT", "0.30"))
 MIN_ORDER_KRW = float(os.environ.get("PAPER_MIN_ORDER_KRW", "10000"))
+# 계정별 소액 1주 보정(`allow_min_one_share`) — 배정액이 1주 값보다 작아도 1주는 살 수 있는 상한 비중.
+# 기본 50%: 총자산 20만 원이면 10만 원 이하의 1주는 살 수 있다(그보다 큰 종목은 그대로 건너뛴다).
+MIN_ONE_SHARE_WEIGHT = float(os.environ.get("PAPER_MIN_ONE_SHARE_WEIGHT", "0.50"))
 CANDIDATES_PER_MARKET = int(os.environ.get("PAPER_CANDIDATES", "10"))
 
 # --- 거래 비용(수수료·증권거래세·환전 스프레드) -------------------------------
@@ -1004,16 +1007,22 @@ def _fill_sell(position: dict, shares: float, price: float, fx_rate: float, reas
 def _execute_buy(symbol: str, market: str, name: str, currency: str, price: float,
                  amount_krw: float, fx_rate: float, reason: str, run_id: str, source: str,
                  db_path: str | None,
-                 account_id: int = paper_store.ACCOUNT_US) -> "broker.OrderResult":
+                 account_id: int = paper_store.ACCOUNT_US,
+                 total_value_krw: float | None = None) -> "broker.OrderResult":
     """매수 **주문 경로** — 브로커 어댑터에 맡긴다(모의투자는 `_fill_buy`).
 
     실계좌 어댑터가 붙으면 이 함수만 바뀌지 않고 어댑터가 주문을 내보낸다(안전장치 포함).
+    `total_value_krw`는 계좌 총자산 — 소액 1주 보정(`allow_min_one_share`)의 비중 상한(50%)을
+    판단하는 값이다(모르면 None).
     """
+    extra = {"source": source}
+    if total_value_krw is not None:
+        extra["total_value_krw"] = float(total_value_krw)
     order = broker.OrderRequest(
         side="BUY", ticker=symbol, market=market, shares=0.0, price=float(price),
         currency=currency, amount_krw=float(amount_krw), fx_rate=float(fx_rate),
         reason=reason, run_id=run_id, name=name, account_id=account_id, db_path=db_path,
-        extra={"source": source},
+        extra=extra,
     )
     result = broker.get_adapter(market=market, db_path=db_path,
                                 account_id=account_id).place_buy(order)
@@ -1025,12 +1034,19 @@ def _execute_buy(symbol: str, market: str, name: str, currency: str, price: floa
 
 def _fill_buy(symbol: str, market: str, name: str, currency: str, price: float,
               amount_krw: float, fx_rate: float, reason: str, run_id: str, source: str,
-              db_path: str | None, account_id: int = paper_store.ACCOUNT_US) -> dict | None:
+              db_path: str | None, account_id: int = paper_store.ACCOUNT_US,
+              total_value_krw: float | None = None) -> dict | None:
     """모의투자 매수 체결 — 현금 한도·최소 주문·수량 단위를 지키고, 불가능하면 None.
 
     **수수료까지 예산 안에서 계산한다**: `amount_krw`는 이 종목에 쓸 수 있는 총액(수수료 포함)이고,
     `체결원금 + 매수수수료 <= 현금`이 되도록 수량을 정한다. 원가(`cost_krw`)는 원금과 매수수수료의
     합이라, 나중에 매도하면 `순수취액 - 원가`가 바로 수수료를 뺀 실현손익이 된다.
+
+    **계정별 소액 1주 보정(v2.23)**: 계좌에 `allow_min_one_share`가 켜져 있고 한국 주식이면,
+    배정액이 1주 값보다 작아 `floor`가 0주가 되어도 ① 현금이 `1주 가격 + 수수료` 이상이고
+    ② 1주 매수 후 그 종목 비중이 총자산의 `MIN_ONE_SHARE_WEIGHT`(50%) 이하일 때 **1주**를 산다.
+    이때는 최소 주문 금액(10,000원)도 적용하지 않는다 — 소액 계좌에서 5천 원짜리 1주를 사는 경우가
+    이 옵션의 목적이기 때문이다. 계좌가 꺼져 있거나 총자산을 모르면 기존 규칙 그대로 0주(미체결)다.
 
     포지션 추가·현금 차감·체결 기록은 `paper_store.apply_buy`가 한 트랜잭션으로 처리한다.
     """
@@ -1039,7 +1055,7 @@ def _fill_buy(symbol: str, market: str, name: str, currency: str, price: float,
     buy_fee_rate, _ = fee_rates(market)
     budget = min(float(amount_krw), cash)
     rate = 1.0 if currency == "KRW" else float(fx_rate)
-    if budget < MIN_ORDER_KRW or price <= 0:
+    if price <= 0:
         return None
 
     def _fill(budget_krw: float) -> tuple[float, float, float, float]:
@@ -1054,14 +1070,27 @@ def _fill_buy(symbol: str, market: str, name: str, currency: str, price: float,
         fee = round(principal * buy_fee_rate, 2)
         return qty, principal, fee, round(principal + fee, 2)
 
-    shares, principal_krw, fee_krw, settle_krw = _fill(budget)
+    shares, principal_krw, fee_krw, settle_krw = _fill(budget) if budget >= MIN_ORDER_KRW else (0.0, 0.0, 0.0, 0.0)
+    one_share_fill = False
+    if shares <= 0 and account.get("allow_min_one_share") and currency == "KRW":
+        one_principal = round(price * rate, 2)
+        one_fee = round(one_principal * buy_fee_rate, 2)
+        one_settle = round(one_principal + one_fee, 2)
+        total_value = float(total_value_krw or 0.0)
+        if (one_settle <= cash and total_value > 0
+                and one_settle <= total_value * MIN_ONE_SHARE_WEIGHT + 1e-6):
+            shares, principal_krw, fee_krw, settle_krw = 1.0, one_principal, one_fee, one_settle
+            one_share_fill = True
+            logger.info("소액 1주 보정: %s 1주 ₩%.0f 체결(배정 ₩%.0f, 총자산 ₩%.0f의 %.1f%%)",
+                        symbol, one_settle, float(amount_krw), total_value,
+                        one_settle / total_value * 100.0)
     if shares <= 0:
         return None
     if settle_krw > cash:  # 반올림·환율 변동 대비 마지막 방어선
         shares, principal_krw, fee_krw, settle_krw = _fill(cash)
         if shares <= 0 or settle_krw > cash:
             return None
-    if settle_krw < MIN_ORDER_KRW:
+    if settle_krw < MIN_ORDER_KRW and not one_share_fill:
         return None
     cost_krw = round(principal_krw + fee_krw, 2)
 
@@ -1906,6 +1935,7 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
             skipped.append({"ticker": symbol, "reason": "남은 현금 부족"})
             continue
         currency = row.get("currency") or ("KRW" if market_of(symbol) == "KR" else "USD")
+        buy_fee_rate, _ = fee_rates(market_of(symbol))
         price = _num(row.get("price")) or 0.0
         if price <= 0:
             skipped.append({"ticker": symbol, "reason": "현재가 없음"})
@@ -1921,16 +1951,42 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
         total_now = cash_now + views_now["stock_value_krw"]
         cap_remaining = total_now * MAX_POSITION_WEIGHT - 0.0
         amount = min(float(item["amount_krw"]), cash_now, cap_remaining)
-        if amount < MIN_ORDER_KRW:
+        # v2.23 — 계정별 소액 1주 보정: 배정액이 1주 값보다 작아도 1주는 살 수 있게 예산을 올린다.
+        # 현금이 1주 값 이상이고 1주 매수 후 비중이 총자산의 50% 이하일 때만이다(그 종목 하나에
+        # 계좌 절반을 넘기지는 않는다). 한국 주식만 1주 단위라 이 보정도 한국 계좌에만 적용된다.
+        one_share_fill = False
+        if currency == "KRW" and account_now.get("allow_min_one_share"):
+            one_cost = round(price * (1.0 + buy_fee_rate), 2)
+            if (amount < one_cost and one_cost <= cash_now and total_now > 0
+                    and one_cost <= total_now * MIN_ONE_SHARE_WEIGHT + 1e-6):
+                amount = round(one_cost + 0.01, 2)
+                one_share_fill = True
+        if amount < MIN_ORDER_KRW and not one_share_fill:
             skipped.append({"ticker": symbol, "reason": "종목 비중 상한 때문에 금액이 너무 작음"})
             continue
         result = _execute_buy(symbol, market_of(symbol), str(row.get("name") or ""), currency,
                               price, amount, fx_rate, item.get("reason") or "", run_id,
-                              item.get("source") or ai_source, db_path, account_id)
+                              item.get("source") or ai_source, db_path, account_id,
+                              total_value_krw=total_now)
         if result.trade:
             buys.append(result.trade)
         else:
             skipped.append({"ticker": symbol, "reason": _order_skip_reason(result, "매수")})
+
+    # --- 6.4) 매수·매도 가격 안내 알림(v2.23): "삼성전자를 72,000원에 매수하세요" ---
+    # 유저가 알림 설정에서 켜 둔 경우에만 보낸다(기본 켜짐, 설정에서 끄면 발송하지 않는다).
+    # 실제 체결된 주문의 체결가를 그대로 쓴다 — 알림의 가격이 체결 가격과 어긋나지 않게.
+    price_push: dict | None = None
+    filled_orders = list(sells) + list(buys)
+    if filled_orders:
+        try:
+            if paper_store.price_alert_enabled(uid, db_path):
+                price_push = fcm.notify_price_guide(filled_orders, scope, db_path, user_id=uid)
+            else:
+                price_push = {"sent": 0, "failed": 0, "skipped": "disabled"}
+        except Exception as exc:  # 알림 실패가 매매·기록을 막지 않는다
+            logger.warning("가격 안내 푸시 생략(%s: %s)", type(exc).__name__, str(exc)[:200])
+            price_push = {"sent": 0, "failed": 0, "error": "push_failed"}
 
     # --- 6.5) 체결 푸시: 실제 체결이 1건 이상일 때만 등록된 기기로 바로 보낸다 ---
     # 발송은 fcm 안에서 예외·시간 초과를 흡수하므로, 여기서 실패해도 매매·기록은 그대로 끝난다.
@@ -1989,6 +2045,7 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
         "summary": summary,
         "positions_count": len(final_positions),
         "push": push,
+        "push_price_alert": price_push,
         "ran_at": paper_store._now(),
     }
     logger.info("모의투자 실행 %s(%s 계좌): 매도 %d · 매수 %d · 총자산 ₩%.0f(%s%%) · AI %s",
@@ -2770,6 +2827,66 @@ def admin_set_seed(user_id: int, market: str = "US", seed_krw=None, reset: bool 
     return out
 
 
+def admin_account_settings(user_id: int, market: str = "KR", allow_min_one_share=None,
+                           auto_grant_enabled=None, auto_grant_krw=None, auto_grant_day=None,
+                           db_path: str | None = None) -> dict:
+    """🛠️ 관리자 — 한 계좌의 v2.23 설정(소액 1주 보정 · 월 정기 자동 시드)을 바꾼다.
+
+    - `allow_min_one_share`: 배정액이 1주 값보다 작아도(현금 충분·비중 50% 이하) 1주를 사는 옵션.
+      한국 계좌에서만 켤 수 있다(미국은 소수점 매수라 1주 보정이 필요 없다 → `min_one_share_kr_only`).
+    - `auto_grant_enabled` / `auto_grant_krw` / `auto_grant_day`: 월 정기 자동 시드. 켜려면 금액이
+      `MIN_GRANT_KRW` 이상이어야 하고, 지급일은 1~28일이다(달력에 없는 29~31일은 받지 않는다).
+    바꾼 값만 갱신하고, 갱신된 계좌를 돌려준다. 검증 실패는 `ValueError`(API가 400으로 옮긴다).
+    """
+    scope = account_scope(market)
+    uid = int(user_id)
+    accounts = paper_store.ensure_accounts(db_path, uid)
+    if not accounts:
+        raise ValueError("user_not_found")
+    current = next((acc for acc in accounts.values() if acc["market_scope"] == scope), None)
+    if current is None:
+        raise ValueError("market_invalid")
+
+    patch: dict = {}
+    if allow_min_one_share is not None:
+        enabled = bool(allow_min_one_share)
+        if enabled and scope != "KR":
+            raise ValueError("min_one_share_kr_only")
+        patch["allow_min_one_share"] = enabled
+
+    amount = float(current.get("auto_grant_krw") or 0.0)
+    if auto_grant_krw is not None:
+        value = _num(auto_grant_krw)
+        if value is None or value < paper_store.MIN_GRANT_KRW or value > paper_store.MAX_GRANT_KRW:
+            raise ValueError("auto_grant_amount_out_of_range")
+        amount = round(value, 2)
+        patch["auto_grant_krw"] = amount
+    if auto_grant_day is not None:
+        day = _num(auto_grant_day)
+        if day is None or int(day) != day or not (paper_store.MIN_AUTO_GRANT_DAY
+                                                  <= int(day) <= paper_store.MAX_AUTO_GRANT_DAY):
+            raise ValueError("auto_grant_day_out_of_range")
+        patch["auto_grant_day"] = int(day)
+    if auto_grant_enabled is not None:
+        enabled = bool(auto_grant_enabled)
+        if enabled and amount < paper_store.MIN_GRANT_KRW:
+            raise ValueError("auto_grant_amount_invalid")
+        patch["auto_grant_enabled"] = enabled
+
+    updated = paper_store.update_account(patch, db_path, int(current["id"])) if patch else current
+    if patch:
+        invalidate_status_cache(db_path)
+    logger.info("모의투자 계좌 설정 변경(관리자): #%s %s %s", uid, scope, patch)
+    return {"ok": True, "user_id": uid, "market": scope, "account": updated,
+            "settings": {
+                "allow_min_one_share": bool(updated.get("allow_min_one_share")),
+                "auto_grant_enabled": bool(updated.get("auto_grant_enabled")),
+                "auto_grant_krw": float(updated.get("auto_grant_krw") or 0.0),
+                "auto_grant_day": int(updated.get("auto_grant_day") or 1),
+                "last_auto_grant_ym": updated.get("last_auto_grant_ym"),
+            }}
+
+
 def admin_users(db_path: str | None = None, fresh: bool = False,
                 price_fn=None, fx_fn=None) -> dict:
     """🛠️ 관리자 페이지 — 가입한 모든 유저와 두 계좌의 현금·기준 시드·총자산·AI 모드.
@@ -2808,6 +2925,12 @@ def admin_users(db_path: str | None = None, fresh: bool = False,
                 "has_sell_prompt": bool((account.get("sell_prompt") or "").strip()),
                 "last_run_date": account.get("last_run_date"),
                 "created_at": account.get("created_at"),
+                # v2.23 — 계정별 소액 1주 보정 · 월 정기 자동 시드 설정(관리자 화면 토글).
+                "allow_min_one_share": bool(account.get("allow_min_one_share")),
+                "auto_grant_enabled": bool(account.get("auto_grant_enabled")),
+                "auto_grant_krw": float(account.get("auto_grant_krw") or 0.0),
+                "auto_grant_day": int(account.get("auto_grant_day") or 1),
+                "last_auto_grant_ym": account.get("last_auto_grant_ym"),
             }
         rows.append({
             "user_id": uid,
@@ -2986,6 +3109,16 @@ def _auto_tick(ai_call=None, now: datetime | None = None, hold_fn=None) -> dict 
     시간·메모리가 배로 든다). 계좌 사이마다 메모리 여유를 확인하고, 부족하면 남은 계좌는
     다음 주기(5분 뒤)로 미룬다.
     """
+    # 💰 월 정기 자동 시드 — 5분 주기마다 확인하되 계좌별로 그 달 한 번만 지급된다
+    # (`last_auto_grant_ym`). 서버가 지급일에 잠들어 있었어도 지난 뒤 첫 주기에 보충한다.
+    try:
+        granted = paper_store.run_auto_grants(now=now)
+        if granted:
+            AUTO_STATE["last_auto_grant"] = {"at": paper_store._now(), "grants": granted}
+            invalidate_status_cache()
+    except Exception:  # 지급 실패가 이번 주기 자동 매매를 막지 않는다
+        logger.exception("월 정기 자동 시드 지급 실패")
+
     legacy_due = [(paper_store.DEFAULT_USER_ID, market) for market in auto_due_markets(now=now)]
     due = legacy_due + [pair for pair in auto_due_accounts(now=now) if pair not in legacy_due]
     AUTO_STATE["last_check"] = paper_store._now()
@@ -3085,7 +3218,8 @@ def auto_status() -> dict:
         "running": bool(_AUTO_THREAD and _AUTO_THREAD.is_alive()),
         "kr_run_at": f"{KR_RUN_AT[0]:02d}:{KR_RUN_AT[1]:02d}",
         "us_run_at": f"{US_RUN_AT[0]:02d}:{US_RUN_AT[1]:02d}",
-        **{key: AUTO_STATE.get(key) for key in ("last_check", "last_run", "last_error")},
+        **{key: AUTO_STATE.get(key) for key in
+           ("last_check", "last_run", "last_error", "last_auto_grant")},
     }
 
 

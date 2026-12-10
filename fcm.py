@@ -41,6 +41,8 @@ SEND_TIMEOUT_SEC = 12.0
 MESSAGE_TTL_MINUTES = 30
 # 관망 알림 사유 한 줄 상한(글자) — 긴 시장 해설을 알림 본문에 그대로 넣지 않는다.
 HOLD_REASON_MAX = 80
+# 가격 안내 알림 본문 상한(글자) — 여러 주문을 이어 붙여도 한 줄로 읽히게 자른다.
+PRICE_ALERT_BODY_MAX = 140
 HOLD_DEFAULT_REASON = "매수·매도 조건 미충족으로 현금 보유"
 
 _LOCK = threading.Lock()
@@ -304,6 +306,100 @@ def build_hold_message(market: str, reason: str | None) -> dict:
         "body": body,
         "data": {"screen": "paper", "market": scope, "count": "0", "action": "hold"},
     }
+
+
+# --- 매수·매도 가격 안내 (v2.23) ------------------------------------------------
+
+
+def _object_particle(name: str) -> str:
+    """받침에 맞춰 목적격 조사를 붙인다 — `삼성전자를` / `현대글로비스를` / `NVDA를`.
+
+    한글 음절은 받침 유무로, 영문·숫자로 끝나면 `를`을 쓴다(흔히 쓰는 표기).
+    """
+    text = str(name or "").strip()
+    if not text:
+        return "종목을"
+    last = text[-1]
+    if "가" <= last <= "힣":
+        has_batchim = (ord(last) - 0xAC00) % 28 != 0
+        return text + ("을" if has_batchim else "를")
+    return text + "를"
+
+
+def _price_text(price: Any, currency: str) -> str:
+    """가격 표기 — 한국 `72,000원`, 미국 `$211.37`."""
+    try:
+        value = float(price or 0.0)
+    except (TypeError, ValueError):
+        value = 0.0
+    if str(currency or "").strip().upper() == "USD":
+        return f"${value:,.2f}"
+    return f"{int(round(value)):,}원"
+
+
+def _price_alert_line(order: dict) -> str:
+    """한 주문 → `"삼성전자를 72,000원에 매수하세요"`."""
+    side = str(order.get("side") or "").strip().upper()
+    verb = "매도하세요" if side == "SELL" else "매수하세요"
+    name = _object_particle(_display_name(order))
+    return f"{name} {_price_text(order.get('price'), order.get('currency'))}에 {verb}"
+
+
+def build_price_alert_message(orders: list[dict] | None, market: str | None = None) -> dict:
+    """AI 판단 주문 목록 → "~를 ~ 가격에 매수/매도하세요" 알림(제목·본문·data).
+
+    체결 알림과 **구분되는 별도 알림**이다: 체결 알림은 "무엇이 얼마에 체결됐다"를, 이 알림은
+    "지금 이 종목을 이 가격에 사/팔라"는 가격 안내를 전한다. 한 실행에 여러 건이면 앞의 3건만
+    줄로 잇고 나머지는 `외 N건`으로 줄인다(알림 본문은 한 줄로 읽혀야 한다).
+    """
+    rows = [order for order in (orders or []) if isinstance(order, dict) and order.get("ticker")]
+    if not rows:
+        return {}
+    lines = [_price_alert_line(order) for order in rows[:3]]
+    body = " · ".join(lines)
+    if len(rows) > 3:
+        body += f" 외 {len(rows) - 3}건"
+    if len(body) > PRICE_ALERT_BODY_MAX:
+        body = body[:PRICE_ALERT_BODY_MAX - 1].rstrip() + "…"
+    buys = sum(1 for order in rows if str(order.get("side") or "").upper() == "BUY")
+    sells = len(rows) - buys
+    if len(rows) == 1:
+        head = "매도" if sells else "매수"
+        title = f"📢 {head} 가격 안내 · {_display_name(rows[0])}"
+    elif buys and sells:
+        title = f"📢 매수·매도 가격 안내 {len(rows)}건"
+    elif sells:
+        title = f"📢 매도 가격 안내 {len(rows)}건"
+    else:
+        title = f"📢 매수 가격 안내 {len(rows)}건"
+    scope = str(market or "").strip().upper()
+    scope = scope if scope in ("US", "KR") else (
+        str(rows[0].get("market") or "").strip().upper() or "ALL")
+    return {
+        "title": title,
+        "body": body,
+        "data": {"screen": "paper", "market": scope, "count": str(len(rows)),
+                 "action": "price_alert"},
+    }
+
+
+def notify_price_guide(orders: list[dict] | None, market: str | None = None,
+                       db_path: str | None = None, user_id: int | None = None) -> dict:
+    """AI가 사고팔기로 판단한 가격을 알림으로 전한다 — 유저가 켜 둔 경우에만 발송된다.
+
+    설정 확인은 호출부(`paper_trading.run`)가 `paper_store.price_alert_enabled`로 먼저 한다.
+    여기서도 예외를 밖으로 던지지 않는다(알림은 매매·기록과 무관하다).
+    """
+    try:
+        message = build_price_alert_message(orders, market)
+        if not message:
+            return {"configured": is_configured(), "sent": 0, "failed": 0, "removed": 0,
+                    "tokens": 0, "skipped": "no_orders"}
+        return _dispatch(message["title"], message["body"], message["data"], db_path, user_id)
+    except Exception as exc:
+        logger.warning("가격 안내 푸시 처리 실패: %s: %s", type(exc).__name__, str(exc)[:200])
+        return {"configured": False, "sent": 0, "failed": 0, "removed": 0, "tokens": 0,
+                "error": "push_failed"}
 
 
 # --- 발송 ---------------------------------------------------------------------

@@ -157,6 +157,20 @@ yfinance 실시간 주가·재무 데이터와 Gemini AI를 결합한 종목 스
       접속 중 기준은 **최근 120초**. `GET /api/auction/state`에는 `online_users`·`online_count`와 랭킹 행별
       `is_online`, `GET /api/paper/leaderboard`에도 같은 값, `GET /api/paper/admin/users`에는 유저별
       `is_online`·`last_seen_at`이 실린다(랭킹 캐시 밖에서 매번 새로 칠한다).
+    - **계정별 옵션(v2.23)**: 관리자 페이지(`🛠️`)에서 계좌마다 두 가지를 켜고 끈다.
+      - **소액 1주 보정 `allow_min_one_share`** (한국 계좌): AI 배정액이 1주 값보다 작아 `floor`가 0주가 되어도
+        현금이 `1주 가격 + 수수료` 이상이고 1주 매수 후 그 종목 비중이 총자산의 50%(`PAPER_MIN_ONE_SHARE_WEIGHT`) 이하면
+        **1주를 체결**한다. 소액 계좌에서 6만 원짜리 우량주를 사려다 0주로 튕기던 문제를 계정 단위로 푼다.
+      - **월 정기 자동 시드 `auto_grant_enabled`/`auto_grant_krw`/`auto_grant_day`**: 서버 자동 루프(5분)가 매일 확인해
+        지급일(1~28일)이 됐고 `last_auto_grant_ym`(YYYY-MM)이 이번 달이 아니면 현금과 기준 시드를 같이 올리고
+        `paper_admin_grants`에 `memo="월 정기 자동 시드"`로 남긴다(지급일이 지난 뒤 첫 확인에서 한 번 보충).
+      - API: `POST /api/paper/admin/account-settings` `{user_id, market, allow_min_one_share, auto_grant_enabled,
+        auto_grant_krw, auto_grant_day}` (관리자 토큰 필수) — 웹 `Admin.jsx`·안드로이드 `AdminScreen`의 계좌 카드에 토글·금액·지급일이 있다.
+    - **매수·매도 가격 안내 알림(v2.23)**: 체결 알림과 별도로 `📢 매수 가격 안내 · 삼성전자` /
+      `삼성전자를 72,000원에 매수하세요` 형태의 알림을 보낸다(체결된 주문의 체결가 기준). 유저별 설정은
+      `paper_settings`의 `paper_push_prefs:{user_id}`(JSON)에 두고 `GET/POST /api/paper/notify/settings`
+      `{price_alert}`로 바꾼다(기본 켜짐). `GET /api/paper/fcm/status`에도 `price_alert`가 실려
+      안드로이드 알림 설정의 `📢 매수·매도 가격 안내` 토글이 서버 값과 맞춰진다.
     - **자동 실행**: 활성 유저 전체의 미국/한국 계좌를 **평일** 한국 15:40 · 미국 06:20 KST에 하루 1회
       순서대로 돌린다(**토·일은 자동 실행 없음** — 한국은 KST 요일, 미국은 미국 동부시간 요일을 본다.
       KST 토요일 06:20은 미국 금요일 장 마감이라 돌고, KST 일·월요일 06:20은 건너뛴다).

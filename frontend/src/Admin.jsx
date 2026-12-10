@@ -52,8 +52,74 @@ function MoneyInput({ value, onChange, placeholder = "100000" }) {
   );
 }
 
-// 한 계좌 카드 — 총자산·현금·기준 시드·AI 모드와 [지급]·[시드 고정] 버튼.
-function AccountCard({ account, label, onGrant, onSeed, busy }) {
+// 월 자동 시드 입력 — 계좌 카드 안에서 금액·지급일을 고치고 [적용]으로 저장한다.
+function AutoGrantForm({ account, busy, onSave }) {
+  const [amount, setAmount] = useState(
+    String(Math.round(Number(account.auto_grant_krw) || 200000))
+  );
+  const [day, setDay] = useState(String(Number(account.auto_grant_day) || 1));
+  const [enabled, setEnabled] = useState(Boolean(account.auto_grant_enabled));
+  const savedAmount = Math.round(Number(account.auto_grant_krw) || 0);
+  const savedDay = Number(account.auto_grant_day) || 1;
+  const dirty =
+    enabled !== Boolean(account.auto_grant_enabled) ||
+    Number(amount || 0) !== savedAmount ||
+    Number(day || 1) !== savedDay;
+  return (
+    <div className="admin-autogrant">
+      <label className="admin-flag">
+        <input
+          type="checkbox"
+          checked={enabled}
+          disabled={busy}
+          onChange={(event) => setEnabled(event.target.checked)}
+        />
+        <span>월 자동 시드</span>
+      </label>
+      <div className="admin-autogrant-fields">
+        <input
+          inputMode="numeric"
+          value={amount}
+          disabled={busy}
+          onChange={(event) => setAmount(onlyDigits(event.target.value))}
+          placeholder="200000"
+        />
+        <span>원 · 매월</span>
+        <select value={day} disabled={busy} onChange={(event) => setDay(event.target.value)}>
+          {Array.from({ length: 28 }, (_, index) => index + 1).map((value) => (
+            <option key={value} value={String(value)}>
+              {value}일
+            </option>
+          ))}
+        </select>
+        <button
+          type="button"
+          className="ghost"
+          disabled={busy || !dirty}
+          onClick={() =>
+            onSave({
+              auto_grant_enabled: enabled,
+              auto_grant_krw: Number(amount || 0),
+              auto_grant_day: Number(day || 1),
+            })
+          }
+        >
+          적용
+        </button>
+      </div>
+      <p className="admin-account-sub">
+        {account.auto_grant_enabled
+          ? `매월 ${day}일 ${won(account.auto_grant_krw)} 자동 지급${
+              account.last_auto_grant_ym ? ` · 마지막 ${account.last_auto_grant_ym}` : ""
+            }`
+          : "꺼짐 — 켜면 매달 정한 날 현금과 기준 시드가 같은 금액만큼 늘어납니다."}
+      </p>
+    </div>
+  );
+}
+
+// 한 계좌 카드 — 총자산·현금·기준 시드·AI 모드와 [지급]·[시드 고정] 버튼 + v2.23 설정.
+function AccountCard({ account, label, market, onGrant, onSeed, onSettings, busy }) {
   if (!account) {
     return <div className="admin-account empty">{label} 계좌 없음</div>;
   }
@@ -95,6 +161,28 @@ function AccountCard({ account, label, onGrant, onSeed, busy }) {
           시드 고정
         </button>
       </div>
+      {market === "KR" && (
+        <label className="admin-flag admin-flag-wide">
+          <input
+            type="checkbox"
+            checked={Boolean(account.allow_min_one_share)}
+            disabled={busy}
+            onChange={(event) => onSettings({ allow_min_one_share: event.target.checked })}
+          />
+          <span>
+            소액 1주 보정
+            <em>
+              배정액이 1주 값보다 작아도 현금이 충분하고 1주가 총자산의 50% 이하면 1주를 삽니다.
+            </em>
+          </span>
+        </label>
+      )}
+      <AutoGrantForm
+        key={`autogrant-${account.account_id}-${account.auto_grant_krw}-${account.auto_grant_day}-${account.auto_grant_enabled}`}
+        account={account}
+        busy={busy}
+        onSave={onSettings}
+      />
     </div>
   );
 }
@@ -474,6 +562,25 @@ export default function AdminView({ session, onUnauthorized }) {
     }
   };
 
+  // 계좌별 v2.23 설정 — 소액 1주 보정·월 자동 시드. 바꾼 항목만 보낸다.
+  const submitAccountSettings = async (target, patch) => {
+    setBusyId(target.user_id);
+    setError("");
+    try {
+      await post("/api/paper/admin/account-settings", {
+        user_id: target.user_id,
+        market: target.market,
+        ...patch,
+      });
+      setNotice(`${target.nickname}님 ${target.label} 계좌 설정을 저장했어요.`);
+      await load(false);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusyId(0);
+    }
+  };
+
   const submitPin = async (newPin) => {
     setBusyId(pinDialog.user_id);
     setDialogError("");
@@ -667,7 +774,19 @@ export default function AdminView({ session, onUnauthorized }) {
                       <AccountCard
                         account={account}
                         label={item.label}
+                        market={item.code}
                         busy={busyId === row.user_id}
+                        onSettings={(patch) =>
+                          submitAccountSettings(
+                            {
+                              user_id: row.user_id,
+                              nickname: row.nickname,
+                              market: item.code,
+                              label: item.label,
+                            },
+                            patch
+                          )
+                        }
                         onGrant={(acc) => {
                           setDialogError("");
                           setSeedDialog({

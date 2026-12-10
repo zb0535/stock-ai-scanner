@@ -1711,6 +1711,22 @@ class PaperAdminSeedRequest(BaseModel):
     reset: bool = False
 
 
+class PaperAdminAccountSettingsRequest(BaseModel):
+    """`POST /api/paper/admin/account-settings` — 계좌별 v2.23 설정(관리자 토큰 필수).
+
+    - `allow_min_one_share`: 배정액이 1주 값보다 작아도 1주를 사는 옵션(한국 계좌만).
+    - `auto_grant_enabled` / `auto_grant_krw` / `auto_grant_day`: 월 정기 자동 시드(ON/OFF·금액·지급일 1~28).
+    보낸 값만 바꾼다(생략한 항목은 그대로).
+    """
+
+    user_id: int
+    market: str | None = None
+    allow_min_one_share: bool | None = None
+    auto_grant_enabled: bool | None = None
+    auto_grant_krw: float | None = None
+    auto_grant_day: int | None = None
+
+
 def _paper_admin_value_error(exc: ValueError) -> HTTPException:
     """관리자 시드 API의 `ValueError` → HTTP 오류(사람이 읽는 문장)."""
     code = str(exc)
@@ -1736,6 +1752,15 @@ def _paper_admin_value_error(exc: ValueError) -> HTTPException:
     if code == "run_in_progress":
         return HTTPException(status_code=409, detail={
             "code": "run_in_progress", "message": "AI 매매가 실행 중입니다. 끝난 뒤 다시 시도해 주세요."})
+    if code == "min_one_share_kr_only":
+        return HTTPException(status_code=400, detail={
+            "code": code, "message": "소액 1주 보정은 한국 계좌에서만 켤 수 있어요."})
+    if code in ("auto_grant_amount_out_of_range", "auto_grant_amount_invalid"):
+        return HTTPException(status_code=400, detail={
+            "code": code, "message": "월 자동 시드는 1,000원 ~ 10억 원 사이로 정해 주세요."})
+    if code == "auto_grant_day_out_of_range":
+        return HTTPException(status_code=400, detail={
+            "code": code, "message": "지급일은 1일 ~ 28일 사이로 정해 주세요."})
     return HTTPException(status_code=400, detail={"code": code, "message": code})
 
 
@@ -1832,6 +1857,37 @@ def paper_admin_set_seed(req: PaperAdminSeedRequest, request: Request):
             "status": paper_trading.status(market=result.get("market") or "US",
                                            use_cache=False, user_id=int(req.user_id),
                                            include_broker=True)}
+
+
+@app.post("/api/paper/admin/account-settings")
+def paper_admin_account_settings(req: PaperAdminAccountSettingsRequest, request: Request):
+    """🛠️ 관리자 — 계좌별 소액 1주 보정 · 월 정기 자동 시드 설정(v2.23).
+
+    예: 민우 계정의 한국 계좌만 `allow_min_one_share=true`, `auto_grant_enabled=true`,
+    `auto_grant_krw=200000`, `auto_grant_day=1`로 두면 그 계좌만 매달 20만 원이 들어오고
+    1주 값이 배정액보다 커도 1주는 체결된다. 관리자 토큰 필수(401/403).
+    """
+    admin = _paper_admin(request, "계좌 설정은 관리자 계정에서만 바꿀 수 있어요.")
+    try:
+        result = paper_trading.admin_account_settings(
+            req.user_id, market=req.market or "KR",
+            allow_min_one_share=req.allow_min_one_share,
+            auto_grant_enabled=req.auto_grant_enabled,
+            auto_grant_krw=req.auto_grant_krw,
+            auto_grant_day=req.auto_grant_day,
+        )
+    except ValueError as exc:
+        raise _paper_admin_value_error(exc) from exc
+    except Exception as exc:
+        logger.exception("계좌 설정 변경 실패: %s", exc)
+        raise HTTPException(status_code=503, detail={
+            "code": "paper_storage_unavailable",
+            "message": "계좌 설정을 바꾸지 못했어요. 잠시 뒤 다시 시도해 주세요.",
+        }) from exc
+    paper_trading.invalidate_rank_cache()
+    logger.info("모의투자 계좌 설정 API: #%s %s %s (관리자 #%s)", req.user_id,
+                result.get("market"), result.get("settings"), admin["id"])
+    return result
 
 
 @app.get("/api/paper/leaderboard")
@@ -2165,6 +2221,41 @@ def paper_position(ticker: str, request: Request, market: str = "US", points: in
 # --- 체결 푸시 알림(FCM) ------------------------------------------------------
 
 
+class PaperNotifySettingsRequest(BaseModel):
+    """`POST /api/paper/notify/settings` — 알림 설정(유저별).
+
+    `price_alert`: "삼성전자를 72,000원에 매수하세요"처럼 AI가 사고팔 가격을 알려 주는
+    **가격 안내 알림**을 받을지. 보내지 않은 항목은 그대로 둔다.
+    """
+
+    price_alert: bool | None = None
+
+
+@app.get("/api/paper/notify/settings")
+def paper_notify_settings_get(request: Request):
+    """알림 설정 조회 — `{price_alert: true}`. 토큰 없으면 401."""
+    user = _paper_user(request)
+    try:
+        prefs = paper_store.push_prefs(user["id"])
+    except Exception as exc:
+        logger.exception("알림 설정 조회 실패: %s", exc)
+        raise HTTPException(status_code=503, detail="paper_storage_unavailable") from exc
+    return {"ok": True, "user_id": int(user["id"]), **prefs}
+
+
+@app.post("/api/paper/notify/settings")
+def paper_notify_settings_save(req: PaperNotifySettingsRequest, request: Request):
+    """알림 설정 저장 — 지금은 `price_alert`(가격 안내 알림) 하나. 서버가 발송을 제어한다."""
+    user = _paper_user(request)
+    try:
+        prefs = paper_store.set_push_prefs(user["id"], price_alert=req.price_alert)
+    except Exception as exc:
+        logger.exception("알림 설정 저장 실패: %s", exc)
+        raise HTTPException(status_code=503, detail="paper_storage_unavailable") from exc
+    logger.info("알림 설정 변경: user #%s price_alert=%s", user["id"], prefs.get("price_alert"))
+    return {"ok": True, "user_id": int(user["id"]), **prefs}
+
+
 class FcmRegisterRequest(BaseModel):
     """`POST /api/paper/fcm/register` — 앱이 받은 FCM 토큰 저장/갱신(알림 켜기).
 
@@ -2227,6 +2318,8 @@ def paper_fcm_status(request: Request):
     try:
         body = {"ok": True, **fcm.status()}
         body["tokens"] = paper_store.count_fcm_tokens(user_id=user["id"])
+        # 매수·매도 가격 안내 알림 설정 — 앱 알림 설정 화면이 이 값으로 토글을 맞춘다.
+        body["price_alert"] = paper_store.price_alert_enabled(user["id"])
         return body
     except Exception as exc:
         logger.exception("FCM 상태 조회 실패: %s", exc)

@@ -24,6 +24,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
@@ -45,7 +46,7 @@ TABLE_EQUITY = "paper_equity_history"
 TABLE_FCM_TOKENS = "paper_fcm_tokens"
 TABLE_ASK_USAGE = "ask_daily_usage"   # 주식 질문 일일 사용량(일반 사용자 하루 1회)
 TABLE_USERS = "paper_users"          # 닉네임 + PIN 사용자(paper_auth가 만든다)
-TABLE_SETTINGS = "paper_settings"    # 서버 비밀값 보관(토큰 서명 키)
+TABLE_SETTINGS = "paper_settings"    # 서버 비밀값·알림 설정 보관(토큰 서명 키 등)
 TABLE_GRANTS = "paper_admin_grants"  # 관리자가 지급한 시드 보너스 기록(누가·언제·얼마·메모)
 # 관리자가 계정을 지운 뒤, 새 유저 id가 지운 id를 다시 쓰지 않도록 남기는 표시.
 DELETED_USER_SETTING = "paper_deleted_user_id"
@@ -75,6 +76,15 @@ FIXED_SEED_KRW = DEFAULT_INITIAL_CASH_KRW
 # 관리자 보너스 지급 한도 — 1천 원 ~ 10억 원(한 번에).
 MIN_GRANT_KRW = 1_000.0
 MAX_GRANT_KRW = MAX_INITIAL_CASH_KRW
+# 월 정기 자동 시드 — 관리자가 계좌별로 켜 두면 서버가 매달 지급일부터 한 번 지급한다.
+# 지급일은 달마다 있는 날로 제한한다(29~31일은 2월에 없으므로 28일까지).
+MIN_AUTO_GRANT_DAY = 1
+MAX_AUTO_GRANT_DAY = 28
+AUTO_GRANT_MEMO = "월 정기 자동 시드"
+# 알림 설정(유저별) — `paper_settings`에 JSON으로 보관한다.
+PUSH_PREFS_SETTING = "paper_push_prefs"
+# 매수·매도 가격 안내("~를 ~ 가격에 매수/매도하세요") 알림 기본값 — 사용자가 끄기 전까지 보낸다.
+DEFAULT_PRICE_ALERT = True
 
 MARKETS = ("ALL", "US", "KR")
 DEFAULT_MARKETS = "US"
@@ -119,6 +129,11 @@ CREATE TABLE IF NOT EXISTS {TABLE_ACCOUNT} (
     last_run_date    TEXT,
     last_run_us_date TEXT,
     last_run_kr_date TEXT,
+    allow_min_one_share INTEGER NOT NULL DEFAULT 0,
+    auto_grant_enabled  INTEGER NOT NULL DEFAULT 0,
+    auto_grant_krw      REAL    NOT NULL DEFAULT 0,
+    auto_grant_day      INTEGER NOT NULL DEFAULT 1,
+    last_auto_grant_ym  TEXT,
     created_at       TEXT,
     updated_at       TEXT
 );
@@ -221,6 +236,11 @@ CREATE TABLE IF NOT EXISTS {TABLE_ACCOUNT} (
     last_run_date    TEXT,
     last_run_us_date TEXT,
     last_run_kr_date TEXT,
+    allow_min_one_share INTEGER NOT NULL DEFAULT 0,
+    auto_grant_enabled  INTEGER NOT NULL DEFAULT 0,
+    auto_grant_krw      REAL    NOT NULL DEFAULT 0,
+    auto_grant_day      INTEGER NOT NULL DEFAULT 1,
+    last_auto_grant_ym  TEXT,
     created_at       TEXT,
     updated_at       TEXT
 );
@@ -395,6 +415,20 @@ def _ensure_pg_schema(conn, key: str) -> None:
                      "TEXT NOT NULL DEFAULT ''")
         conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN IF NOT EXISTS sell_prompt "
                      "TEXT NOT NULL DEFAULT ''")
+        # v2.23 — 계정별 소액 1주 보정(allow_min_one_share) · 월 정기 자동 시드 4컬럼.
+        # 기존 계좌는 모두 꺼진 상태(0·0)로 시작한다.
+        conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN IF NOT EXISTS allow_min_one_share "
+                     "INTEGER NOT NULL DEFAULT 0")
+        conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN IF NOT EXISTS auto_grant_enabled "
+                     "INTEGER NOT NULL DEFAULT 0")
+        conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN IF NOT EXISTS auto_grant_krw "
+                     "DOUBLE PRECISION NOT NULL DEFAULT 0")
+        conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN IF NOT EXISTS auto_grant_day "
+                     "INTEGER NOT NULL DEFAULT 1")
+        conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN IF NOT EXISTS last_auto_grant_ym TEXT")
+        # 알림 설정(유저별) 표 — paper_auth가 만드는 표와 같은 모양(없으면 만들어 둔다).
+        conn.execute(f"CREATE TABLE IF NOT EXISTS {TABLE_SETTINGS} ("
+                     " key TEXT PRIMARY KEY, value TEXT, updated_at TEXT)")
         # 예전에 자동 실행을 꺼 둔 계좌(auto_enabled=0)는 새 컬럼 기본값('both')이 아니라 'off'다.
         conn.execute(f"UPDATE {TABLE_ACCOUNT} SET auto_mode = 'off'"
                      " WHERE auto_enabled = 0 AND auto_mode = 'both'")
@@ -494,6 +528,21 @@ def _ensure_sqlite_schema(conn, key: str) -> None:
             conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN buy_prompt TEXT NOT NULL DEFAULT ''")
         if "sell_prompt" not in _sqlite_columns(conn, TABLE_ACCOUNT):
             conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN sell_prompt TEXT NOT NULL DEFAULT ''")
+        # 7) v2.23 — 계정별 소액 1주 보정 · 월 정기 자동 시드(기존 계좌는 꺼진 상태).
+        if "allow_min_one_share" not in _sqlite_columns(conn, TABLE_ACCOUNT):
+            conn.execute(f"ALTER TABLE {TABLE_ACCOUNT}"
+                         " ADD COLUMN allow_min_one_share INTEGER NOT NULL DEFAULT 0")
+        if "auto_grant_enabled" not in _sqlite_columns(conn, TABLE_ACCOUNT):
+            conn.execute(f"ALTER TABLE {TABLE_ACCOUNT}"
+                         " ADD COLUMN auto_grant_enabled INTEGER NOT NULL DEFAULT 0")
+        if "auto_grant_krw" not in _sqlite_columns(conn, TABLE_ACCOUNT):
+            conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN auto_grant_krw REAL NOT NULL DEFAULT 0")
+        if "auto_grant_day" not in _sqlite_columns(conn, TABLE_ACCOUNT):
+            conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN auto_grant_day INTEGER NOT NULL DEFAULT 1")
+        if "last_auto_grant_ym" not in _sqlite_columns(conn, TABLE_ACCOUNT):
+            conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN last_auto_grant_ym TEXT")
+        conn.execute(f"CREATE TABLE IF NOT EXISTS {TABLE_SETTINGS}"
+                     " (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT)")
         conn.execute(f"UPDATE {TABLE_ACCOUNT} SET auto_mode = 'off'"
                      " WHERE auto_enabled = 0 AND auto_mode = 'both'")
         conn.execute(f"UPDATE {TABLE_ACCOUNT}"
@@ -707,6 +756,11 @@ def _default_account(account_id: int = ACCOUNT_US, seed: float | None = None,
         "last_run_date": None,
         "last_run_us_date": None,
         "last_run_kr_date": None,
+        "allow_min_one_share": 0,
+        "auto_grant_enabled": 0,
+        "auto_grant_krw": 0.0,
+        "auto_grant_day": 1,
+        "last_auto_grant_ym": None,
         "created_at": stamp,
         "updated_at": stamp,
     }
@@ -730,13 +784,20 @@ def get_account(account_id: Any = ACCOUNT_US, db_path: str | None = None,
                 _sql(f"INSERT INTO {TABLE_ACCOUNT} (id, user_id, market_scope, initial_cash_krw,"
                      " cash_krw, markets, strategy, custom_prompt, auto_mode, buy_prompt,"
                      " sell_prompt, auto_enabled, last_run_date, last_run_us_date,"
-                     " last_run_kr_date, created_at, updated_at)"
-                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", backend),
+                     " last_run_kr_date, allow_min_one_share, auto_grant_enabled,"
+                     " auto_grant_krw, auto_grant_day, last_auto_grant_ym,"
+                     " created_at, updated_at)"
+                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     backend),
                 (aid, account["user_id"], account["market_scope"], account["initial_cash_krw"],
                  account["cash_krw"], account["markets"], account["strategy"],
                  account.get("custom_prompt") or "", account.get("auto_mode") or DEFAULT_AUTO_MODE,
                  account.get("buy_prompt") or "", account.get("sell_prompt") or "",
                  account["auto_enabled"], None, None, None,
+                 int(account.get("allow_min_one_share") or 0),
+                 int(account.get("auto_grant_enabled") or 0),
+                 float(account.get("auto_grant_krw") or 0.0),
+                 int(account.get("auto_grant_day") or 1), None,
                  account["created_at"], account["updated_at"]),
             )
         cur = conn.execute(_sql(f"SELECT * FROM {TABLE_ACCOUNT} WHERE id = ?", backend), (aid,))
@@ -769,7 +830,22 @@ def _normalize_account(row: dict) -> dict:
     out["auto_enabled"] = mode != "off"
     out["buy_prompt"] = clean_prompt(out.get("buy_prompt"))
     out["sell_prompt"] = clean_prompt(out.get("sell_prompt"))
+    # v2.23 — 계정별 소액 1주 보정 · 월 정기 자동 시드.
+    out["allow_min_one_share"] = bool(out.get("allow_min_one_share"))
+    out["auto_grant_enabled"] = bool(out.get("auto_grant_enabled"))
+    out["auto_grant_krw"] = float(out.get("auto_grant_krw") or 0.0)
+    out["auto_grant_day"] = normalize_auto_grant_day(out.get("auto_grant_day"))
+    out["last_auto_grant_ym"] = (str(out.get("last_auto_grant_ym") or "").strip()[:7] or None)
     return out
+
+
+def normalize_auto_grant_day(value: Any = None) -> int:
+    """월 지급일을 1~28로 자른다(달력에 없는 29~31일은 28일로 당긴다). 빈 값은 1일."""
+    try:
+        day = int(float(value))
+    except (TypeError, ValueError):
+        return MIN_AUTO_GRANT_DAY
+    return max(MIN_AUTO_GRANT_DAY, min(MAX_AUTO_GRANT_DAY, day))
 
 
 def normalize_auto_mode(value: Any = None, auto_enabled: Any = None) -> str:
@@ -799,7 +875,9 @@ def update_account(fields: dict, db_path: str | None = None,
     get_account(aid, db_path)  # 행이 없으면 기본값으로 만들어 둔다(UPDATE 0건 방지)
     allowed = {"initial_cash_krw", "cash_krw", "markets", "strategy", "custom_prompt",
                "auto_mode", "buy_prompt", "sell_prompt",
-               "auto_enabled", "last_run_date", "last_run_us_date", "last_run_kr_date"}
+               "auto_enabled", "last_run_date", "last_run_us_date", "last_run_kr_date",
+               "allow_min_one_share", "auto_grant_enabled", "auto_grant_krw",
+               "auto_grant_day", "last_auto_grant_ym"}
     payload = {k: v for k, v in (fields or {}).items() if k in allowed}
     if not payload:
         return get_account(aid, db_path)
@@ -815,6 +893,13 @@ def update_account(fields: dict, db_path: str | None = None,
     for field in ("buy_prompt", "sell_prompt"):
         if field in payload:
             payload[field] = clean_prompt(payload[field])
+    for field in ("allow_min_one_share", "auto_grant_enabled"):
+        if field in payload:
+            payload[field] = 1 if bool(payload[field]) else 0
+    if "auto_grant_krw" in payload:
+        payload["auto_grant_krw"] = round(float(payload["auto_grant_krw"] or 0.0), 2)
+    if "auto_grant_day" in payload:
+        payload["auto_grant_day"] = normalize_auto_grant_day(payload["auto_grant_day"])
     payload["updated_at"] = _now()
     assignments = ", ".join(f"{name} = ?" for name in payload)
     with _connection(db_path, write=True) as (conn, backend):
@@ -1494,7 +1579,9 @@ def _ensure_accounts(conn, backend: str, user_id: int | None = None) -> dict[int
     columns = ("id", "user_id", "market_scope", "initial_cash_krw", "cash_krw", "markets",
                "strategy", "custom_prompt", "auto_mode", "buy_prompt", "sell_prompt",
                "auto_enabled", "last_run_date", "last_run_us_date",
-               "last_run_kr_date", "created_at", "updated_at")
+               "last_run_kr_date", "allow_min_one_share", "auto_grant_enabled",
+               "auto_grant_krw", "auto_grant_day", "last_auto_grant_ym",
+               "created_at", "updated_at")
     if uid == DEFAULT_USER_ID:
         # 하위 호환: 예전 계좌 두 행을 그대로(user 1 소유로) 보장한다.
         defaults = [_default_account(aid) for aid in ACCOUNTS]
@@ -1874,6 +1961,141 @@ def list_grants(db_path: str | None = None, limit: int = 20,
             logger.warning("시드 지급 내역 조회 실패: %s: %s", type(exc).__name__, str(exc)[:120])
             return []
     return [item for item in (_grant_row(row) for row in rows) if item]
+
+
+# --- 월 정기 자동 시드 (v2.23) -------------------------------------------------
+
+
+def auto_grant_ym(value: datetime | None = None) -> str:
+    """지급 중복 판정용 기준 월(`YYYY-MM`, KST)."""
+    now = value or history_store.kst_now()
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=KST)
+    return now.astimezone(KST).strftime("%Y-%m")
+
+
+def auto_grant_due(account: dict, now: datetime | None = None) -> bool:
+    """이 계좌에 지금 자동 시드를 지급해야 하나 — 켜져 있고, 지급일이 됐고, 이번 달에 아직 안 줬으면 True.
+
+    지급일이 지난 뒤에 서버가 잠들었다 깨어나도(또는 하루 걸러 돌아도) 그 달 몫을 한 번은 준다.
+    지급일은 1~28일이라 2월에도 빠지지 않는다. 금액이 0이거나 범위를 벗어나면 지급하지 않는다.
+    """
+    if not account or not account.get("auto_grant_enabled"):
+        return False
+    amount = float(account.get("auto_grant_krw") or 0.0)
+    if amount < MIN_GRANT_KRW or amount > MAX_GRANT_KRW:
+        return False
+    base = now or history_store.kst_now()
+    if base.tzinfo is None:
+        base = base.replace(tzinfo=KST)
+    base = base.astimezone(KST)
+    day = normalize_auto_grant_day(account.get("auto_grant_day"))
+    if base.day < day:
+        return False
+    last = str(account.get("last_auto_grant_ym") or "").strip()[:7]
+    return last != base.strftime("%Y-%m")
+
+
+def run_auto_grants(now: datetime | None = None, db_path: str | None = None) -> list[dict]:
+    """월 정기 자동 시드를 지급할 차례인 계좌에 **한 번씩** 지급한다(연결 1회).
+
+    - 현금과 기준 원금(`initial_cash_krw`)을 같은 금액만큼 올린다 — 관리자 보너스와 같은 규칙이라
+      수익률이 거짓으로 부풀지 않는다.
+    - `last_auto_grant_ym`(YYYY-MM)을 함께 써서 같은 달에 두 번 지급되지 않는다(재기동·동시 실행 포함:
+      쓰기 연결이 직렬화되고, 안에서 행을 다시 읽어 한 번 더 확인한다).
+    - 지급 내역은 `paper_admin_grants`에 `memo="월 정기 자동 시드"`, `admin_id=None`으로 남는다.
+    반환은 이번에 지급한 계좌별 결과 목록(없으면 빈 목록).
+    """
+    stamp_now = now or history_store.kst_now()
+    if stamp_now.tzinfo is None:
+        stamp_now = stamp_now.replace(tzinfo=KST)
+    ym = auto_grant_ym(stamp_now)
+    granted: list[dict] = []
+    with _connection(db_path, write=True) as (conn, backend):
+        rows = _rows(conn.execute(_sql(f"SELECT * FROM {TABLE_ACCOUNT}", backend)))
+        stamp = _now()
+        for row in rows:
+            account = _normalize_account(row)
+            # 연결 안에서 최신 행을 다시 보고 판단한다(다른 프로세스가 방금 지급했을 수 있다).
+            fresh = _row(conn.execute(_sql(f"SELECT * FROM {TABLE_ACCOUNT} WHERE id = ?", backend),
+                                      (int(account["id"]),)))
+            account = _normalize_account(fresh) if fresh else account
+            if not auto_grant_due(account, stamp_now):
+                continue
+            amount = round(float(account["auto_grant_krw"]), 2)
+            cash = round(float(account["cash_krw"]) + amount, 2)
+            initial = round(float(account["initial_cash_krw"]) + amount, 2)
+            conn.execute(
+                _sql(f"UPDATE {TABLE_ACCOUNT} SET cash_krw = ?, initial_cash_krw = ?,"
+                     " last_auto_grant_ym = ?, updated_at = ? WHERE id = ?", backend),
+                (cash, initial, ym, stamp, int(account["id"])),
+            )
+            conn.execute(
+                _sql(f"INSERT INTO {TABLE_GRANTS} (user_id, account_id, market, amount_krw,"
+                     " cash_krw, initial_cash_krw, memo, admin_id, created_at)"
+                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", backend),
+                (int(account["user_id"]), int(account["id"]), account["market_scope"], amount,
+                 cash, initial, AUTO_GRANT_MEMO, None, stamp),
+            )
+            granted.append({
+                "user_id": int(account["user_id"]), "account_id": int(account["id"]),
+                "market": account["market_scope"], "amount_krw": amount, "cash_krw": cash,
+                "initial_cash_krw": initial, "ym": ym, "memo": AUTO_GRANT_MEMO,
+            })
+            logger.info("월 정기 자동 시드 지급: user #%s %s +₩%.0f (%s) → 현금 ₩%.0f",
+                        account["user_id"], account["market_scope"], amount, ym, cash)
+    return granted
+
+
+# --- 알림 설정(유저별) ---------------------------------------------------------
+
+
+def _push_prefs_key(user_id: Any = None) -> str:
+    return f"{PUSH_PREFS_SETTING}:{int(user_id or DEFAULT_USER_ID)}"
+
+
+def push_prefs(user_id: Any = None, db_path: str | None = None) -> dict:
+    """유저의 알림 설정 — `{"price_alert": True}`. 저장된 값이 없거나 깨졌으면 기본값."""
+    prefs = {"price_alert": bool(DEFAULT_PRICE_ALERT)}
+    try:
+        with _connection(db_path) as (conn, backend):
+            row = _row(conn.execute(_sql(f"SELECT value FROM {TABLE_SETTINGS} WHERE key = ?",
+                                         backend), (_push_prefs_key(user_id),)))
+    except Exception as exc:  # 설정 표가 아직 없으면 기본값
+        logger.warning("알림 설정 조회 실패: %s: %s", type(exc).__name__, str(exc)[:120])
+        return prefs
+    raw = str((row or {}).get("value") or "").strip()
+    if not raw:
+        return prefs
+    try:
+        stored = json.loads(raw)
+    except (TypeError, ValueError):
+        return prefs
+    if isinstance(stored, dict) and "price_alert" in stored:
+        prefs["price_alert"] = bool(stored["price_alert"])
+    return prefs
+
+
+def set_push_prefs(user_id: Any = None, price_alert: Any = None,
+                  db_path: str | None = None) -> dict:
+    """알림 설정 저장 — 지금 값에 바꾼 항목만 덮어쓴다(다른 설정은 유지)."""
+    prefs = push_prefs(user_id, db_path)
+    if price_alert is not None:
+        prefs["price_alert"] = bool(price_alert)
+    payload = json.dumps(prefs, ensure_ascii=False)
+    with _connection(db_path, write=True) as (conn, backend):
+        conn.execute(
+            _sql(f"INSERT INTO {TABLE_SETTINGS} (key, value, updated_at) VALUES (?, ?, ?)"
+                 " ON CONFLICT (key) DO UPDATE SET value = excluded.value,"
+                 " updated_at = excluded.updated_at", backend),
+            (_push_prefs_key(user_id), payload, _now()),
+        )
+    return prefs
+
+
+def price_alert_enabled(user_id: Any = None, db_path: str | None = None) -> bool:
+    """이 유저가 매수·매도 가격 안내 알림을 켜 두었나."""
+    return bool(push_prefs(user_id, db_path).get("price_alert"))
 
 
 def _recent_per_account(conn, backend: str, table: str, order_column: str, limit: int,

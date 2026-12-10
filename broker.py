@@ -409,6 +409,7 @@ class PaperBroker(BrokerAdapter):
             float(order.amount_krw), float(order.fx_rate), order.reason, order.run_id,
             _clean(order.extra.get("source")) or "broker",
             self._path(order), self._account(order),
+            total_value_krw=_num(order.extra.get("total_value_krw")),
         )
         if not trade:
             return OrderResult(ok=False, status=STATUS_REJECTED, adapter=self.name, live=False,
