@@ -1715,9 +1715,10 @@ class PaperAdminSeedRequest(BaseModel):
 
 
 class PaperAdminAccountSettingsRequest(BaseModel):
-    """`POST /api/paper/admin/account-settings` — 계좌별 v2.23 설정(관리자 토큰 필수).
+    """`POST /api/paper/admin/account-settings` — 계좌별 v2.23·v2.25 설정(관리자 토큰 필수).
 
     - `allow_min_one_share`: 배정액이 1주 값보다 작아도 1주를 사는 옵션(한국 계좌만).
+    - `allow_trade_edit`: 그 계좌의 매수 체결 **실제 체결가 수정** 허용(기본 꺼짐).
     - `auto_grant_enabled` / `auto_grant_krw` / `auto_grant_day`: 월 정기 자동 시드(ON/OFF·금액·지급일 1~28).
     보낸 값만 바꾼다(생략한 항목은 그대로).
     """
@@ -1725,6 +1726,7 @@ class PaperAdminAccountSettingsRequest(BaseModel):
     user_id: int
     market: str | None = None
     allow_min_one_share: bool | None = None
+    allow_trade_edit: bool | None = None
     auto_grant_enabled: bool | None = None
     auto_grant_krw: float | None = None
     auto_grant_day: int | None = None
@@ -1864,17 +1866,19 @@ def paper_admin_set_seed(req: PaperAdminSeedRequest, request: Request):
 
 @app.post("/api/paper/admin/account-settings")
 def paper_admin_account_settings(req: PaperAdminAccountSettingsRequest, request: Request):
-    """🛠️ 관리자 — 계좌별 소액 1주 보정 · 월 정기 자동 시드 설정(v2.23).
+    """🛠️ 관리자 — 계좌별 소액 1주 보정 · 월 정기 자동 시드 · 체결가 수정 설정(v2.23·v2.25).
 
     예: 민우 계정의 한국 계좌만 `allow_min_one_share=true`, `auto_grant_enabled=true`,
     `auto_grant_krw=200000`, `auto_grant_day=1`로 두면 그 계좌만 매달 20만 원이 들어오고
-    1주 값이 배정액보다 커도 1주는 체결된다. 관리자 토큰 필수(401/403).
+    1주 값이 배정액보다 커도 1주는 체결된다. `allow_trade_edit=true`면 그 계좌의 매수 체결
+    실제 체결가를 모의투자 화면에서 고칠 수 있다. 관리자 토큰 필수(401/403).
     """
     admin = _paper_admin(request, "계좌 설정은 관리자 계정에서만 바꿀 수 있어요.")
     try:
         result = paper_trading.admin_account_settings(
             req.user_id, market=req.market or "KR",
             allow_min_one_share=req.allow_min_one_share,
+            allow_trade_edit=req.allow_trade_edit,
             auto_grant_enabled=req.auto_grant_enabled,
             auto_grant_krw=req.auto_grant_krw,
             auto_grant_day=req.auto_grant_day,
@@ -2192,6 +2196,64 @@ def paper_order(req: PaperOrderRequest, request: Request):
     return {"ok": True, "order": order,
             "status": paper_trading.status(
                 market=order.get("market") or market, use_cache=False, user_id=target,
+                include_broker=bool(user.get("is_admin")),
+                include_custom_prompt=bool(target == int(user["id"]) or user.get("is_admin")))}
+
+
+class PaperTradeEditRequest(BaseModel):
+    """`POST /api/paper/trade/edit-price` — 매수 체결의 실제 체결가 수정.
+
+    - `trade_id`: 고칠 매수 체결 id(그 계좌의 체결이어야 한다).
+    - `new_price`: 새 체결 단가 — 계좌 통화 그대로다(한국 원·미국 달러).
+    - `market`("US"/"KR") 또는 `account_id` 중 하나로 대상 계좌를 정한다.
+    """
+
+    trade_id: int
+    new_price: float
+    market: str | None = None
+    account_id: int | None = None
+
+
+@app.post("/api/paper/trade/edit-price")
+def paper_trade_edit_price(req: PaperTradeEditRequest, request: Request):
+    """✏️ 매수 체결의 실제 체결가 수정 — `allow_trade_edit`가 켜진 계좌(또는 관리자)만.
+
+    단가를 바꾸면 `amount_krw`·`fee_krw`·정산액을 다시 계산해 계좌 현금을 차액만큼 되돌리고,
+    그 종목을 들고 있으면 포지션 원가·평단도 다시 맞춘다(모두 한 트랜잭션).
+    계좌 설정이 꺼져 있고 관리자도 아니면 **403** `trade_edit_forbidden`, 매수 체결이 아니면
+    400, 단가를 올렸을 때 현금이 모자라면 400 `cash_below_zero`다.
+    """
+    user = _paper_user(request)
+    if req.account_id is not None:
+        target, _ = _paper_target(user, account_id=req.account_id)
+        owner = paper_store.account_owner(req.account_id) or {}
+        account_id = int(req.account_id)
+        market = str(owner.get("market_scope") or paper_store.account_market(account_id))
+    else:
+        target = int(user["id"])
+        market = req.market or "US"
+        account_id = paper_store.account_id_for(target, market)
+    try:
+        result = paper_trading.edit_buy_trade_price(
+            trade_id=req.trade_id, new_price=req.new_price, account_id=account_id,
+            allow_edit=bool(user.get("is_admin")))
+    except paper_trading.OrderError as exc:
+        raise HTTPException(status_code=exc.status,
+                            detail={"code": exc.code, "message": exc.message}) from exc
+    except ValueError as exc:
+        raise _paper_value_error(exc) from exc
+    except Exception as exc:
+        logger.exception("체결가 수정 실패: %s", exc)
+        raise HTTPException(status_code=503, detail={
+            "code": "paper_storage_unavailable",
+            "message": "체결가를 고치지 못했어요. 잠시 뒤 다시 시도해 주세요.",
+        }) from exc
+    paper_trading.invalidate_rank_cache()
+    logger.info("모의투자 체결가 수정 API: 유저 #%s 계좌 #%s 체결 #%s → %s (요청자 #%s)",
+                target, account_id, req.trade_id, req.new_price, user["id"])
+    return {"ok": True, **result,
+            "status": paper_trading.status(
+                market=market, use_cache=False, user_id=target,
                 include_broker=bool(user.get("is_admin")),
                 include_custom_prompt=bool(target == int(user["id"]) or user.get("is_admin")))}
 

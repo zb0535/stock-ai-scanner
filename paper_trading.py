@@ -1412,6 +1412,50 @@ def position_detail(user_id: int | None = None, market=None, ticker=None,
     }
 
 
+def edit_buy_trade_price(trade_id=None, new_price=None, account_id=None,
+                         allow_edit: bool = False, db_path: str | None = None) -> dict:
+    """✏️ 실제 체결가(매수가) 수정 — 관리자가 연 계정(`allow_trade_edit`)만.
+
+    AI가 기록한 가격과 실제로 체결된 가격이 다를 때, 그 매수 체결 한 건의 단가를 바로잡는다.
+    수수료·지출(`amount_krw`·`fee_krw`·`settle_krw`)·계좌 현금·그 종목의 포지션 원가·평단을
+    새 단가 기준으로 함께 맞추는 계산은 `paper_store.edit_buy_price`가 한 트랜잭션으로 한다.
+
+    `allow_edit`는 관리자 여부다 — 계좌의 `allow_trade_edit`가 켜져 있으면 일반 유저도 자기
+    계좌에서 고칠 수 있다. 둘 다 아니면 `trade_edit_forbidden`(403)이다.
+    """
+    aid = paper_store.normalize_account_id(account_id)
+    account = paper_store.get_account(aid, db_path)
+    if not (allow_edit or account.get("allow_trade_edit")):
+        raise OrderError("trade_edit_forbidden",
+                         "이 계좌는 실제 체결가 수정이 열려 있지 않아요. 관리자가 계좌 설정에서 켜야 합니다.",
+                         403)
+    scope = account.get("market_scope") or paper_store.account_market(aid)
+    buy_fee_rate, _ = fee_rates(scope)
+    try:
+        result = paper_store.edit_buy_price(trade_id, new_price, buy_fee_rate, db_path, aid)
+    except ValueError as exc:
+        code = str(exc)
+        if code == "trade_not_found":
+            raise OrderError(code, "그 체결을 찾지 못했어요. 목록을 새로고침해 주세요.", 404) from exc
+        if code == "trade_not_buy":
+            raise OrderError(code, "매도·배당 체결은 체결가를 고칠 수 없어요. 매수 체결만 고칩니다.",
+                             400) from exc
+        if code == "price_invalid":
+            raise OrderError(code, "새 체결가는 0보다 큰 숫자로 입력해 주세요.", 400) from exc
+        if code == "cash_below_zero":
+            raise OrderError(code, "단가를 올리면 계좌 현금이 모자랍니다. 더 낮은 단가로 다시 시도해 주세요.",
+                             400) from exc
+        raise
+    invalidate_status_cache(db_path)
+    logger.info("모의투자 체결가 수정(계좌 #%s · 체결 #%s): ₩%.2f 차액",
+                aid, result.get("trade", {}).get("id"), float(result.get("delta_krw") or 0.0))
+    return {
+        **result,
+        "account": paper_store.get_account(aid, db_path),
+        "settings": {"allow_trade_edit": bool(account.get("allow_trade_edit"))},
+    }
+
+
 def _shares_text(shares, currency: str) -> str:
     value = _num(shares) or 0.0
     if currency == "KRW":
@@ -2120,6 +2164,7 @@ def _patch_cached_account(db_path: str | None, user_id: int | None, account: dic
         for field in ("initial_cash_krw", "cash_krw", "strategy", "custom_prompt",
                       "auto_mode", "auto_mode_label", "auto_enabled", "buy_prompt",
                       "sell_prompt", "user_id", "market_scope", "updated_at",
+                      "allow_min_one_share", "allow_trade_edit",
                       "last_run_date", "last_run_us_date", "last_run_kr_date"):
             if field in account:
                 merged[field] = account[field]
@@ -2579,6 +2624,8 @@ def status(db_path: str | None = None, price_fn=None, fx_fn=None,
             "last_run_kr_date": account.get("last_run_kr_date"),
             "realized_pnl_krw": rows[scope]["realized_pnl_krw"],
             "dividend_krw": rows[scope].get("dividend_krw", 0.0),
+            # v2.25 — 이 계좌의 매수 체결 실제 체결가 수정 허용 여부(화면이 수정 버튼을 그린다).
+            "allow_trade_edit": bool(account.get("allow_trade_edit")),
             "fx_rate": round(snapshot["fx_rate"], 2),
             "fx_source": snapshot["fx"].get("source"),
             "created_at": account.get("created_at"),
@@ -2832,12 +2879,15 @@ def admin_set_seed(user_id: int, market: str = "US", seed_krw=None, reset: bool 
 
 
 def admin_account_settings(user_id: int, market: str = "KR", allow_min_one_share=None,
+                           allow_trade_edit=None,
                            auto_grant_enabled=None, auto_grant_krw=None, auto_grant_day=None,
                            db_path: str | None = None) -> dict:
-    """🛠️ 관리자 — 한 계좌의 v2.23 설정(소액 1주 보정 · 월 정기 자동 시드)을 바꾼다.
+    """🛠️ 관리자 — 한 계좌의 v2.23·v2.25 설정(소액 1주 보정 · 월 정기 자동 시드 · 체결가 수정)을 바꾼다.
 
     - `allow_min_one_share`: 배정액이 1주 값보다 작아도(현금 충분·비중 50% 이하) 1주를 사는 옵션.
       한국 계좌에서만 켤 수 있다(미국은 소수점 매수라 1주 보정이 필요 없다 → `min_one_share_kr_only`).
+    - `allow_trade_edit`: 그 계좌의 매수 체결 **실제 체결가 수정**(`POST /api/paper/trade/edit-price`)을
+      허용한다. 기본은 꺼짐이고 미국·한국 계좌 모두 켤 수 있다.
     - `auto_grant_enabled` / `auto_grant_krw` / `auto_grant_day`: 월 정기 자동 시드. 켜려면 금액이
       `MIN_GRANT_KRW` 이상이어야 하고, 지급일은 1~28일이다(달력에 없는 29~31일은 받지 않는다).
     바꾼 값만 갱신하고, 갱신된 계좌를 돌려준다. 검증 실패는 `ValueError`(API가 400으로 옮긴다).
@@ -2857,6 +2907,8 @@ def admin_account_settings(user_id: int, market: str = "KR", allow_min_one_share
         if enabled and scope != "KR":
             raise ValueError("min_one_share_kr_only")
         patch["allow_min_one_share"] = enabled
+    if allow_trade_edit is not None:
+        patch["allow_trade_edit"] = bool(allow_trade_edit)
 
     amount = float(current.get("auto_grant_krw") or 0.0)
     if auto_grant_krw is not None:
@@ -2892,6 +2944,7 @@ def admin_account_settings(user_id: int, market: str = "KR", allow_min_one_share
     return {"ok": True, "user_id": uid, "market": scope, "account": updated,
             "settings": {
                 "allow_min_one_share": bool(updated.get("allow_min_one_share")),
+                "allow_trade_edit": bool(updated.get("allow_trade_edit")),
                 "auto_grant_enabled": bool(updated.get("auto_grant_enabled")),
                 "auto_grant_krw": float(updated.get("auto_grant_krw") or 0.0),
                 "auto_grant_day": int(updated.get("auto_grant_day") or 1),
@@ -2939,6 +2992,8 @@ def admin_users(db_path: str | None = None, fresh: bool = False,
                 "created_at": account.get("created_at"),
                 # v2.23 — 계정별 소액 1주 보정 · 월 정기 자동 시드 설정(관리자 화면 토글).
                 "allow_min_one_share": bool(account.get("allow_min_one_share")),
+                # v2.25 — 그 계좌의 매수 체결가 수정 허용(관리자 화면 토글).
+                "allow_trade_edit": bool(account.get("allow_trade_edit")),
                 "auto_grant_enabled": bool(account.get("auto_grant_enabled")),
                 "auto_grant_krw": float(account.get("auto_grant_krw") or 0.0),
                 "auto_grant_day": int(account.get("auto_grant_day") or 1),

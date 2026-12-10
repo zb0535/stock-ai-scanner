@@ -5,8 +5,9 @@
    (현금이 1주+수수료 이상, 1주 후 비중 50% 이하일 때만). 꺼 둔 계좌·미국 계좌는 예전 그대로 0주.
 2. 월 정기 자동 시드: 켜 둔 계좌만, 지급일이 되면 그 달 한 번 현금+기준 시드를 올리고
    `paper_admin_grants`에 `memo="월 정기 자동 시드"`로 남는다. 같은 달 재지급·지급일 전 지급 없음.
-3. 가격 안내 알림: "삼성전자를 72,000원에 매수하세요" 문구·조사, 다건 요약, 유저 설정 OFF면 미발송,
-   설정 ON이면 체결 뒤 발송 호출. `GET/POST /api/paper/notify/settings`·fcm/status·관리자 API 표면.
+3. 가격 안내 알림: "삼성전자를 72,000원(예약 상한 72,700원)에 매수하세요" 문구·조사·예약 여유 가격(±1%),
+   다건 요약, 유저 설정 OFF면 미발송, 설정 ON이면 체결 뒤 발송 호출. `GET/POST /api/paper/notify/settings`·
+   fcm/status·관리자 API 표면.
 """
 import json
 import os
@@ -314,14 +315,32 @@ class PriceAlertMessageTests(unittest.TestCase):
             [{"side": "BUY", "ticker": "005930.KS", "name": "삼성전자", "price": 72_000,
               "currency": "KRW", "market": "KR"}], "KR")
         self.assertEqual(buy["title"], "📢 매수 가격 안내 · 삼성전자")
-        self.assertEqual(buy["body"], "삼성전자를 72,000원에 매수하세요")
+        self.assertEqual(buy["body"], "삼성전자를 72,000원(예약 상한 72,700원)에 매수하세요")
         self.assertEqual(buy["data"]["action"], "price_alert")
         self.assertEqual(buy["data"]["screen"], "paper")
 
         sell = fcm.build_price_alert_message(
             [{"side": "SELL", "ticker": "271560.KS", "name": "오리온", "price": 95_300,
               "currency": "KRW", "market": "KR"}], "KR")
-        self.assertEqual(sell["body"], "오리온을 95,300원에 매도하세요")
+        self.assertEqual(sell["body"], "오리온을 95,300원(예약 하한 94,300원)에 매도하세요")
+
+    def test_reserve_price_rounds_to_kr_tick(self):
+        # 예약 상한은 +1%, 매도 하한은 -1% — 한국은 그 가격대의 호가 단위로 내림한다.
+        self.assertEqual(fcm._reserve_price(72_000, "KRW", "BUY"), 72_700)
+        self.assertEqual(fcm._reserve_price(78_000, "KRW", "SELL"), 77_200)
+        self.assertEqual(fcm._reserve_price(1_500, "KRW", "BUY"), 1_515)     # 1원 단위
+        self.assertEqual(fcm._reserve_price(3_000, "KRW", "BUY"), 3_030)     # 5원 단위
+        self.assertEqual(fcm._reserve_price(12_000, "KRW", "BUY"), 12_120)   # 10원 단위
+        self.assertEqual(fcm._reserve_price(30_000, "KRW", "BUY"), 30_300)   # 50원 단위
+        self.assertEqual(fcm._reserve_price(250_000, "KRW", "BUY"), 252_500)  # 500원 단위
+        self.assertEqual(fcm._reserve_price(600_000, "KRW", "SELL"), 594_000)  # 1,000원 단위
+        # 미국은 센트(0.01달러)로 내림한다.
+        self.assertEqual(fcm._reserve_price(211.37, "USD", "BUY"), 213.48)
+        self.assertEqual(fcm._reserve_price(180.5, "USD", "SELL"), 178.69)
+        # 가격이 없으면 여유 가격도 없다 → 괄호 없이 예전 문구.
+        self.assertEqual(fcm._price_alert_line({"side": "BUY", "name": "삼성전자",
+                                                "price": 0, "currency": "KRW"}),
+                         "삼성전자를 0원에 매수하세요")
 
     def test_batchim_particle(self):
         self.assertEqual(fcm._object_particle("삼성전자"), "삼성전자를")
@@ -334,8 +353,8 @@ class PriceAlertMessageTests(unittest.TestCase):
             {"side": "BUY", "ticker": "AAPL", "name": "애플", "price": 211.37, "currency": "USD"},
             {"side": "SELL", "ticker": "NVDA", "name": "엔비디아", "price": 180.5, "currency": "USD"},
         ], "US")
-        self.assertIn("$211.37에 매수하세요", message["body"])
-        self.assertIn("$180.50에 매도하세요", message["body"])
+        self.assertIn("$211.37(예약 상한 $213.48)에 매수하세요", message["body"])
+        self.assertIn("$180.50(예약 하한 $178.69)에 매도하세요", message["body"])
         self.assertTrue(message["title"].startswith("📢 매수·매도"))
         self.assertEqual(message["data"]["count"], "2")
 
@@ -391,7 +410,7 @@ class PriceAlertSendTests(PaperOptionsCase):
         self.assertEqual(out, {"sent": 1})
         title, body, data, _db, uid = dispatch.call_args[0]
         self.assertEqual(title, "📢 매수 가격 안내 · 삼성전자")
-        self.assertEqual(body, "삼성전자를 72,000원에 매수하세요")
+        self.assertEqual(body, "삼성전자를 72,000원(예약 상한 72,700원)에 매수하세요")
         self.assertEqual(data["action"], "price_alert")
         self.assertEqual(uid, 1)
 

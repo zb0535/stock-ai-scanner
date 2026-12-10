@@ -177,6 +177,21 @@ function AccountCard({ account, label, market, onGrant, onSeed, onSettings, busy
           </span>
         </label>
       )}
+      <label className="admin-flag admin-flag-wide">
+        <input
+          type="checkbox"
+          checked={Boolean(account.allow_trade_edit)}
+          disabled={busy}
+          onChange={(event) => onSettings({ allow_trade_edit: event.target.checked })}
+        />
+        <span>
+          실제 체결가 수정 허용
+          <em>
+            켜면 이 계좌의 매수 체결 단가를 모의투자 화면에서 고칠 수 있습니다(현금·평단도 함께 다시
+            계산).
+          </em>
+        </span>
+      </label>
       <AutoGrantForm
         key={`autogrant-${account.account_id}-${account.auto_grant_krw}-${account.auto_grant_day}-${account.auto_grant_enabled}`}
         account={account}

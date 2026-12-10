@@ -131,6 +131,7 @@ CREATE TABLE IF NOT EXISTS {TABLE_ACCOUNT} (
     last_run_us_date TEXT,
     last_run_kr_date TEXT,
     allow_min_one_share INTEGER NOT NULL DEFAULT 0,
+    allow_trade_edit    INTEGER NOT NULL DEFAULT 0,
     auto_grant_enabled  INTEGER NOT NULL DEFAULT 0,
     auto_grant_krw      REAL    NOT NULL DEFAULT 0,
     auto_grant_day      INTEGER NOT NULL DEFAULT 1,
@@ -258,6 +259,7 @@ CREATE TABLE IF NOT EXISTS {TABLE_ACCOUNT} (
     last_run_us_date TEXT,
     last_run_kr_date TEXT,
     allow_min_one_share INTEGER NOT NULL DEFAULT 0,
+    allow_trade_edit    INTEGER NOT NULL DEFAULT 0,
     auto_grant_enabled  INTEGER NOT NULL DEFAULT 0,
     auto_grant_krw      REAL    NOT NULL DEFAULT 0,
     auto_grant_day      INTEGER NOT NULL DEFAULT 1,
@@ -460,6 +462,9 @@ def _ensure_pg_schema(conn, key: str) -> None:
         # 기존 계좌는 모두 꺼진 상태(0·0)로 시작한다.
         conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN IF NOT EXISTS allow_min_one_share "
                      "INTEGER NOT NULL DEFAULT 0")
+        # v2.25 — 관리자가 지정한 계정의 실제 체결가(매수가) 수정 허용. 기본은 꺼짐이다.
+        conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN IF NOT EXISTS allow_trade_edit "
+                     "INTEGER NOT NULL DEFAULT 0")
         conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN IF NOT EXISTS auto_grant_enabled "
                      "INTEGER NOT NULL DEFAULT 0")
         conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN IF NOT EXISTS auto_grant_krw "
@@ -573,6 +578,10 @@ def _ensure_sqlite_schema(conn, key: str) -> None:
         if "allow_min_one_share" not in _sqlite_columns(conn, TABLE_ACCOUNT):
             conn.execute(f"ALTER TABLE {TABLE_ACCOUNT}"
                          " ADD COLUMN allow_min_one_share INTEGER NOT NULL DEFAULT 0")
+        # 7-1) v2.25 — 실제 체결가(매수가) 수정 허용(기존 계좌는 꺼진 상태).
+        if "allow_trade_edit" not in _sqlite_columns(conn, TABLE_ACCOUNT):
+            conn.execute(f"ALTER TABLE {TABLE_ACCOUNT}"
+                         " ADD COLUMN allow_trade_edit INTEGER NOT NULL DEFAULT 0")
         if "auto_grant_enabled" not in _sqlite_columns(conn, TABLE_ACCOUNT):
             conn.execute(f"ALTER TABLE {TABLE_ACCOUNT}"
                          " ADD COLUMN auto_grant_enabled INTEGER NOT NULL DEFAULT 0")
@@ -798,6 +807,7 @@ def _default_account(account_id: int = ACCOUNT_US, seed: float | None = None,
         "last_run_us_date": None,
         "last_run_kr_date": None,
         "allow_min_one_share": 0,
+        "allow_trade_edit": 0,
         "auto_grant_enabled": 0,
         "auto_grant_krw": 0.0,
         "auto_grant_day": 1,
@@ -825,10 +835,10 @@ def get_account(account_id: Any = ACCOUNT_US, db_path: str | None = None,
                 _sql(f"INSERT INTO {TABLE_ACCOUNT} (id, user_id, market_scope, initial_cash_krw,"
                      " cash_krw, markets, strategy, custom_prompt, auto_mode, buy_prompt,"
                      " sell_prompt, auto_enabled, last_run_date, last_run_us_date,"
-                     " last_run_kr_date, allow_min_one_share, auto_grant_enabled,"
+                     " last_run_kr_date, allow_min_one_share, allow_trade_edit, auto_grant_enabled,"
                      " auto_grant_krw, auto_grant_day, last_auto_grant_ym,"
                      " created_at, updated_at)"
-                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                      backend),
                 (aid, account["user_id"], account["market_scope"], account["initial_cash_krw"],
                  account["cash_krw"], account["markets"], account["strategy"],
@@ -836,6 +846,7 @@ def get_account(account_id: Any = ACCOUNT_US, db_path: str | None = None,
                  account.get("buy_prompt") or "", account.get("sell_prompt") or "",
                  account["auto_enabled"], None, None, None,
                  int(account.get("allow_min_one_share") or 0),
+                 int(account.get("allow_trade_edit") or 0),
                  int(account.get("auto_grant_enabled") or 0),
                  float(account.get("auto_grant_krw") or 0.0),
                  int(account.get("auto_grant_day") or 1), None,
@@ -873,6 +884,8 @@ def _normalize_account(row: dict) -> dict:
     out["sell_prompt"] = clean_prompt(out.get("sell_prompt"))
     # v2.23 — 계정별 소액 1주 보정 · 월 정기 자동 시드.
     out["allow_min_one_share"] = bool(out.get("allow_min_one_share"))
+    # v2.25 — 관리자가 켜 준 계정만 실제 체결가(매수가)를 고칠 수 있다.
+    out["allow_trade_edit"] = bool(out.get("allow_trade_edit"))
     out["auto_grant_enabled"] = bool(out.get("auto_grant_enabled"))
     out["auto_grant_krw"] = float(out.get("auto_grant_krw") or 0.0)
     out["auto_grant_day"] = normalize_auto_grant_day(out.get("auto_grant_day"))
@@ -917,7 +930,7 @@ def update_account(fields: dict, db_path: str | None = None,
     allowed = {"initial_cash_krw", "cash_krw", "markets", "strategy", "custom_prompt",
                "auto_mode", "buy_prompt", "sell_prompt",
                "auto_enabled", "last_run_date", "last_run_us_date", "last_run_kr_date",
-               "allow_min_one_share", "auto_grant_enabled", "auto_grant_krw",
+               "allow_min_one_share", "allow_trade_edit", "auto_grant_enabled", "auto_grant_krw",
                "auto_grant_day", "last_auto_grant_ym"}
     payload = {k: v for k, v in (fields or {}).items() if k in allowed}
     if not payload:
@@ -934,7 +947,7 @@ def update_account(fields: dict, db_path: str | None = None,
     for field in ("buy_prompt", "sell_prompt"):
         if field in payload:
             payload[field] = clean_prompt(payload[field])
-    for field in ("allow_min_one_share", "auto_grant_enabled"):
+    for field in ("allow_min_one_share", "allow_trade_edit", "auto_grant_enabled"):
         if field in payload:
             payload[field] = 1 if bool(payload[field]) else 0
     if "auto_grant_krw" in payload:
@@ -1290,6 +1303,138 @@ def apply_sell(ticker: str, shares: float, cost_krw_sold: float, cash_delta: flo
         payload["settle_krw"] = round(float(cash_delta), 2)
         payload["remaining_shares"] = 0.0 if remaining <= 0.0000001 else remaining
     return payload
+
+
+def get_trade(trade_id: Any, db_path: str | None = None,
+              account_id: Any = ACCOUNT_US) -> dict | None:
+    """체결 한 건 — 그 계좌의 것이 아니면 None(남의 계좌 체결을 고치지 못하게)."""
+    aid = normalize_account_id(account_id)
+    try:
+        tid = int(trade_id)
+    except (TypeError, ValueError):
+        return None
+    with _connection(db_path) as (conn, backend):
+        row = _row(conn.execute(_sql(
+            f"SELECT * FROM {TABLE_TRADES} WHERE id = ? AND account_id = ?", backend),
+            (tid, aid)))
+    return _normalize_trade(row) if row else None
+
+
+def edit_buy_price(trade_id: Any, new_price: float, buy_fee_rate: float,
+                   db_path: str | None = None,
+                   account_id: Any = ACCOUNT_US) -> dict:
+    """매수 체결 한 건의 **실제 체결 단가를 고친다**(관리자가 연 계정만 — 권한은 호출부).
+
+    한 트랜잭션으로 세 가지를 맞춘다:
+      1. 그 체결의 `price`·`amount_krw`·`fee_krw`를 새 단가 기준으로 다시 계산한다
+         (`settle_krw`는 `amount + fee`로 조회 때 계산되므로 따로 저장하지 않는다).
+      2. `settle_krw` 차액만큼 계좌 `cash_krw`를 되돌린다(단가를 올렸는데 현금이 모자라면
+         `cash_below_zero`로 실패하고 아무것도 바뀌지 않는다).
+      3. 그 종목을 아직 들고 있으면 포지션 원가(`cost_krw`)·평단(`avg_price`)·환율을 그 종목
+         체결 내역 전체에서 다시 계산한다 — 매수 원가 합계에서 이미 판 몫의 원가를 뺀 값이다.
+         평단이 바뀌면 고점 대비 지표(`peak_pnl_pct`)는 비교 기준이 달라지므로 지운다.
+
+    반환: `{trade, cash_krw, position, delta_krw}`. 실패는 `ValueError`
+    (`trade_not_found`·`trade_not_buy`·`price_invalid`·`cash_below_zero`).
+    """
+    aid = normalize_account_id(account_id)
+    try:
+        tid = int(trade_id)
+    except (TypeError, ValueError):
+        raise ValueError("trade_not_found") from None
+    try:
+        price = float(new_price)
+    except (TypeError, ValueError):
+        raise ValueError("price_invalid") from None
+    if price <= 0 or price != price or price > 1e9:  # 0·음수·NaN·터무니없는 값 거절
+        raise ValueError("price_invalid")
+    get_account(aid, db_path)  # 계좌 행이 없으면 먼저 만든다(현금 UPDATE가 0건이 되지 않게)
+    stamp = _now()
+    with _connection(db_path, write=True) as (conn, backend):
+        row = _row(conn.execute(_sql(
+            f"SELECT * FROM {TABLE_TRADES} WHERE id = ? AND account_id = ?", backend),
+            (tid, aid)))
+        if not row:
+            raise ValueError("trade_not_found")
+        if str(row.get("side") or "").strip().upper() != "BUY":
+            raise ValueError("trade_not_buy")
+        sym = str(row.get("ticker") or "").strip().upper()
+        shares = float(row.get("shares") or 0.0)
+        rate = 1.0 if str(row.get("currency") or "").upper() == "KRW" else float(
+            row.get("fx_rate") or 1.0)
+        if shares <= 0:
+            raise ValueError("trade_not_found")
+        old_amount = float(row.get("amount_krw") or 0.0)
+        old_fee = float(row.get("fee_krw") or 0.0)
+        amount = round(shares * price * rate, 2)
+        fee = round(amount * float(buy_fee_rate or 0.0), 2)
+        delta = round((amount + fee) - (old_amount + old_fee), 2)
+        conn.execute(_sql(f"UPDATE {TABLE_TRADES} SET price = ?, amount_krw = ?, fee_krw = ?"
+                          " WHERE id = ? AND account_id = ?", backend),
+                     (price, amount, fee, tid, aid))
+        cash = _apply_cash_delta(conn, backend, -delta, stamp, aid)
+        if cash is None:  # 현금이 모자란다 → 트랜잭션 전체 취소(체결 단가도 그대로)
+            raise ValueError("cash_below_zero")
+        position = _recompute_position_after_edit(conn, backend, aid, sym)
+        row.update({"price": price, "amount_krw": amount, "fee_krw": fee})
+    trade = _normalize_trade(row)
+    logger.info("모의투자 체결가 수정: 계좌 #%s %s %s %s → %s (정산 차액 ₩%.2f)",
+                aid, sym, tid, old_amount, amount, delta)
+    return {"trade": trade, "cash_krw": cash, "position": position, "delta_krw": delta}
+
+
+def _recompute_position_after_edit(conn, backend: str, aid: int, sym: str) -> dict | None:
+    """체결가를 고친 뒤 그 종목 포지션의 원가·평단을 체결 내역에서 다시 계산한다(없으면 None).
+
+    - 원가 = 매수 체결의 `amount_krw + fee_krw` 합계 − 이미 판 몫의 원가
+      (매도 행의 `(amount - fee) - realized_pnl_krw` = 그때 팔린 주식의 원가).
+    - 평단 = 매수 체결의 `수량 × 단가` 가중 평균(매도는 평단을 바꾸지 않는 기존 규칙 그대로).
+    - 환율 = 매수 `amount_krw` 합계 ÷ 매수 `수랑 × 단가` 합계(한국은 1.0).
+    """
+    current = _row(conn.execute(_sql(f"SELECT * FROM {TABLE_POSITIONS} WHERE account_id = ?"
+                                     " AND ticker = ?", backend), (aid, sym)))
+    if not current:
+        return None
+    rows = _rows(conn.execute(_sql(
+        f"SELECT side, shares, price, amount_krw, fee_krw, realized_pnl_krw FROM {TABLE_TRADES}"
+        " WHERE account_id = ? AND ticker = ? AND side IN ('BUY', 'SELL') ORDER BY id",
+        backend), (aid, sym)))
+    cost = 0.0
+    buy_shares = 0.0
+    buy_notional = 0.0
+    buy_krw = 0.0
+    for item in rows:
+        try:
+            side = str(item.get("side") or "").strip().upper()
+            shares = float(item.get("shares") or 0.0)
+            price = float(item.get("price") or 0.0)
+            amount = float(item.get("amount_krw") or 0.0)
+            fee = float(item.get("fee_krw") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if side == "BUY":
+            cost += amount + fee
+            buy_shares += shares
+            buy_notional += shares * price
+            buy_krw += amount
+        else:
+            realized = item.get("realized_pnl_krw")
+            if realized is None:
+                continue
+            cost -= (amount - fee) - float(realized)
+    cost = max(0.0, round(cost, 2))
+    patch = {"cost_krw": cost, "peak_pnl_pct": None}
+    if buy_shares > 0:
+        patch["avg_price"] = round(buy_notional / buy_shares, 6)
+    if buy_notional > 0:
+        patch["fx_rate"] = round(buy_krw / buy_notional, 6)
+    assignments = ", ".join(f"{name} = ?" for name in patch)
+    conn.execute(_sql(f"UPDATE {TABLE_POSITIONS} SET {assignments}"
+                      " WHERE account_id = ? AND ticker = ?", backend),
+                 (*patch.values(), aid, sym))
+    updated = _row(conn.execute(_sql(f"SELECT * FROM {TABLE_POSITIONS} WHERE account_id = ?"
+                                     " AND ticker = ?", backend), (aid, sym)))
+    return _normalize_position(updated) if updated else None
 
 
 def _normalize_trade(row: dict) -> dict:
@@ -1805,7 +1950,7 @@ def _ensure_accounts(conn, backend: str, user_id: int | None = None) -> dict[int
     columns = ("id", "user_id", "market_scope", "initial_cash_krw", "cash_krw", "markets",
                "strategy", "custom_prompt", "auto_mode", "buy_prompt", "sell_prompt",
                "auto_enabled", "last_run_date", "last_run_us_date",
-               "last_run_kr_date", "allow_min_one_share", "auto_grant_enabled",
+               "last_run_kr_date", "allow_min_one_share", "allow_trade_edit", "auto_grant_enabled",
                "auto_grant_krw", "auto_grant_day", "last_auto_grant_ym",
                "created_at", "updated_at")
     if uid == DEFAULT_USER_ID:

@@ -23,6 +23,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import math
 import os
 import threading
 from typing import Any
@@ -43,6 +44,9 @@ MESSAGE_TTL_MINUTES = 30
 HOLD_REASON_MAX = 80
 # 가격 안내 알림 본문 상한(글자) — 여러 주문을 이어 붙여도 한 줄로 읽히게 자른다.
 PRICE_ALERT_BODY_MAX = 140
+# 예약 주문용 여유 가격(±%) — 안내한 가격에 바로 지정가 주문을 걸어 둘 수 있게 상한·하한을 같이 보낸다.
+# 매수는 +1%(예약 상한), 매도는 -1%(예약 하한)다.
+RESERVE_PRICE_PCT = 1.0
 HOLD_DEFAULT_REASON = "매수·매도 조건 미충족으로 현금 보유"
 
 _LOCK = threading.Lock()
@@ -337,12 +341,57 @@ def _price_text(price: Any, currency: str) -> str:
     return f"{int(round(value)):,}원"
 
 
+# 한국 호가 단위 — 가격대별로 1·5·10·50·100·500·1,000원(2023년 이후 KRX 기준).
+_KR_TICKS = ((500_000, 1_000), (200_000, 500), (50_000, 100), (20_000, 50),
+             (5_000, 10), (2_000, 5), (0, 1))
+
+
+def _kr_tick(price: float) -> int:
+    """그 가격대의 호가 단위(원)."""
+    for floor, tick in _KR_TICKS:
+        if price >= floor:
+            return tick
+    return 1
+
+
+def _reserve_price(price: Any, currency: str, side: str) -> float:
+    """예약 주문용 여유 가격 — 매수는 +1%(상한), 매도는 -1%(하한).
+
+    한국은 그 가격대의 **호가 단위**로, 미국은 센트(0.01달러)로 내림해 바로 지정가 주문에
+    넣을 수 있는 숫자로 만든다(예: 72,000원 → 72,720원 → 72,700원 · $211.37 → $213.4837 →
+    $213.48). 내림이라 매수 상한은 원래 가격보다 낮아지지 않고 매도 하한은 올라가지 않는다.
+    """
+    try:
+        value = float(price or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    if value <= 0:
+        return 0.0
+    factor = 1.0 + RESERVE_PRICE_PCT / 100.0 if str(side).upper() == "BUY" \
+        else 1.0 - RESERVE_PRICE_PCT / 100.0
+    target = value * factor
+    if str(currency or "").strip().upper() == "USD":
+        return round(math.floor(round(target, 6) * 100) / 100.0, 2)
+    tick = _kr_tick(target)
+    return float(math.floor(round(target / tick, 6)) * tick)
+
+
 def _price_alert_line(order: dict) -> str:
-    """한 주문 → `"삼성전자를 72,000원에 매수하세요"`."""
+    """한 주문 → `"삼성전자를 72,000원(예약 상한 72,700원)에 매수하세요"`.
+
+    괄호 안은 예약 주문용 여유 가격(±1%)이다 — 그 가격에 지정가 주문을 걸어 두면 체결이
+    조금 밀려도 잡힌다. 가격이 없으면 괄호 없이 예전 문구 그대로다.
+    """
     side = str(order.get("side") or "").strip().upper()
     verb = "매도하세요" if side == "SELL" else "매수하세요"
     name = _object_particle(_display_name(order))
-    return f"{name} {_price_text(order.get('price'), order.get('currency'))}에 {verb}"
+    currency = order.get("currency")
+    price_text = _price_text(order.get("price"), currency)
+    reserve = _reserve_price(order.get("price"), currency, side)
+    if reserve <= 0:
+        return f"{name} {price_text}에 {verb}"
+    label = "예약 하한" if side == "SELL" else "예약 상한"
+    return f"{name} {price_text}({label} {_price_text(reserve, currency)})에 {verb}"
 
 
 def build_price_alert_message(orders: list[dict] | None, market: str | None = None) -> dict:

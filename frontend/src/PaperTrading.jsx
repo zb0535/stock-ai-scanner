@@ -509,6 +509,72 @@ function TradeHistoryModal({ items, firstRun, market, onClose, onHideToday }) {
   );
 }
 
+// ✏️ 실제 체결가 수정 — 관리자가 연 계좌(`allow_trade_edit`)에서 AI가 기록한 매수가와 실제
+//   체결가가 다를 때 그 매수 체결의 단가를 바로잡는다. 저장하면 서버가 수수료·지출·현금·평단을
+//   새 단가로 다시 계산해 계좌 전체를 새로 그린다(매도·배당 체결은 고칠 수 없다).
+function TradePriceDialog({ trade, busy, error, onSubmit, onClose }) {
+  const [price, setPrice] = useState(
+    trade ? String(Math.round(Number(trade.price) * 100) / 100) : ""
+  );
+  const value = parseOrderNumber(price);
+  return (
+    <div className="paper-modal-backdrop" role="presentation" onClick={busy ? undefined : onClose}>
+      <form
+        className="paper-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="실제 체결가 수정"
+        onClick={(event) => event.stopPropagation()}
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (!(value > 0)) return;
+          onSubmit(value);
+        }}
+      >
+        <div className="paper-modal-head">
+          <div>
+            <h3>✏️ 실제 체결가 수정</h3>
+            <p>
+              {trade?.name && trade.name !== trade.ticker ? trade.name : trade?.ticker} ·{" "}
+              {sharesLabel(trade || {})} · {kstDateTime(trade?.traded_at)}
+            </p>
+          </div>
+          <button type="button" className="ghost" onClick={onClose} disabled={busy}>
+            닫기
+          </button>
+        </div>
+        <div className="paper-form">
+          <label>
+            지금 기록된 체결가
+            <em className="sub">
+              {nativePrice(trade?.price, trade?.currency)} · 지출 {won(trade?.settle_krw)}
+            </em>
+          </label>
+          <label>
+            새 체결가 ({trade?.currency === "KRW" ? "원" : "달러"})
+            <input
+              inputMode="decimal"
+              value={price}
+              onChange={(event) => setPrice(event.target.value.replace(/[^0-9.,]/g, ""))}
+              placeholder={trade?.currency === "KRW" ? "72000" : "211.37"}
+              autoFocus
+            />
+            <em>
+              단가를 바꾸면 금액·수수료·정산액과 계좌 현금, 그 종목 평단·원가가 함께 다시 계산됩니다.
+            </em>
+          </label>
+        </div>
+        {error && <div className="error">⚠️ {error}</div>}
+        <div className="paper-form-actions">
+          <button type="submit" className="run-btn" disabled={busy || !(value > 0)}>
+            {busy ? "저장 중..." : "체결가 저장"}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
 // 🏆 지인 수익률 랭킹 — 순위·닉네임·AI 모드 배지·합산/미장/국장 수익률. PIN·토큰은 서버가 보내지 않는다.
 // 행을 누르면 그 친구의 보유 종목 팝업이 열리고, 관리자는 PIN 재설정·계정 삭제 버튼도 본다.
 // 🏆 지인 수익률 랭킹 — 순위·닉네임·AI 모드 배지·합산/미장/국장 수익률.
@@ -786,6 +852,10 @@ export default function PaperTradingView({ session, onUnauthorized }) {
   const tradePopupChecked = useRef("");
   // 🧠 맞춤 AI 전략 — 이 계좌의 AI에게만 전달되는 지침(본인 설정 패널).
   const [customPrompt, setCustomPrompt] = useState("");
+  // ✏️ 실제 체결가 수정 — 관리자가 연 계좌에서 매수 체결의 단가를 바로잡는다.
+  const [editTrade, setEditTrade] = useState(null);
+  const [editBusy, setEditBusy] = useState(false);
+  const [editError, setEditError] = useState("");
 
   const apply = useCallback((body) => {
     setData(body);
@@ -1184,6 +1254,39 @@ export default function PaperTradingView({ session, onUnauthorized }) {
       setOrderError(err.message);
     } finally {
       setOrderBusy(false);
+    }
+  };
+
+  // ✏️ 실제 체결가 수정 — 서버가 수수료·지출·현금·평단을 다시 계산하고 새 계좌를 돌려준다.
+  const submitTradePrice = async (newPrice) => {
+    if (!editTrade || editBusy) return;
+    setEditBusy(true);
+    setEditError("");
+    try {
+      const res = await fetch(`${API_BASE}/api/paper/trade/edit-price`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...authHeaders(session) },
+        body: JSON.stringify({ market, trade_id: editTrade.id, new_price: newPrice }),
+      });
+      const payload = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        onUnauthorized?.();
+        throw new Error("로그인이 만료됐어요. 다시 로그인해 주세요.");
+      }
+      if (!res.ok) throw new Error(apiError(payload, res.status, "체결가를 고치지 못했습니다"));
+      if (payload.status) apply(payload.status);
+      setNotice(
+        `${nativePrice(editTrade.price, editTrade.currency)} → ${nativePrice(
+          newPrice,
+          editTrade.currency
+        )}로 체결가를 고쳤어요. 현금·평단도 함께 맞췄습니다.`
+      );
+      setEditTrade(null);
+      loadRanking();
+    } catch (err) {
+      setEditError(err.message);
+    } finally {
+      setEditBusy(false);
     }
   };
 
@@ -1928,7 +2031,21 @@ export default function PaperTradingView({ session, onUnauthorized }) {
                       )}
                     </td>
                     <td>{sharesLabel(trade)}</td>
-                    <td>{nativePrice(trade.price, trade.currency)}</td>
+                    <td>
+                      {nativePrice(trade.price, trade.currency)}
+                      {account?.allow_trade_edit && trade.side === "BUY" && (
+                        <button
+                          type="button"
+                          className="link-btn"
+                          onClick={() => {
+                            setEditError("");
+                            setEditTrade(trade);
+                          }}
+                        >
+                          수정
+                        </button>
+                      )}
+                    </td>
                     <td>{won(trade.amount_krw)}</td>
                     <td className={trade.fee_krw ? "" : "sub"}>
                       {won(trade.fee_krw)}
@@ -1981,6 +2098,21 @@ export default function PaperTradingView({ session, onUnauthorized }) {
         수수료·증권거래세·환전 스프레드가 붙어 현금과 손익에 그대로 반영됩니다. 과거 수익률이 미래 수익을
         보장하지 않습니다.
       </p>
+
+      {editTrade && (
+        <TradePriceDialog
+          key={editTrade.id}
+          trade={editTrade}
+          busy={editBusy}
+          error={editError}
+          onSubmit={submitTradePrice}
+          onClose={() => {
+            if (editBusy) return;
+            setEditTrade(null);
+            setEditError("");
+          }}
+        />
+      )}
 
       {tradePopup && (
         <TradeHistoryModal

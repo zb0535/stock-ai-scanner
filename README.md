@@ -166,8 +166,21 @@ yfinance 실시간 주가·재무 데이터와 Gemini AI를 결합한 종목 스
         `paper_admin_grants`에 `memo="월 정기 자동 시드"`로 남긴다(지급일이 지난 뒤 첫 확인에서 한 번 보충).
       - API: `POST /api/paper/admin/account-settings` `{user_id, market, allow_min_one_share, auto_grant_enabled,
         auto_grant_krw, auto_grant_day}` (관리자 토큰 필수) — 웹 `Admin.jsx`·안드로이드 `AdminScreen`의 계좌 카드에 토글·금액·지급일이 있다.
-    - **매수·매도 가격 안내 알림(v2.23)**: 체결 알림과 별도로 `📢 매수 가격 안내 · 삼성전자` /
-      `삼성전자를 72,000원에 매수하세요` 형태의 알림을 보낸다(체결된 주문의 체결가 기준). 유저별 설정은
+      - **실제 체결가 수정 `allow_trade_edit`(v2.25)**: 관리자가 연 계좌만 매수 체결의 실제 체결가를 고칠 수 있다.
+        기본은 꺼짐이고 미국·한국 계좌 모두 켤 수 있다(같은 `account-settings` API의 `allow_trade_edit`).
+        `POST /api/paper/trade/edit-price` `{trade_id, new_price, market|account_id}` — 계좌가 열려 있지 않고
+        관리자도 아니면 **403** `trade_edit_forbidden`, 매도·배당 체결은 400 `trade_not_buy`, 없는 체결 404,
+        단가를 올렸을 때 계좌 현금이 모자라면 400 `cash_below_zero`(이때는 아무것도 바뀌지 않는다).
+        저장은 `paper_store.edit_buy_price`가 **한 트랜잭션**으로: ① 그 체결의 `price`·`amount_krw`·`fee_krw`를
+        새 단가로 다시 계산(`settle_krw`는 `amount + fee`로 조회 때 계산) ② 정산액 차액만큼 계좌 `cash_krw` 보정
+        ③ 그 종목을 들고 있으면 포지션 `cost_krw`(매수 원가 합계 − 이미 판 몫의 원가)·`avg_price`(매수 수량 가중 평균)·
+        `fx_rate`를 체결 내역에서 다시 계산하고 `peak_pnl_pct`를 지운다. 웹 모의투자 거래 내역의 체결가 옆
+        `수정`, 안드로이드 `📜 거래 내역`의 매수 행 `✏️`가 이 경로를 쓴다.
+    - **매수·매도 가격 안내 알림(v2.23·v2.25)**: 체결 알림과 별도로 `📢 매수 가격 안내 · 삼성전자` /
+      `삼성전자를 72,000원(예약 상한 72,700원)에 매수하세요` 형태의 알림을 보낸다(체결된 주문의 체결가 기준).
+      괄호 안은 **예약(지정가) 주문용 여유 가격 ±1%**(`RESERVE_PRICE_PCT`)다 — 매수는 +1% 상한, 매도는 -1%
+      하한이고 한국은 그 가격대의 호가 단위(1·5·10·50·100·500·1,000원)로, 미국은 센트로 내림한다
+      (72,000원 → 72,700원 · $211.37 → $213.48). 유저별 설정은
       `paper_settings`의 `paper_push_prefs:{user_id}`(JSON)에 두고 `GET/POST /api/paper/notify/settings`
       `{price_alert}`로 바꾼다(기본 켜짐). `GET /api/paper/fcm/status`에도 `price_alert`가 실려
       안드로이드 알림 설정의 `📢 매수·매도 가격 안내` 토글이 서버 값과 맞춰진다.
