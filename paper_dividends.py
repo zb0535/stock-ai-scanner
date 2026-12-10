@@ -63,7 +63,8 @@ MAX_EVENTS = 24
 _CACHE: dict[str, dict] = {}
 _CACHE_LOCK = threading.Lock()
 _PROCESS_LOCK = threading.Lock()
-STATE: dict = {"last_check": None, "last_paid": None, "last_error": None, "checks": 0}
+STATE: dict = {"last_check": None, "last_paid": None, "last_error": None, "checks": 0,
+                "last_summary": None}
 
 
 # --- 세율·계산 ---------------------------------------------------------------
@@ -191,6 +192,7 @@ def clear_cache() -> None:
 
 
 def cache_status() -> dict:
+    """내부 점검용 — 종목별 캐시 내역까지 보여 준다(**공개 응답에 쓰지 않는다**: 보유 종목이 드러난다)."""
     with _CACHE_LOCK:
         items = {key: {"events": len(value.get("events") or []),
                        "source": value.get("source"),
@@ -198,7 +200,31 @@ def cache_status() -> dict:
                  for key, value in _CACHE.items()}
     return {"tickers": len(items), "items": items, "ttl_sec": DIVIDEND_TTL,
             "fail_ttl_sec": FAIL_TTL, "fetch_timeout_sec": FETCH_TIMEOUT,
-            **{key: STATE.get(key) for key in ("last_check", "last_paid", "last_error")}}
+            **{key: STATE.get(key) for key in ("last_check", "last_paid", "last_error",
+                                              "last_summary")}}
+
+
+def public_status() -> dict:
+    """공개 헬스 응답용 — 종목명 없이 **숫자만**(점검 횟수·입금 건수·합계·마지막 오류 타입).
+
+    `GET /`는 로그인 없이 누구나 볼 수 있으므로 티커 목록·건별 금액을 담지 않는다.
+    """
+    with _CACHE_LOCK:
+        tickers = len(_CACHE)
+    error = STATE.get("last_error") or None
+    summary = STATE.get("last_summary") or None
+    return {
+        "ttl_sec": DIVIDEND_TTL,
+        "fail_ttl_sec": FAIL_TTL,
+        "fetch_timeout_sec": FETCH_TIMEOUT,
+        "process_ttl_sec": PROCESS_TTL,
+        "tickers": tickers,
+        "last_check": STATE.get("last_check"),
+        "last_paid": STATE.get("last_paid"),
+        "last_summary": summary,
+        "last_error": ({"at": (summary or {}).get("at"), "type": error.get("type")}
+                       if isinstance(error, dict) else None),
+    }
 
 
 # --- 지급 대상 판정 -----------------------------------------------------------
@@ -349,10 +375,12 @@ def process_all(db_path: str | None = None, now: datetime | None = None,
         paid: list[dict] = []
         errors: list[dict] = []
         checked = 0
+        position_count = 0
         for by_market in accounts.values():
             for aid in by_market:
                 if not positions.get(aid):
                     continue
+                position_count += len(positions.get(aid) or [])
                 try:
                     result = process_account(aid, positions=positions.get(aid), db_path=db_path,
                                              today=today, fetch_fn=fetch_fn)
@@ -365,6 +393,9 @@ def process_all(db_path: str | None = None, now: datetime | None = None,
                 paid.extend(result.get("paid") or [])
                 checked += int(result.get("checked") or 0)
         STATE["last_error"] = errors[0] if errors else None
+        STATE["last_summary"] = {"at": STATE["last_check"], "accounts": len(accounts),
+                                 "positions": position_count, "due": checked,
+                                 "paid": len(paid), "errors": len(errors)}
         if paid:
             STATE["last_paid"] = {"at": STATE["last_check"], "count": len(paid),
                                   "net_krw": round(sum(float(item.get("net_krw") or 0.0)

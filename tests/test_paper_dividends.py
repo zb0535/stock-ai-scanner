@@ -14,6 +14,7 @@
 실행: python -m pytest tests/test_paper_dividends.py -q
 """
 
+import json
 import os
 import sqlite3
 import sys
@@ -374,6 +375,35 @@ class PostgresPathTest(unittest.TestCase):
         payload = {"account_id": 2, "ticker": "005930.KS", "ex_date": "2026-09-29"}
         conn = self._Conn(None)                          # ON CONFLICT로 아무 행도 안 돌아온다
         self.assertIsNone(paper_store._insert_dividend(conn, "postgres", payload))
+
+
+class PublicStatusTest(unittest.TestCase):
+    """`GET /`는 로그인 없이 누구나 본다 — 배당 상태도 **티커 없이 숫자만** 나가야 한다."""
+
+    def tearDown(self):
+        paper_dividends.clear_cache()
+        paper_dividends.STATE.clear()
+
+    def test_public_status_hides_tickers(self):
+        paper_dividends.clear_cache()
+        paper_dividends.events_for(
+            "AAPL", fetch_fn=lambda ticker: [{"ex_date": "2026-12-01", "amount": 0.27}])
+        paper_dividends.STATE["last_summary"] = {"at": "2026-12-10T19:05:00+09:00",
+                                                 "accounts": 2, "positions": 5, "due": 1,
+                                                 "paid": 0, "errors": 0}
+        paper_dividends.STATE["last_error"] = {"account_id": 7, "type": "OperationalError",
+                                               "message": "boom"}
+        public = paper_dividends.public_status()
+        text = json.dumps(public, ensure_ascii=False)
+        self.assertNotIn("AAPL", text)                      # 보유 종목이 공개되면 안 된다
+        self.assertNotIn("items", public)
+        self.assertEqual(public["tickers"], 1)
+        self.assertEqual(public["last_summary"]["positions"], 5)
+        self.assertEqual(public["last_error"], {"at": public["last_summary"]["at"],
+                                                "type": "OperationalError"})
+        # 내부 점검용(cache_status)에는 종목별 내역이 있다.
+        internal = paper_dividends.cache_status()
+        self.assertIn("AAPL", internal["items"])
 
 
 class SchemaTest(unittest.TestCase):

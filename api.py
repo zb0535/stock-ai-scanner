@@ -598,8 +598,8 @@ def health():
                          "ttl_sec": realtime_quotes.REALTIME_TTL},
             "extended_quotes": extended_quotes.status(),
             "paper_auto": paper_trading.auto_status(),
-            # 💰 보유 종목 배당금 자동 입금 — 이번 주기 점검 시각·입금 합계·종목 캐시 상태.
-            "paper_dividends": paper_dividends.cache_status(),
+            # 💰 보유 종목 배당금 자동 입금 — 공개 응답이므로 티커 없이 숫자만(마지막 점검·입금 합계).
+            "paper_dividends": paper_dividends.public_status(),
             "auction_scheduler": auction.scheduler_status(),
             "broker": _health_broker(),
             "broker_credentials": _health_broker_credentials(),
