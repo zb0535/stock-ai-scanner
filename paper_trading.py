@@ -155,9 +155,15 @@ _STATUS_CACHE: dict[str, dict] = {}       # 키 -> {"ts": float, "snapshot": dic
 _RANK_CACHE: dict[str, dict] = {}         # db 키 -> {"ts": float, "data": dict}
 STATUS_TTL = float(os.environ.get("PAPER_STATUS_TTL", "25"))
 STATUS_STALE_SEC = float(os.environ.get("PAPER_STATUS_STALE", "180"))
+# 캐시가 이만큼 묵으면 옛 값을 내려주지 않고 이번 요청에서 새로 만든다(기본 15분).
+# 3분(STATUS_STALE_SEC)을 넘긴 값도 먼저 주고 백그라운드에서 갱신하지만, 밤새 묵은 값처럼
+# 너무 오래된 것은 그대로 보여주지 않는다. 0 이하면 상한 없음.
+STATUS_MAX_STALE_SEC = float(os.environ.get("PAPER_STATUS_MAX_STALE", "900"))
 RANK_TTL = float(os.environ.get("PAPER_RANK_TTL", "90"))
 STATUS_WARM_DELAY = float(os.environ.get("PAPER_STATUS_WARM_DELAY", "20"))
 STATUS_WARM_INTERVAL = float(os.environ.get("PAPER_STATUS_WARM_INTERVAL", "60"))
+# 주기 예열이 한 번에 돌 유저 수 상한(기본 관리자 포함). 유저가 늘어도 한 주기가 길어지지 않게.
+STATUS_WARM_USERS = max(1, int(os.environ.get("PAPER_STATUS_WARM_USERS", "12")))
 _STATUS_CACHE: dict[str, dict] = {}       # 키 -> {"ts": float, "snapshot": dict}
 _STATUS_LOCK = threading.Lock()
 _STATUS_BUILD_LOCK = threading.Lock()
@@ -2216,23 +2222,40 @@ def _refresh_in_background(key: str, db_path: str | None, price_fn, fx_fn,
     threading.Thread(target=_work, name="paper-status-refresh", daemon=True).start()
 
 
+def _stale_serve_limit() -> float:
+    """옛 스냅샷을 그대로 내려줄 수 있는 최대 나이(초). `STATUS_STALE_SEC`가 0 이하면 재사용하지 않는다.
+
+    `STATUS_STALE_SEC`(기본 3분)을 넘기면 백그라운드 갱신과 함께 옛 값을 먼저 주고,
+    `STATUS_MAX_STALE_SEC`(기본 15분)를 넘긴 값은 기다리더라도 새로 만든다 — 진짜 오래된
+    평가를 화면에 올리지 않기 위해서다.
+    """
+    if STATUS_STALE_SEC <= 0:
+        return -1.0
+    if STATUS_MAX_STALE_SEC <= 0:
+        return STATUS_STALE_SEC
+    return max(STATUS_STALE_SEC, STATUS_MAX_STALE_SEC)
+
+
 def _snapshot(db_path: str | None = None, price_fn=None, fx_fn=None, limit_trades: int = 40,
               limit_equity: int = 180, use_cache: bool = True,
               user_id: int | None = None) -> tuple[dict, bool, float]:
     """`(스냅샷, 캐시 적중 여부, 캐시 나이 초)` — 유저별로 따로 캐시한다.
 
     - `STATUS_TTL`(25초) 안이면 그대로 재사용 — 미국↔한국 탭을 오가도 즉시 응답.
-    - `STATUS_STALE_SEC`(3분) 안이면 옛 값을 먼저 주고 백그라운드에서 새로 채운다.
+    - TTL을 넘겼어도 `STATUS_MAX_STALE_SEC`(15분) 안의 캐시가 있으면 **바로 내려주고**
+      백그라운드에서 새로 채운다 — 사용자 요청이 시세·환율을 기다리지 않는다.
+    - `STATUS_MAX_STALE_SEC`를 넘긴 값은 이번 요청에서 새로 만든다.
     - 동시에 여러 요청이 들어와도 만드는 일은 한 번(`_STATUS_BUILD_LOCK`).
     """
     key = _cache_key(db_path, user_id)
+    stale_limit = _stale_serve_limit()
     if use_cache:
         item = _cached_snapshot(db_path, user_id)
         if item:
             age = max(0.0, time.time() - float(item.get("ts") or 0.0))
             if age < STATUS_TTL:
                 return item["snapshot"], True, age
-            if age < STATUS_STALE_SEC:
+            if age < stale_limit:
                 _refresh_in_background(key, db_path, price_fn, fx_fn, limit_trades, limit_equity,
                                        user_id)
                 return item["snapshot"], True, age
@@ -2276,20 +2299,97 @@ def warm_status_cache(delay: float | None = None) -> None:
     threading.Thread(target=_work, name="paper-status-warm", daemon=True).start()
 
 
-def _warm_once() -> bool:
-    """캐시가 비었거나 TTL이 지났으면 스냅샷을 새로 만들어 둔다. 실패는 삼킨다.
+def _warm_user_ids(db_path: str | None = None) -> list[int]:
+    """예열할 모의투자 유저 — 기본 관리자를 맨 앞에, 그다음 **가입 유저**를
+    최근 로그인 순으로 `STATUS_WARM_USERS`명까지.
+
+    예전엔 1번(관리자)만 데워서 지인 계정(`user_id=8` 등)은 앱을 열 때마다 Neon 조회·
+    시세·환율을 처음부터 기다렸다. 유저 목록은 한 번의 가벼운 조회로 가져온다.
+    """
+    admin = paper_store.DEFAULT_USER_ID
+    try:
+        users = paper_auth.list_users(db_path)
+    except Exception as exc:  # 사용자 조회 실패는 관리자 예열만 하고 넘어간다
+        logger.warning("예열 대상 유저 조회 실패: %s: %s", type(exc).__name__, str(exc)[:160])
+        return [admin]
+    others: list[tuple[str, int]] = []
+    for row in users or []:
+        try:
+            uid = int((row or {}).get("id") or 0)
+        except (TypeError, ValueError):
+            continue
+        if uid <= 0 or uid == admin:
+            continue
+        others.append((str((row or {}).get("last_login_at") or ""), uid))
+    others.sort(reverse=True)          # 최근에 앱을 뜨던 유저를 먼저
+    ordered = [admin] + [uid for _, uid in others]
+    return ordered[:STATUS_WARM_USERS]
+
+
+def _warm_memory_ok() -> bool:
+    """추가 유저까지 예열해도 될 만큼 메모리 여유가 있는지(관리자 예열은 항상 한다).
+
+    기준은 hard 한도 — soft를 넘었다고 지금 뜨는 유저를 안 데우면 원래 문제가 그대로다.
+    """
+    try:
+        rss = memory_guard.rss_mb()
+        hard = memory_guard.hard_limit_mb()
+    except Exception:  # 가드 조회 자체가 실패하면 막지 않는다
+        return True
+    return rss is None or hard is None or rss + 8.0 <= hard
+
+
+def _warm_user_once(db_path: str | None, user_id: int) -> bool:
+    """한 유저의 캐시가 비었거나 `STATUS_TTL`이 지났으면 새 스냅샷을 만들어 둔다."""
+    uid = int(user_id or paper_store.DEFAULT_USER_ID)
+    item = _cached_snapshot(db_path, uid)
+    age = time.time() - float(item.get("ts") or 0.0) if item else None
+    if age is not None and age < STATUS_TTL:
+        return False
+    with _STATUS_BUILD_LOCK:
+        item = _cached_snapshot(db_path, uid)   # 기다리는 사이 다른 요청이 채웠을 수 있다
+        age = time.time() - float(item.get("ts") or 0.0) if item else None
+        if age is not None and age < STATUS_TTL:
+            return False
+        with _STATUS_LOCK:
+            generation = _STATUS_GENERATION
+        if uid == paper_store.DEFAULT_USER_ID:
+            snapshot = _build_snapshot(db_path)   # 예전 호출 모양(5인자) 유지 — 주입·테스트 호환
+        else:
+            snapshot = _build_snapshot(db_path, user_id=uid)
+        with _STATUS_LOCK:  # 만드는 사이 매매·설정이 있었다면 옛 상태를 덮어쓰지 않는다
+            stale = generation != _STATUS_GENERATION
+        if not stale:
+            _store_snapshot(db_path, snapshot, uid)
+        return True
+
+
+def _warm_once(db_path: str | None = None) -> bool:
+    """캐시가 비었거나 TTL이 지난 스냅샷을 유저별로 새로 만들어 둔다. 실패는 삼킨다.
+
+    v2.23: **기본 관리자(1번)만이 아니라 실제로 계좌를 쓰는 유저 전부**를 예열한다 —
+    예전엔 1번만 데워져 지인 계정은 앱을 열 때마다 Neon 조회·시세·환율을 기다렸다.
+    같은 종목 시세·환율은 `realtime_quotes`·`fx` 캐시를 타므로 유저가 늘어도 늘어난 만큼
+    느려지지는 않는다(추가 유저는 메모리 여유가 있을 때만, 최대 `STATUS_WARM_USERS`명).
 
     같은 주기로 지인 랭킹도 미리 계산해 둔다 — 사용자가 랭킹 카드를 열 때 시세·DB를
     기다리지 않고 `PAPER_RANK_TTL`(90초) 안의 결과를 바로 받는다.
     """
     try:
         rebuilt = False
-        with _STATUS_BUILD_LOCK:
-            item = _cached_snapshot(None)
-            age = time.time() - float(item.get("ts") or 0.0) if item else None
-            if age is None or age >= STATUS_TTL:
-                _store_snapshot(None, _build_snapshot())
-                rebuilt = True
+        memory_ok: bool | None = None
+        for uid in _warm_user_ids(db_path):
+            if uid != paper_store.DEFAULT_USER_ID:
+                if memory_ok is None:
+                    memory_ok = _warm_memory_ok()   # 유저 목록을 도는 동안 한 번만 확인
+                if not memory_ok:
+                    break
+            try:
+                if _warm_user_once(db_path, uid):
+                    rebuilt = True
+            except Exception as exc:  # 한 유저 실패가 다른 유저·랭킹을 막지 않는다
+                logger.warning("모의투자 상태 예열 실패(user %s): %s: %s",
+                               uid, type(exc).__name__, str(exc)[:160])
         rank = _RANK_CACHE.get("default")
         rank_age = time.time() - float(rank.get("ts") or 0.0) if rank else None
         if rank_age is None or rank_age >= RANK_TTL:
@@ -2351,8 +2451,7 @@ def status(db_path: str | None = None, price_fn=None, fx_fn=None,
     scope = account_scope(market)
     user = _user or paper_auth.get_user(uid, db_path) or {
         "id": uid, "nickname": "", "is_admin": uid == paper_store.DEFAULT_USER_ID}
-    account_id = (int(_account_id) if _account_id is not None
-                  else paper_store.account_id_for(uid, scope, db_path))
+    account_id = int(_account_id) if _account_id is not None else None
     if refresh:
         # 🔄 현재가 새로고침 — 실시간 시세 캐시(12초)까지 비우고 이번 요청에서 새로 받는다.
         try:
@@ -2374,6 +2473,13 @@ def status(db_path: str | None = None, price_fn=None, fx_fn=None,
     rows = snapshot["rows"]
     views = snapshot["views"]
     today = snapshot["today"]
+    if account_id is None:
+        # 계좌 id는 이미 받은 스냅샷에서 찾는다 — 요청마다 `account_id_for`(계좌 보장 쓰기)를
+        # 한 번 더 부르면 원격 DB에서 왕복이 하나 늘어난다(스냅샷이 계좌를 보장한다).
+        account_id = next((aid for aid, acc in accounts.items()
+                           if acc.get("market_scope") == scope), None)
+        if account_id is None:   # 스냅샷에 그 시장이 없으면 예전 경로로
+            account_id = paper_store.account_id_for(uid, scope, db_path)
     account = accounts[account_id]
     summary = _summary(account, account["cash_krw"], views[account_id]["stock_value_krw"])
     schedule = [

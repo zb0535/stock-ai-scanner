@@ -1965,7 +1965,10 @@ def paper_status(request: Request, trades: int = 40, history: int = 180, market:
                                     use_cache=False if fresh else None, user_id=target,
                                     include_broker=bool(user.get("is_admin")),
                                     include_custom_prompt=bool(is_self or user.get("is_admin")),
-                                    refresh=bool(refresh))
+                                    refresh=bool(refresh),
+                                    # 본인 조회는 토큰에서 꺼낸 유저를 그대로 넘긴다 — 요청마다
+                                    # DB에서 유저를 다시 읽지 않게(status가 한 왕복 준다).
+                                    _user=user if is_self else None)
     except ValueError as exc:
         raise _paper_value_error(exc) from exc
     except Exception as exc:

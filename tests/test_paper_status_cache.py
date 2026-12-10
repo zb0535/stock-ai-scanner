@@ -231,6 +231,55 @@ class CacheTests(StatusCase):
             paper_trading.status(db_path=self.db_path, use_cache=True)
         self.assertEqual(len(self.builds), 2)
 
+    def test_snapshot_past_ttl_but_within_window_is_served_at_once(self):
+        """TTL을 넘긴 값도 곧바로 주고 백그라운드에서 새로 만든다 — 응답이 시세를 기다리지 않는다."""
+        paper_trading.status(db_path=self.db_path, use_cache=True)
+        paper_trading._STATUS_CACHE[paper_trading._cache_key(self.db_path)]["ts"] = time.time() - 5
+        with patch.object(paper_trading, "STATUS_TTL", 1.0), \
+             patch.object(paper_trading, "STATUS_MAX_STALE_SEC", 900.0):
+            started = time.perf_counter()
+            body = paper_trading.status(db_path=self.db_path, use_cache=True)
+            elapsed = time.perf_counter() - started
+        self.assertTrue(body["cache"]["hit"])
+        self.assertGreaterEqual(body["cache"]["age_sec"], 4.0)
+        self.assertLess(elapsed, 0.04)
+        deadline = time.time() + 2.0
+        while time.time() < deadline and len(self.builds) < 2:
+            time.sleep(0.02)
+        self.assertEqual(len(self.builds), 2, "백그라운드에서 한 번 새로 만든다")
+
+    def test_snapshot_past_stale_sec_is_still_served_from_cache(self):
+        """예전엔 STATUS_STALE_SEC(3분)을 넘기면 요청이 멈추고 다시 계산했다 — 이제는 바로 준다."""
+        paper_trading.status(db_path=self.db_path, use_cache=True)
+        paper_trading._STATUS_CACHE[paper_trading._cache_key(self.db_path)]["ts"] = time.time() - 300
+        with patch.object(paper_trading, "STATUS_STALE_SEC", 30.0), \
+             patch.object(paper_trading, "STATUS_MAX_STALE_SEC", 900.0):
+            started = time.perf_counter()
+            body = paper_trading.status(db_path=self.db_path, use_cache=True)
+            elapsed = time.perf_counter() - started
+        self.assertTrue(body["cache"]["hit"])
+        self.assertLess(elapsed, 0.04, "옛 스냅샷을 먼저 준다")
+
+    def test_snapshot_older_than_max_stale_rebuilds_in_request(self):
+        """너무 오래된 값(기본 상한 15분)은 그대로 보여주지 않고 이번 요청에서 새로 만든다."""
+        paper_trading.status(db_path=self.db_path, use_cache=True)
+        paper_trading._STATUS_CACHE[paper_trading._cache_key(self.db_path)]["ts"] = time.time() - 1000
+        with patch.object(paper_trading, "STATUS_STALE_SEC", 180.0), \
+             patch.object(paper_trading, "STATUS_MAX_STALE_SEC", 900.0):
+            body = paper_trading.status(db_path=self.db_path, use_cache=True)
+        self.assertFalse(body["cache"]["hit"])
+        self.assertEqual(len(self.builds), 2)
+
+    def test_negative_stale_switch_disables_stale_serving(self):
+        """STATUS_STALE_SEC=0 이하는 옛 값 재사용을 끈다(진단·테스트 스위치)."""
+        paper_trading.status(db_path=self.db_path, use_cache=True)
+        paper_trading._STATUS_CACHE[paper_trading._cache_key(self.db_path)]["ts"] = time.time() - 5
+        with patch.object(paper_trading, "STATUS_TTL", 1.0), \
+             patch.object(paper_trading, "STATUS_STALE_SEC", 0.0):
+            body = paper_trading.status(db_path=self.db_path, use_cache=True)
+        self.assertFalse(body["cache"]["hit"])
+        self.assertEqual(len(self.builds), 2)
+
     def test_stale_snapshot_is_served_while_refreshing_in_background(self):
         paper_trading.status(db_path=self.db_path, use_cache=True)
         done = threading.Event()
@@ -548,6 +597,64 @@ class PrewarmTests(StatusCase):
             paper_trading.status(use_cache=True)
             paper_trading._warm_once()
         self.assertEqual(len(builds), 1, "방금 만든 스냅샷은 다시 만들지 않는다")
+
+    def test_warm_once_preheats_every_user_with_accounts(self):
+        """기본 관리자(1번)만이 아니라 계좌를 쓰는 유저 전부를 미리 데운다."""
+        paper_auth.ensure_admin(self.db_path)
+        other = paper_auth.create_user("지인", "1234", self.db_path)
+        self.assertNotEqual(other["id"], paper_store.DEFAULT_USER_ID)
+        seen = []
+        original = paper_trading._build_snapshot
+
+        def counting(db_path=None, price_fn=None, fx_fn=None, limit_trades=40,
+                     limit_equity=180, user_id=None):
+            seen.append(int(user_id or paper_store.DEFAULT_USER_ID))
+            return original(db_path, price_fn, fx_fn, limit_trades, limit_equity, user_id=user_id)
+
+        with patch.object(paper_trading, "_build_snapshot", counting):
+            self.assertTrue(paper_trading._warm_once(self.db_path))
+        self.assertIn(other["id"], seen, "지인 계정도 예열 대상이다")
+        self.assertIsNotNone(paper_trading._cached_snapshot(self.db_path, other["id"]))
+        body = paper_trading.status(db_path=self.db_path, user_id=other["id"], use_cache=True)
+        self.assertTrue(body["cache"]["hit"], "앱을 열면 지인 계정도 예열된 스냅샷을 바로 받는다")
+        self.assertEqual(body["user"]["id"], other["id"])
+
+    def test_warm_once_keeps_admin_when_a_user_build_fails(self):
+        paper_auth.ensure_admin(self.db_path)
+        other = paper_auth.create_user("망가진계정", "1234", self.db_path)
+        original = paper_trading._build_snapshot
+
+        def sometimes_broken(db_path=None, price_fn=None, fx_fn=None, limit_trades=40,
+                             limit_equity=180, user_id=None):
+            if int(user_id or paper_store.DEFAULT_USER_ID) == other["id"]:
+                raise RuntimeError("user build down")
+            return original(db_path, price_fn, fx_fn, limit_trades, limit_equity,
+                            user_id=user_id)
+
+        with patch.object(paper_trading, "_build_snapshot", sometimes_broken):
+            self.assertTrue(paper_trading._warm_once(self.db_path), "관리자 예열은 성공한다")
+        self.assertIsNotNone(paper_trading._cached_snapshot(self.db_path))
+        self.assertIsNone(paper_trading._cached_snapshot(self.db_path, other["id"]))
+
+    def test_warm_once_skips_other_users_when_memory_is_tight(self):
+        paper_auth.ensure_admin(self.db_path)
+        other = paper_auth.create_user("지인", "1234", self.db_path)
+        with patch.object(paper_trading, "_warm_memory_ok", lambda: False):
+            self.assertTrue(paper_trading._warm_once(self.db_path))
+        self.assertIsNotNone(paper_trading._cached_snapshot(self.db_path), "관리자는 항상 예열")
+        self.assertIsNone(paper_trading._cached_snapshot(self.db_path, other["id"]),
+                          "메모리가 빡빡하면 추가 유저는 건너뛴다")
+
+    def test_warm_user_ids_puts_admin_first_and_respects_cap(self):
+        paper_auth.ensure_admin(self.db_path)
+        paper_auth.create_user("첫째", "1234", self.db_path)
+        second = paper_auth.create_user("둘쩌", "1234", self.db_path)
+        paper_auth.authenticate("둘쩌", "1234", self.db_path)   # 마지막 로그인 유저
+        with patch.object(paper_trading, "STATUS_WARM_USERS", 2):
+            ids = paper_trading._warm_user_ids(self.db_path)
+        self.assertEqual(ids[0], paper_store.DEFAULT_USER_ID)
+        self.assertEqual(len(ids), 2, "상한을 넘지 않는다")
+        self.assertIn(second["id"], ids, "최근에 뜨던 유저를 먼저 예열한다")
 
 
 if __name__ == "__main__":
