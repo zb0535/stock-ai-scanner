@@ -178,6 +178,16 @@ yfinance 실시간 주가·재무 데이터와 Gemini AI를 결합한 종목 스
       계좌 사이마다 `memory_guard.headroom`(32MB)을 확인해 Render 512MB에서 메모리 피크가 겹치지 않게
       하며, 부족하면 남은 계좌는 다음 5분 주기로 미룬다. FCM 기기 토큰은 유저별로 분리되어
       자기 체결 알림만 받는다.
+    - **💰 보유 종목 세후 배당금 자동 입금(v2.24)**: `paper_dividends.py`가 보유 종목의 배당 이력
+      (배당락일·주당 배당금, `yfinance`)을 읽어 **배당락일 전부터 들고 있던 종목**(포지션 `opened_at` ≤ 배당락일)에
+      세후 배당금을 현금에 넣는다. 세율은 국내 **15.4%**(소득세 14 + 지방소득세 1.4) · 미국 **15%**(조세조약)이고
+      미국 종목은 현재 환율로 원화 환산한다. 자동 루프(5분)가 **1시간에 한 번** 계좌를 점검하고 종목별 배당 이력은
+      **6시간 캐시**(실패는 30분만 기억, 조회는 15초 타임아웃 워커 스레드)라 매매 루프·계좌 조회를 붙잡지 않는다.
+      `paper_dividends` 표의 `(account_id, ticker, ex_date)` 유니크 제약이 **같은 배당의 중복 입금을 원천 차단**하고,
+      체결 내역에는 `side="DIVIDEND"` 한 줄이 남는다(`amount_krw`=세전, `fee_krw`=원천징수 → `settle_krw`=세후 실입금).
+      기준 시드(`initial_cash_krw`)는 그대로라 배당금만큼 수익률이 올라가고, 상태 응답의 `account.dividend_krw`·
+      비교 행의 `dividend_krw`에 누적액이 실린다. 헬스 응답(`GET /`)의 `paper_dividends`가 마지막 점검·입금 합계·
+      종목 캐시를 보여 준다. 웹은 체결 표·새 매매 팝업에 `배당` 배지와 `세후 입금`, 안드로이드는 `배당` 배지(v2.24).
     - **실제 계좌(브로커) 카드·API는 관리자 전용**: `/api/broker/*`는 **토큰 없으면 401**, 지인
       (비관리자) 토큰에는 **403**, 관리자 토큰만 200이다. 비관리자 `status`의 `broker`는 `null`이라
       화면에서 카드가 사라진다.
@@ -452,6 +462,8 @@ yfinance 실시간 주가·재무 데이터와 Gemini AI를 결합한 종목 스
 | `PAPER_STATUS_PREWARM` / `PAPER_STATUS_WARM_DELAY` / `PAPER_STATUS_WARM_INTERVAL` | 기동 후 상태 스냅샷 예열(기본 켜짐) · 예열 시작까지 지연(초, 기본 20) · 다시 채우는 주기(초, 기본 60) |
 | `PAPER_STATUS_WARM_USERS` | 한 주기에 예열할 유저 수 상한(기본 12, 관리자 포함 — 최근 로그인 순) |
 | `PAPER_USDKRW` | 환율 조회가 모두 실패할 때 쓰는 고정 USD/KRW(기본 1350) |
+| `PAPER_DIVIDEND_TTL` / `PAPER_DIVIDEND_FAIL_TTL` | 종목별 배당 이력 캐시(초, 기본 21600=6시간) · 조회 실패를 기억하는 시간(기본 1800=30분) |
+| `PAPER_DIVIDEND_PROCESS_TTL` / `PAPER_DIVIDEND_TIMEOUT` | 보유 종목 배당 점검 주기(초, 기본 3600=1시간 — 자동 루프는 5분마다 불러도 이 간격에 한 번만 돈다) · 배당 이력 조회 한 건의 시간 상한(초, 기본 15) |
 | `BROKER_MODE` | 주문을 내보낼 브로커(기본 `paper`). `kis`·`toss`·`mirae`는 자리만 있고 키가 없으면 `broker_not_configured` |
 | `REAL_TRADING_ENABLED` | **실주문 킬 스위치**(기본 꺼짐). `1`이 아니면 실계좌 주문은 전부 차단 |
 | `REAL_DRY_RUN` | 실주문 드라이런(기본 켜짐). 켜져 있으면 주문을 보내지 않고 결과만 돌려줌 |

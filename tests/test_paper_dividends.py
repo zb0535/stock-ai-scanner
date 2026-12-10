@@ -333,6 +333,49 @@ class ResetTest(DividendCase):
         self.assertEqual(result["deleted"]["dividends"], 1)
 
 
+class PostgresPathTest(unittest.TestCase):
+    """PostgreSQL 분기 — `INSERT … ON CONFLICT DO NOTHING RETURNING id`와 SQL 치환을 확인한다.
+
+    실서버(Neon)는 이 분기를 쓰므로, 로컬 SQLite 테스트만으로는 중복 방지 SQL이 검증되지 않는다.
+    연결을 흉내 내는 가짜 커서로 문장과 반환 처리를 확인한다.
+    """
+
+    class _Cursor:
+        def __init__(self, row):
+            self.row = row
+            self.sql = None
+            self.params = None
+            self.rowcount = 0 if row is None else 1
+
+        def fetchone(self):
+            return self.row
+
+    class _Conn:
+        def __init__(self, row):
+            self.cursor = PostgresPathTest._Cursor(row)
+
+        def execute(self, sql, params=None):
+            self.cursor.sql = sql
+            self.cursor.params = params
+            return self.cursor
+
+    def test_insert_uses_on_conflict_and_returns_row(self):
+        payload = {"account_id": 2, "ticker": "005930.KS", "ex_date": "2026-09-29"}
+        conn = self._Conn({"id": 41})
+        stored = paper_store._insert_dividend(conn, "postgres", payload)
+        self.assertIsNotNone(stored)
+        self.assertEqual(stored["id"], 41)
+        self.assertIn("ON CONFLICT (account_id, ticker, ex_date) DO NOTHING", conn.cursor.sql)
+        self.assertIn("RETURNING id", conn.cursor.sql)
+        self.assertNotIn("?", conn.cursor.sql)          # PostgreSQL은 %s 자리표시자
+        self.assertIn("%s", conn.cursor.sql)
+
+    def test_conflict_returns_none(self):
+        payload = {"account_id": 2, "ticker": "005930.KS", "ex_date": "2026-09-29"}
+        conn = self._Conn(None)                          # ON CONFLICT로 아무 행도 안 돌아온다
+        self.assertIsNone(paper_store._insert_dividend(conn, "postgres", payload))
+
+
 class SchemaTest(unittest.TestCase):
     def test_sqlite_table_and_unique_index_exist(self):
         with tempfile.TemporaryDirectory() as tmp:
