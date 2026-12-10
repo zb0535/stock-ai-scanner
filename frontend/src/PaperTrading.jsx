@@ -461,12 +461,16 @@ function TradeHistoryModal({ items, firstRun, market, onClose, onHideToday }) {
         </div>
         <div className="trades-modal-list">
           {items.map((trade) => {
-            const sell = String(trade.side).toUpperCase() === "SELL";
+            const side = String(trade.side || "").toUpperCase();
+            const sell = side === "SELL";
+            const dividend = side === "DIVIDEND";
             const returnPct = sell ? tradeReturnPct(trade) : null;
             return (
-              <div className={`trades-modal-row ${sell ? "sell" : "buy"}`} key={trade.id}>
+              <div className={`trades-modal-row ${dividend ? "dividend" : sell ? "sell" : "buy"}`} key={trade.id}>
                 <div className="trades-modal-line">
-                  <span className={`side ${sell ? "sell" : "buy"}`}>{sell ? "매도" : "매수"}</span>
+                  <span className={`side ${dividend ? "dividend" : sell ? "sell" : "buy"}`}>
+                    {dividend ? "배당" : sell ? "매도" : "매수"}
+                  </span>
                   <b>{trade.name && trade.name !== trade.ticker ? trade.name : trade.ticker}</b>
                   {trade.name && trade.name !== trade.ticker && (
                     <span className={`mini-tag ${trade.market === "KR" ? "kr" : ""}`}>{trade.ticker}</span>
@@ -485,7 +489,7 @@ function TradeHistoryModal({ items, firstRun, market, onClose, onHideToday }) {
                       </span>
                     )
                   ) : (
-                    <span className="sub">지출 {won(trade.settle_krw)}</span>
+                    <span className="sub">{dividend ? "세후 입금" : "지출"} {won(trade.settle_krw)}</span>
                   )}
                 </div>
                 {trade.reason && <p className="trades-modal-reason">{trade.reason}</p>}
@@ -1327,6 +1331,9 @@ export default function PaperTradingView({ session, onUnauthorized }) {
             <em className={retClass(account?.total_pnl_krw)}>
               평가손익 {won(account?.total_pnl_krw)}
             </em>
+            {(account?.dividend_krw || 0) > 0 && (
+              <em className="sub">💰 세후 배당금 {won(account.dividend_krw)}</em>
+            )}
           </div>
           <div className="metric">
             <span>시드머니(투자 원금)</span>
@@ -1910,7 +1917,9 @@ export default function PaperTradingView({ session, onUnauthorized }) {
                   <tr key={trade.id}>
                     <td>{kstDateTime(trade.traded_at)}</td>
                     <td>
-                      <span className={`side ${trade.side === "BUY" ? "buy" : "sell"}`}>{trade.side}</span>
+                      <span className={`side ${trade.side === "BUY" ? "buy" : trade.side === "DIVIDEND" ? "dividend" : "sell"}`}>
+                        {trade.side === "DIVIDEND" ? "배당" : trade.side}
+                      </span>
                     </td>
                     <td>
                       <b>{trade.ticker}</b>
@@ -1923,7 +1932,10 @@ export default function PaperTradingView({ session, onUnauthorized }) {
                     <td>{won(trade.amount_krw)}</td>
                     <td className={trade.fee_krw ? "" : "sub"}>
                       {won(trade.fee_krw)}
-                      <em className="sub">{trade.side === "BUY" ? "지출" : "입금"} {won(trade.settle_krw)}</em>
+                      <em className="sub">
+                        {trade.side === "BUY" ? "지출" : trade.side === "DIVIDEND" ? "세후 입금" : "입금"}{" "}
+                        {won(trade.settle_krw)}
+                      </em>
                     </td>
                     <td>
                       {trade.realized_pnl_krw === null || trade.realized_pnl_krw === undefined ? (

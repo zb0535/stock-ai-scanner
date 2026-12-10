@@ -48,6 +48,7 @@ TABLE_ASK_USAGE = "ask_daily_usage"   # 주식 질문 일일 사용량(일반 �
 TABLE_USERS = "paper_users"          # 닉네임 + PIN 사용자(paper_auth가 만든다)
 TABLE_SETTINGS = "paper_settings"    # 서버 비밀값·알림 설정 보관(토큰 서명 키 등)
 TABLE_GRANTS = "paper_admin_grants"  # 관리자가 지급한 시드 보너스 기록(누가·언제·얼마·메모)
+TABLE_DIVIDENDS = "paper_dividends"  # 보유 종목 배당금 입금 기록 — (계좌, 종목, 배당락일)이 중복 방지 키
 # 관리자가 계정을 지운 뒤, 새 유저 id가 지운 id를 다시 쓰지 않도록 남기는 표시.
 DELETED_USER_SETTING = "paper_deleted_user_id"
 
@@ -216,6 +217,26 @@ CREATE TABLE IF NOT EXISTS {TABLE_GRANTS} (
     admin_id         INTEGER,
     created_at       TEXT
 );
+
+CREATE TABLE IF NOT EXISTS {TABLE_DIVIDENDS} (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id       INTEGER NOT NULL DEFAULT 1,
+    ticker           TEXT    NOT NULL,
+    market           TEXT    NOT NULL DEFAULT 'US',
+    name             TEXT    NOT NULL DEFAULT '',
+    ex_date          TEXT    NOT NULL,
+    currency         TEXT    NOT NULL DEFAULT 'USD',
+    shares           REAL    NOT NULL,
+    gross_per_share  REAL    NOT NULL,
+    gross_krw        REAL    NOT NULL,
+    tax_pct          REAL    NOT NULL DEFAULT 0,
+    tax_krw          REAL    NOT NULL DEFAULT 0,
+    net_krw          REAL    NOT NULL,
+    fx_rate          REAL    NOT NULL DEFAULT 1,
+    trade_id         INTEGER,
+    paid_at          TEXT,
+    UNIQUE(account_id, ticker, ex_date)
+);
 """
 
 # PostgreSQL: AUTOINCREMENT 대신 SERIAL, REAL 대신 DOUBLE PRECISION.
@@ -322,6 +343,26 @@ CREATE TABLE IF NOT EXISTS {TABLE_GRANTS} (
     memo             TEXT    NOT NULL DEFAULT '',
     admin_id         INTEGER,
     created_at       TEXT
+);
+
+CREATE TABLE IF NOT EXISTS {TABLE_DIVIDENDS} (
+    id               SERIAL PRIMARY KEY,
+    account_id       INTEGER NOT NULL DEFAULT 1,
+    ticker           TEXT    NOT NULL,
+    market           TEXT    NOT NULL DEFAULT 'US',
+    name             TEXT    NOT NULL DEFAULT '',
+    ex_date          TEXT    NOT NULL,
+    currency         TEXT    NOT NULL DEFAULT 'USD',
+    shares           DOUBLE PRECISION NOT NULL,
+    gross_per_share  DOUBLE PRECISION NOT NULL,
+    gross_krw        DOUBLE PRECISION NOT NULL,
+    tax_pct          DOUBLE PRECISION NOT NULL DEFAULT 0,
+    tax_krw          DOUBLE PRECISION NOT NULL DEFAULT 0,
+    net_krw          DOUBLE PRECISION NOT NULL,
+    fx_rate          DOUBLE PRECISION NOT NULL DEFAULT 1,
+    trade_id         INTEGER,
+    paid_at          TEXT,
+    UNIQUE(account_id, ticker, ex_date)
 );
 """
 
@@ -1252,7 +1293,12 @@ def apply_sell(ticker: str, shares: float, cost_krw_sold: float, cash_delta: flo
 
 
 def _normalize_trade(row: dict) -> dict:
-    """체결 한 행 — 수량·금액을 float로, 정산 금액(`settle_krw`)을 계산해 붙인다."""
+    """체결 한 행 — 수량·금액을 float로, 정산 금액(`settle_krw`)을 계산해 붙인다.
+
+    `settle_krw`는 **현금이 실제로 움직인 금액**이다. 매수는 `금액 + 수수료`(지출), 매도는
+    `금액 - 수수료`(입금), 배당(`side="DIVIDEND"`)은 `금액(세전) - 원천징수`(입금)다 —
+    부호 규칙 하나로 세 경우가 모두 맞는다.
+    """
     out = dict(row)
     out["shares"] = float(out.get("shares") or 0.0)
     out["price"] = float(out.get("price") or 0.0)
@@ -1265,6 +1311,186 @@ def _normalize_trade(row: dict) -> dict:
     if out.get("realized_pnl_krw") is not None:
         out["realized_pnl_krw"] = float(out["realized_pnl_krw"])
     return out
+
+
+# --- 배당금 입금 ---------------------------------------------------------------
+
+
+def _insert_dividend(conn, backend: str, payload: dict) -> dict | None:
+    """배당 기록 한 행을 **중복이면 넣지 않고** 시도한다. 넣었으면 그 행, 중복이면 None.
+
+    `(account_id, ticker, ex_date)` 유니크 제약이 중복 입금을 원천 차단한다 — 같은 배당을
+    두 번 계산해도 두 번째 INSERT가 0건이 되어 현금이 두 번 들어가지 않는다.
+    """
+    columns = ", ".join(payload)
+    marks = ", ".join("?" for _ in payload)
+    values = tuple(payload.values())
+    if backend == "postgres":
+        cur = conn.execute(
+            _sql(f"INSERT INTO {TABLE_DIVIDENDS} ({columns}) VALUES ({marks})"
+                 " ON CONFLICT (account_id, ticker, ex_date) DO NOTHING RETURNING id", backend),
+            values)
+        row = _row(cur)
+        if not row:
+            return None
+        payload["id"] = row.get("id")
+        return payload
+    cur = conn.execute(
+        f"INSERT OR IGNORE INTO {TABLE_DIVIDENDS} ({columns}) VALUES ({marks})", values)
+    if int(getattr(cur, "rowcount", 0) or 0) == 0:
+        return None
+    payload["id"] = getattr(cur, "lastrowid", None)
+    return payload
+
+
+def apply_dividend(ticker: str, market: str, name: str, currency: str, shares: float,
+                   gross_per_share: float, ex_date: str, tax_pct: float, fx_rate: float,
+                   reason: str, db_path: str | None = None,
+                   account_id: Any = ACCOUNT_US) -> dict:
+    """배당금을 **한 트랜잭션으로** 입금한다(중복 방지 + 현금 + 체결 기록).
+
+    - `gross_per_share`는 배당락일의 **주당 세전 배당금**(종목 통화), `tax_pct`는 원천징수율(%)
+      (국내 15.4 · 미국 15.0). 미국 종목은 `fx_rate`로 원화 환산한다.
+    - 세전 원화(`gross_krw`) - 원천징수(`tax_krw`) = `net_krw`가 `cash_krw`에 더해진다.
+      `initial_cash_krw`(기준 시드)는 건드리지 않으므로 배당금은 수익률에 그대로 플러스다.
+    - `paper_trades`에는 `side="DIVIDEND"` 체결로 남는다 — `amount_krw`=세전,
+      `fee_krw`=원천징수라서 `settle_krw`가 **세후 실입금액**과 같다.
+    - 이미 입금한 `(계좌, 종목, 배당락일)`이면 `status="duplicate"`로 아무것도 하지 않는다.
+
+    반환: `status`(`paid`/`duplicate`/`invalid`)·`net_krw`·`gross_krw`·`tax_krw`·`cash_krw`·`trade`
+    """
+    aid = normalize_account_id(account_id)
+    sym = str(ticker or "").strip().upper()
+    day = str(ex_date or "").strip()[:10]
+    shares = float(shares or 0.0)
+    per_share = float(gross_per_share or 0.0)
+    rate = 1.0 if str(currency or "").upper() == "KRW" else float(fx_rate or 1.0)
+    if not sym or not day or shares <= 0 or per_share <= 0 or rate <= 0:
+        return {"status": "invalid", "ticker": sym, "ex_date": day}
+    tax = max(0.0, min(100.0, float(tax_pct or 0.0)))
+    gross_krw = round(shares * per_share * rate, 2)
+    tax_krw = round(gross_krw * tax / 100.0, 2)
+    net_krw = round(gross_krw - tax_krw, 2)
+    if net_krw <= 0:
+        return {"status": "invalid", "ticker": sym, "ex_date": day, "net_krw": net_krw}
+    get_account(aid, db_path)  # 계좌 행이 없으면 먼저 만든다(현금 UPDATE가 0건이 되지 않게)
+    stamp = _now()
+    payload = {
+        "account_id": aid,
+        "ticker": sym,
+        "market": str(market or "").upper() or account_market(aid),
+        "name": str(name or ""),
+        "ex_date": day,
+        "currency": str(currency or "").upper() or "USD",
+        "shares": shares,
+        "gross_per_share": per_share,
+        "gross_krw": gross_krw,
+        "tax_pct": tax,
+        "tax_krw": tax_krw,
+        "net_krw": net_krw,
+        "fx_rate": rate,
+        "trade_id": None,
+        "paid_at": stamp,
+    }
+    with _connection(db_path, write=True) as (conn, backend):
+        stored = _insert_dividend(conn, backend, payload)
+        if stored is None:  # 이미 이 배당은 입금됐다
+            return {"status": "duplicate", "ticker": sym, "ex_date": day,
+                    "account_id": aid}
+        cash = _apply_cash_delta(conn, backend, net_krw, stamp, aid)
+        if cash is None:
+            raise ValueError("cash_update_failed")
+        trade = _trade_payload({
+            "trade_date": kst_today_str(),
+            "traded_at": stamp,
+            "ticker": sym,
+            "market": payload["market"],
+            "name": payload["name"],
+            "side": "DIVIDEND",
+            "shares": shares,
+            "price": per_share,
+            "currency": payload["currency"],
+            "fx_rate": rate,
+            "amount_krw": gross_krw,
+            "fee_krw": tax_krw,
+            "realized_pnl_krw": None,
+            "reason": (reason or "")[:400],
+            "ai_source": "dividend",
+        }, aid)
+        trade_id = _insert_trade(conn, backend, trade)
+        trade["id"] = trade_id
+        conn.execute(
+            _sql(f"UPDATE {TABLE_DIVIDENDS} SET trade_id = ? WHERE account_id = ?"
+                 " AND ticker = ? AND ex_date = ?", backend),
+            (trade_id, aid, sym, day))
+    logger.info("모의투자 배당금 입금: %s %s %s주 × %s → 세전 ₩%.0f · 원천징수 %.1f%% ₩%.0f"
+                " → 세후 ₩%.0f (계좌 #%s)", aid, sym, shares, per_share, gross_krw, tax,
+                tax_krw, net_krw, aid)
+    trade["settle_krw"] = net_krw
+    return {
+        "status": "paid",
+        "account_id": aid,
+        "ticker": sym,
+        "name": payload["name"],
+        "market": payload["market"],
+        "ex_date": day,
+        "shares": shares,
+        "gross_per_share": per_share,
+        "gross_krw": gross_krw,
+        "tax_pct": tax,
+        "tax_krw": tax_krw,
+        "net_krw": net_krw,
+        "fx_rate": rate,
+        "cash_krw": cash,
+        "trade": trade,
+        "paid_at": stamp,
+    }
+
+
+def _normalize_dividend(row: dict) -> dict:
+    """`paper_dividends` 한 행 → 화면용 dict(숫자는 float)."""
+    out = dict(row)
+    out["account_id"] = normalize_account_id(out.get("account_id"))
+    for key in ("shares", "gross_per_share", "gross_krw", "tax_pct", "tax_krw", "net_krw",
+                "fx_rate"):
+        out[key] = round(float(out.get(key) or 0.0), 4 if key == "shares" else 2)
+    return out
+
+
+def list_dividends(limit: int = 40, db_path: str | None = None,
+                   account_id: Any = ACCOUNT_US) -> list[dict]:
+    """최근 배당금 입금 내역(최신이 앞) — 화면·중복 점검용."""
+    aid = normalize_account_id(account_id)
+    count = max(1, min(int(limit or 40), 500))
+    with _connection(db_path) as (conn, backend):
+        rows = _rows(conn.execute(_sql(
+            f"SELECT * FROM {TABLE_DIVIDENDS} WHERE account_id = ?"
+            " ORDER BY id DESC LIMIT ?", backend), (aid, count)))
+    return [_normalize_dividend(row) for row in rows]
+
+
+def paid_dividend_dates(db_path: str | None = None,
+                        account_id: Any = ACCOUNT_US) -> dict[str, set[str]]:
+    """이미 입금한 배당락일 — `{티커: {배당락일, …}}`. 조회 한 번으로 전부 가져온다."""
+    aid = normalize_account_id(account_id)
+    out: dict[str, set[str]] = {}
+    with _connection(db_path) as (conn, backend):
+        for row in _rows(conn.execute(_sql(
+                f"SELECT ticker, ex_date FROM {TABLE_DIVIDENDS} WHERE account_id = ?",
+                backend), (aid,))):
+            out.setdefault(str(row.get("ticker") or "").upper(), set()).add(
+                str(row.get("ex_date") or "")[:10])
+    return out
+
+
+def dividend_total(db_path: str | None = None, account_id: Any = ACCOUNT_US) -> float:
+    """한 계좌의 **누적 세후 배당금**(원)."""
+    aid = normalize_account_id(account_id)
+    with _connection(db_path) as (conn, backend):
+        row = _row(conn.execute(_sql(
+            f"SELECT COALESCE(SUM(net_krw), 0) AS total FROM {TABLE_DIVIDENDS}"
+            " WHERE account_id = ?", backend), (aid,)))
+    return round(float((row or {}).get("total") or 0.0), 2)
 
 
 def _normalize_equity_row(row: dict) -> dict:
@@ -1500,7 +1726,7 @@ def reset(db_path: str | None = None, initial_cash_krw: float | None = None,
                               (aid,))) or _default_account(aid))
         seed = (float(initial_cash_krw) if initial_cash_krw is not None
                 else account["initial_cash_krw"])
-        for table in (TABLE_POSITIONS, TABLE_TRADES, TABLE_EQUITY):
+        for table in (TABLE_POSITIONS, TABLE_TRADES, TABLE_EQUITY, TABLE_DIVIDENDS):
             conn.execute(_sql(f"DELETE FROM {table} WHERE account_id = ?", backend), (aid,))
         conn.execute(
             _sql(f"UPDATE {TABLE_ACCOUNT} SET initial_cash_krw = ?, cash_krw = ?,"
@@ -1832,11 +2058,11 @@ def delete_user_accounts(user_id: int, db_path: str | None = None) -> dict:
         account_ids = [int(row["id"]) for row in _rows(conn.execute(_sql(
             f"SELECT id FROM {TABLE_ACCOUNT} WHERE user_id = ? ORDER BY id", backend), (uid,)))]
         deleted = {"accounts": 0, "positions": 0, "trades": 0, "equity": 0,
-                   "fcm_tokens": 0, "users": 0, "grants": 0}
+                   "fcm_tokens": 0, "users": 0, "grants": 0, "dividends": 0}
         if account_ids:
             placeholders = ", ".join("?" for _ in account_ids)
             for table, key in ((TABLE_POSITIONS, "positions"), (TABLE_TRADES, "trades"),
-                               (TABLE_EQUITY, "equity")):
+                               (TABLE_EQUITY, "equity"), (TABLE_DIVIDENDS, "dividends")):
                 deleted[key] = _affected(conn.execute(_sql(
                     f"DELETE FROM {table} WHERE account_id IN ({placeholders})", backend),
                     tuple(account_ids)))
@@ -2175,6 +2401,18 @@ def snapshot(limit_trades: int = 40, limit_equity: int = 180,
             aid = normalize_account_id(row.get("account_id"))
             realized[aid] = round(float(row.get("total") or 0.0), 2)
 
+        # 4-1) 계좌별 누적 세후 배당금 — 배당 표가 없는 옛 저장소는 0으로 본다.
+        dividend: dict[int, float] = {aid: 0.0 for aid in account_ids}
+        try:
+            for row in _rows(conn.execute(_sql(
+                    f"SELECT account_id, COALESCE(SUM(net_krw), 0) AS total"
+                    f" FROM {TABLE_DIVIDENDS} WHERE account_id IN ({placeholders})"
+                    " GROUP BY account_id", backend), tuple(account_ids))):
+                aid = normalize_account_id(row.get("account_id"))
+                dividend[aid] = round(float(row.get("total") or 0.0), 2)
+        except Exception as exc:  # 표가 없거나 권한이 없는 저장소
+            logger.warning("배당 합계 조회 실패: %s: %s", type(exc).__name__, str(exc)[:120])
+
         # 4) 최근 체결·수익률 스냅샷 — 계좌별 LIMIT을 윈도 함수 한 번으로 맞춘다.
         #    (계좌마다 따로 읽으면 원격 DB 왕복이 두 배가 된다)
         trades = _recent_per_account(conn, backend, TABLE_TRADES, "id", trades_n,
@@ -2209,6 +2447,7 @@ def snapshot(limit_trades: int = 40, limit_equity: int = 180,
         "accounts": accounts,
         "positions": {aid: positions.get(aid, []) for aid in account_ids},
         "realized": {aid: realized.get(aid, 0.0) for aid in account_ids},
+        "dividend": {aid: dividend.get(aid, 0.0) for aid in account_ids},
         "trades": {aid: trades.get(aid, []) for aid in account_ids},
         "equity": {aid: equity.get(aid, []) for aid in account_ids},
         "storage_backend": backend,

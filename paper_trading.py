@@ -69,6 +69,7 @@ import kospi200_scanner
 import memory_guard
 import naver_finance
 import paper_auth
+import paper_dividends
 import paper_store
 import prob_stats
 import realtime_quotes
@@ -2216,6 +2217,8 @@ def _build_snapshot(db_path: str | None = None, price_fn=None, fx_fn=None,
             "label": account_label(mkt),
             "positions_count": len(data["positions"][aid]),
             "realized_pnl_krw": data["realized"][aid],
+            # 누적 세후 배당금(현금에 이미 들어가 있다) — 화면이 수익률 옆에 같이 보여 준다.
+            "dividend_krw": (data.get("dividend") or {}).get(aid, 0.0),
             "strategy": account["strategy"],
             "strategy_label": paper_store.STRATEGY_LABELS.get(account["strategy"],
                                                               account["strategy"]),
@@ -2575,6 +2578,7 @@ def status(db_path: str | None = None, price_fn=None, fx_fn=None,
             "last_run_us_date": account.get("last_run_us_date"),
             "last_run_kr_date": account.get("last_run_kr_date"),
             "realized_pnl_krw": rows[scope]["realized_pnl_krw"],
+            "dividend_krw": rows[scope].get("dividend_krw", 0.0),
             "fx_rate": round(snapshot["fx_rate"], 2),
             "fx_source": snapshot["fx"].get("source"),
             "created_at": account.get("created_at"),
@@ -3117,6 +3121,20 @@ def _auto_tick(ai_call=None, now: datetime | None = None, hold_fn=None) -> dict 
     시간·메모리가 배로 든다). 계좌 사이마다 메모리 여유를 확인하고, 부족하면 남은 계좌는
     다음 주기(5분 뒤)로 미룬다.
     """
+    # 💰 보유 종목 세후 배당금 자동 입금 — 계좌 점검은 시간당 한 번, 종목 조회는 6시간 캐시다.
+    # 오늘 매매할 계좌가 없어도(=due가 비어도) 배당은 들어가야 하므로 틱 맨 앞에서 확인한다.
+    # 조회·입금 실패는 이번 주기 매매를 막지 않는다.
+    try:
+        dividend = paper_dividends.process_all(now=now)
+        if dividend.get("paid"):
+            AUTO_STATE["last_dividend"] = {"at": paper_store._now(),
+                                          "count": len(dividend["paid"]),
+                                          "net_krw": dividend.get("net_krw"),
+                                          "items": dividend["paid"][:10]}
+            invalidate_status_cache()
+    except Exception:  # 배당 점검 실패는 매매 루프를 죽이지 않는다
+        logger.exception("배당금 자동 입금 확인 실패")
+
     # 💰 월 정기 자동 시드 — 5분 주기마다 확인하되 계좌별로 그 달 한 번만 지급된다
     # (`last_auto_grant_ym`). 서버가 지급일에 잠들어 있었어도 지난 뒤 첫 주기에 보충한다.
     try:
@@ -3227,7 +3245,7 @@ def auto_status() -> dict:
         "kr_run_at": f"{KR_RUN_AT[0]:02d}:{KR_RUN_AT[1]:02d}",
         "us_run_at": f"{US_RUN_AT[0]:02d}:{US_RUN_AT[1]:02d}",
         **{key: AUTO_STATE.get(key) for key in
-           ("last_check", "last_run", "last_error", "last_auto_grant")},
+           ("last_check", "last_run", "last_error", "last_auto_grant", "last_dividend")},
     }
 
 
