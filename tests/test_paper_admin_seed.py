@@ -241,6 +241,21 @@ class AdminSeedCase(unittest.TestCase):
         self.assertEqual(account["initial_cash_krw"], SEED)
         self.assertEqual(account["cash_krw"], SEED)
 
+    def test_admin_can_set_ten_thousand_won_seed(self):
+        """시드 최소 한도 하향(1만 원) — 관리자 페이지에서 1만 원 시드가 통과하고 9,999원은 400."""
+        user, _, _ = self.friend()
+        response = self.call("POST", "/api/paper/admin/set-seed",
+                             {"user_id": user["id"], "market": "US",
+                              "seed_krw": 9_999, "reset": True}, token=self.admin_token())
+        self.assertEqual(response.status_code, 400, response.text)
+        response = self.call("POST", "/api/paper/admin/set-seed",
+                             {"user_id": user["id"], "market": "US",
+                              "seed_krw": 10_000, "reset": True}, token=self.admin_token())
+        self.assertEqual(response.status_code, 200, response.text)
+        account = self.account(user["id"], "US")
+        self.assertEqual(account["initial_cash_krw"], 10_000)
+        self.assertEqual(account["cash_krw"], 10_000)
+
     def test_set_seed_requires_admin(self):
         user, token, _ = self.friend()
         response = self.call("POST", "/api/paper/admin/set-seed",
