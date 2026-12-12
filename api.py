@@ -1744,10 +1744,15 @@ def _paper_admin_value_error(exc: ValueError) -> HTTPException:
     if code in ("grant_amount_invalid", "initial_cash_krw_invalid"):
         return HTTPException(status_code=400, detail={
             "code": code, "message": "금액을 숫자로 입력해 주세요."})
-    if code in ("grant_amount_out_of_range", "initial_cash_krw_out_of_range"):
+    if code == "grant_amount_out_of_range":
         return HTTPException(status_code=400, detail={
             "code": code,
-            "message": "한 번에 10만 원~10억 원 사이로 넣어 주세요.",
+            "message": "한 번에 1천 원~10억 원 사이로 넣어 주세요.",
+        })
+    if code == "initial_cash_krw_out_of_range":
+        return HTTPException(status_code=400, detail={
+            "code": code,
+            "message": "시드머니는 1만 원~10억 원 사이로 설정해 주세요.",
         })
     if code == "cash_below_zero":
         return HTTPException(status_code=400, detail={
@@ -1968,7 +1973,7 @@ class PaperConfigureRequest(BaseModel):
     """`POST /api/paper/configure` — 한 계좌의 시드머니·전략·자동 실행 설정/리셋.
 
     - `market`: "US"(미국 계좌) | "KR"(한국 계좌). 비우면 미국 계좌.
-    - `initial_cash_krw`: 원화 시드머니(10만~10억). `reset` 없이 바꾸면 현금에서 차감/추가된다.
+    - `initial_cash_krw`: 원화 시드머니(1만~10억). `reset` 없이 바꾸면 현금에서 차감/추가된다.
     - `strategy`: momentum | value | oversold | balanced.
     - `auto_enabled`: 매일 1회 자동 매매(한국 계좌 15:40 · 미국 계좌 06:20 KST).
     - `auto_mode`: AI 모드 4분할 — `both`(매수·매도) | `buy_only` | `sell_only` | `off`.

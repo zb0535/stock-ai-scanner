@@ -50,7 +50,7 @@ export const apiError = (body, status, fallback) => {
   if (typeof detail === "string") {
     return {
       cash_below_zero: "보유 현금보다 크게 줄일 수 없습니다. 계좌 초기화를 사용해 주세요.",
-      initial_cash_krw_out_of_range: "시드머니는 10만 원 ~ 10억 원 사이로 설정해 주세요.",
+      initial_cash_krw_out_of_range: "시드머니는 1만 원 ~ 10억 원 사이로 설정해 주세요.",
       account_not_found: "등록되지 않은 닉네임이에요. 회원가입을 먼저 해 주세요.",
       nickname_taken: "이미 사용 중인 닉네임이에요. 다른 닉네임으로 가입하거나 로그인해 주세요.",
       pin_mismatch: "PIN이 맞지 않습니다.",

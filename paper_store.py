@@ -68,7 +68,7 @@ ACCOUNT_ID = ACCOUNT_US
 
 # 기본 시드머니 — 계좌마다 원화 100만 원(미국·한국 각각 따로).
 DEFAULT_INITIAL_CASH_KRW = 1_000_000.0
-MIN_INITIAL_CASH_KRW = 100_000.0          # 10만 원
+MIN_INITIAL_CASH_KRW = 10_000.0           # 1만 원 (2026-12-12 하향, 이전 10만 원)
 MAX_INITIAL_CASH_KRW = 1_000_000_000.0    # 10억 원
 # v2.19 — 모든 유저가 같은 조건에서 겨루도록 신규·일반 계좌의 시드는 **100만 원으로 고정**한다.
 # 일반 유저는 `initial_cash_krw`를 바꿀 수 없고(403 `admin_only_seed`), 초기화도 관리자가 정해 둔

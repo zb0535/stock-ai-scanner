@@ -166,11 +166,21 @@ class AccountTests(PaperCase):
         self.assertEqual(paper_store.get_account("US")["market_scope"], "US")
 
     def test_configure_validates_ranges(self):
-        for kwargs in ({"initial_cash_krw": 1_000},          # 10만 원 미만
+        for kwargs in ({"initial_cash_krw": 9_999},          # 1만 원 미만
                        {"initial_cash_krw": 5_000_000_000},  # 10억 초과
                        {"strategy": "scalp"}):
             with self.assertRaises(ValueError):
                 paper_trading.configure(account="US", **kwargs)
+
+    def test_min_seed_is_ten_thousand_won(self):
+        """시드 최소 한도는 1만 원 — 1만 원은 통과하고 9,999원은 거절한다."""
+        self.assertEqual(paper_store.MIN_INITIAL_CASH_KRW, 10_000.0)
+        with self.assertRaises(ValueError) as ctx:
+            paper_trading.configure(account="US", initial_cash_krw=9_999, reset=True)
+        self.assertIn("initial_cash_krw_out_of_range", str(ctx.exception))
+        out = paper_trading.configure(account="US", initial_cash_krw=10_000, reset=True)
+        self.assertEqual(out["account"]["initial_cash_krw"], 10_000)
+        self.assertEqual(out["account"]["cash_krw"], 10_000)
 
     def test_configure_without_reset_moves_cash_by_delta(self):
         paper_trading.configure(account="US", initial_cash_krw=2_000_000)

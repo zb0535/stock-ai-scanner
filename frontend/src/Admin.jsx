@@ -244,7 +244,7 @@ function SeedDialog({ target, mode, busy, error, onSubmitGrant, onSubmitSeed, on
             <MoneyInput value={amount} onChange={setAmount} />
             <em>
               {isSeed
-                ? "이 금액이 이 계좌의 기준 원금이 됩니다. 10만 원 ~ 10억 원."
+                ? "이 금액이 이 계좌의 기준 원금이 됩니다. 1만 원 ~ 10억 원."
                 : "현금과 기준 원금을 함께 올려 수익률이 부풀지 않습니다. 1천 원 ~ 10억 원."}
             </em>
           </label>
