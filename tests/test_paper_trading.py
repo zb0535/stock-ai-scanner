@@ -593,10 +593,16 @@ class AutoScheduleTests(PaperCase):
         due = paper_trading.auto_due_markets(datetime(2026, 11, 25, 6, 21, tzinfo=KST))
         self.assertEqual(due, ["US"])
 
-    def test_both_due_when_neither_ran(self):
+    def test_each_account_only_inside_its_own_window(self):
+        """계좌마다 창이 다르다 — 미국 06:20~08:20, 한국 15:40~17:40 KST."""
         paper_store.init_store()
-        due = paper_trading.auto_due_markets(datetime(2026, 11, 25, 16, 0, tzinfo=KST))
-        self.assertEqual(due, ["KR", "US"])
+        self.assertEqual(paper_trading.auto_due_markets(
+            datetime(2026, 11, 25, 6, 21, tzinfo=KST)), ["US"])
+        self.assertEqual(paper_trading.auto_due_markets(
+            datetime(2026, 11, 25, 15, 41, tzinfo=KST)), ["KR"])
+        # 16:00은 미국 창(08:20까지)을 한참 넘겼다 — 미국 몫은 오늘 건너뛴다.
+        self.assertEqual(paper_trading.auto_due_markets(
+            datetime(2026, 11, 25, 16, 0, tzinfo=KST)), ["KR"])
 
     def test_already_ran_today_is_not_due(self):
         paper_store.init_store()
@@ -609,9 +615,10 @@ class AutoScheduleTests(PaperCase):
     def test_account_toggle_turns_only_that_account_off(self):
         paper_store.init_store()
         self.account(market="KR", auto=False)
-        due = paper_trading.auto_due_markets(datetime(2026, 11, 25, 16, 30, tzinfo=KST))
-        self.assertNotIn("KR", due)
-        self.assertIn("US", due)
+        self.assertNotIn("KR", paper_trading.auto_due_markets(
+            datetime(2026, 11, 25, 16, 0, tzinfo=KST)))
+        self.assertEqual(paper_trading.auto_due_markets(
+            datetime(2026, 11, 25, 6, 30, tzinfo=KST)), ["US"])
 
     def test_next_auto_info_is_per_account(self):
         self.account(market="US", last_us="2026-11-24")
@@ -624,10 +631,18 @@ class AutoScheduleTests(PaperCase):
     def test_next_auto_says_catch_up_when_due_now(self):
         self.account(market="KR")
         info = paper_trading.next_auto_info(paper_store.get_account("KR"),
-                                            datetime(2026, 11, 24, 19, 30, tzinfo=KST))
+                                            datetime(2026, 11, 24, 16, 30, tzinfo=KST))
         self.assertEqual(info["market"], "KR")
         self.assertIn("곧 자동 실행", info["label"])
         self.assertIn("한국", info["label"])
+
+    def test_next_auto_does_not_say_soon_after_the_window(self):
+        """허용 지연(2시간)을 넘긴 시각 — 오늘 몫은 건너뛰므로 다음 날을 안내한다."""
+        self.account(market="KR")
+        info = paper_trading.next_auto_info(paper_store.get_account("KR"),
+                                            datetime(2026, 11, 24, 19, 30, tzinfo=KST))
+        self.assertNotIn("곧 자동 실행", info["label"])
+        self.assertTrue(info["at"].startswith("2026-11-25T15:40"), info["at"])
 
     def test_next_auto_after_all_ran_today(self):
         self.account(market="US", last_us="2026-11-24")

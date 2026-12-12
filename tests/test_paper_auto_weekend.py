@@ -114,8 +114,11 @@ class DueMarketsWeekendTests(WeekendCase):
     def test_saturday_only_the_us_account_is_due(self):
         """토요일은 미국 계좌의 날이다(KST 토 06:20 = ET 금 16:20, 미국 금요일 장 마감)."""
         self.assertEqual(paper_trading.auto_due_markets(at(SAT, 6, 21)), ["US"])
-        self.assertEqual(paper_trading.auto_due_markets(at(SAT, 16, 0)), ["US"])
-        self.assertEqual(paper_trading.auto_due_markets(at(SAT, 23, 0)), ["US"])
+        self.assertEqual(paper_trading.auto_due_markets(at(SAT, 7, 30)), ["US"])
+        self.assertEqual(paper_trading.auto_due_markets(at(SAT, 8, 20)), ["US"])
+        # 허용 지연(2시간)을 넘기면 미국 몫도 그날은 건너뛴다.
+        self.assertEqual(paper_trading.auto_due_markets(at(SAT, 16, 0)), [])
+        self.assertEqual(paper_trading.auto_due_markets(at(SAT, 23, 0)), [])
 
     def test_saturday_never_runs_the_kr_account(self):
         self.assertNotIn("KR", paper_trading.auto_due_markets(at(SAT, 15, 41)))
@@ -148,13 +151,16 @@ class DueMarketsWeekendTests(WeekendCase):
         self.assertNotIn("US", paper_trading.auto_due_markets(at(MON, 16, 0)))  # ET 월 03:00
         self.assertNotIn("US", paper_trading.auto_due_markets(at(MON, 23, 0)))  # ET 월 10:00
 
-    def test_us_catches_up_later_on_saturday_after_a_missed_morning(self):
-        """서버가 토요일 06:20을 놓쳤어도 그날(미국 금요일 장 마감) 몫은 토요일 안에 따라잡는다."""
-        self.assertEqual(paper_trading.auto_due_markets(at(SAT, 20, 0)), ["US"])
+    def test_missed_morning_can_catch_up_only_inside_the_window(self):
+        """서버가 06:20을 놓쳐도 2시간 안에 깨어나면 그날 몫을 따라잡는다(08:21부터는 건너뛴다)."""
+        self.assertEqual(paper_trading.auto_due_markets(at(SAT, 7, 0)), ["US"])
+        self.assertEqual(paper_trading.auto_due_markets(at(SAT, 8, 21)), [])
+        self.assertEqual(paper_trading.auto_due_markets(at(SAT, 13, 28)), [])
 
     def test_weekday_schedule_is_unchanged(self):
         self.assertEqual(paper_trading.auto_due_markets(at(TUE, 6, 21)), ["US"])
-        self.assertEqual(paper_trading.auto_due_markets(at(TUE, 16, 0)), ["KR", "US"])
+        # 16:00은 한국 창(15:40~17:40) 안이고 미국 창은 이미 지났다.
+        self.assertEqual(paper_trading.auto_due_markets(at(TUE, 16, 0)), ["KR"])
 
 
 class DueAccountsWeekendTests(WeekendCase):
@@ -164,9 +170,10 @@ class DueAccountsWeekendTests(WeekendCase):
 
     def test_saturday_skips_the_kr_account_of_every_user(self):
         user, _ = paper_auth.authenticate("민수", "1234", self.db_path)
-        due = paper_trading.auto_due_accounts(at(SAT, 16, 0))
+        due = paper_trading.auto_due_accounts(at(SAT, 6, 30))
         self.assertEqual(due, [(user["id"], "US")])
         self.assertNotIn("KR", [market for _, market in due])
+        self.assertEqual(paper_trading.auto_due_accounts(at(SAT, 16, 0)), [])  # 미국 창도 지났다
         self.assertEqual(paper_trading.auto_due_accounts(at(SUN, 16, 0)), [])
         self.assertEqual(paper_trading.auto_due_accounts(at(SUN, 16, 0), include_admin=True), [])
         self.assertNotIn(user["id"], [uid for uid, _ in
@@ -179,9 +186,10 @@ class DueAccountsWeekendTests(WeekendCase):
 
     def test_weekday_returns_user_accounts_again(self):
         user, _ = paper_auth.authenticate("민수", "1234", self.db_path)
-        due = set(paper_trading.auto_due_accounts(at(TUE, 16, 0)))
-        self.assertIn((user["id"], "KR"), due)
-        self.assertIn((user["id"], "US"), due)
+        self.assertIn((user["id"], "KR"),
+                      set(paper_trading.auto_due_accounts(at(TUE, 16, 0))))
+        self.assertIn((user["id"], "US"),
+                      set(paper_trading.auto_due_accounts(at(TUE, 6, 30))))
 
 
 class ManualRunWeekendTests(WeekendCase):

@@ -36,8 +36,10 @@
 자동 실행
 --------
 `auto_due_markets()`가 KST 시각과 계좌별 `last_run_*_date`를 보고 지금 돌릴 시장을 알려준다.
-- 한국 계좌: 15:40 이후(한국 정규장 마감 15:30 + 여유) — 한국 종목만
-- 미국 계좌: 06:20 이후(미국 정규장 마감 16:00 ET = KST 05:00~06:00 + 여유) — 미국 종목만
+- 한국 계좌: 15:40 ~ 17:40 KST(한국 정규장 마감 15:30 + 여유) — 한국 종목만
+- 미국 계좌: 06:20 ~ 08:20 KST(미국 정규장 마감 16:00 ET = KST 05:00~06:00 + 여유) — 미국 종목만
+- **늦은 실행 차단**: 예정 시각에서 `AUTO_MAX_LATE_MIN`(기본 120분)을 넘겨 깨어난 서버는
+  그날 몫을 건너뛴다(장이 한참 지난 시세로 뒤늦게 사고파는 일을 막는다)
 - **주말 제외**: `is_auto_trading_day()`가 그 시장의 요일을 보고 토·일에는 자동 실행을 건너뛴다
   (한국은 KST 월~금, 미국은 **미국 동부시간** 월~금 — 한국 토요일 06:20은 미국 금요일 장 마감이다).
   요일은 `now`가 아니라 **그날의 자동 실행 시각**(한국 15:40·미국 06:20)으로 판정한다 — 미국
@@ -151,6 +153,13 @@ RUN_AT = {"KR": KR_RUN_AT, "US": US_RUN_AT}
 ACCOUNT_NAMES = {"US": "미국", "KR": "한국"}
 ACCOUNT_FLAGS = {"US": "🇺🇸", "KR": "🇰🇷"}
 ACCOUNT_ORDER = ("KR", "US")   # 같은 시각에 둘 다 밀려 있으면 한국을 먼저 처리한다
+
+# 자동 실행 허용 지연(분) — 예정 시각에서 이만큼 넘게 늦었으면 그날 자동 매매는 건너뛴다.
+# 서버가 예정 시각에 내려가 있다가 몇 시간 뒤에 복구되면, 이미 장이 끝난 시세로 뒤늦게
+# 매매가 체결되는 일이 있었다(2026-12-12 미국 06:20 몫이 13:28에 돌아 GILD 손절 체결).
+# 수동 실행(`trigger="manual"`·`force=True`)과 배당·월 시드 지급은 이 제한을 받지 않는다.
+# `PAPER_AUTO_MAX_LATE_MIN` 환경변수로 바꿀 수 있다(0이면 예정 시각 그 분에만 실행).
+AUTO_MAX_LATE_MIN = 120
 AUTO_INTERVAL_SEC = int(os.environ.get("PAPER_AUTO_INTERVAL", "300"))
 AUTO_START_GRACE_SEC = 120
 
@@ -2695,10 +2704,14 @@ def next_auto_info(account: dict, now: datetime | None = None) -> dict:
     hour, minute = RUN_AT[scope]
     today = current.date().isoformat()
     slot = current.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    start_minutes = hour * 60 + minute
+    minutes = current.hour * 60 + current.minute
     # 지금 시각이 이미 지난 실행 시각이고 오늘 아직 안 돌았으면, 다음 일정이 아니라 '곧 실행'이다
     # (서버가 그 시각에 꺼져 있었다가 켜지면 자동 루프가 따라잡아 실행한다).
-    # 단 주말(미국은 동부시간 요일)에는 그날 몫이 없으니 '곧 실행'이 아니다.
-    if current >= slot and is_auto_trading_day(scope, slot) and \
+    # 단 주말(미국은 동부시간 요일)에는 그날 몫이 없고, 허용 지연(`AUTO_MAX_LATE_MIN`)을
+    # 넘겼으면 오늘 몫은 건너뛰므로 둘 다 '곧 실행'이 아니다.
+    if current >= slot and minutes <= start_minutes + auto_max_late_min() and \
+            is_auto_trading_day(scope, slot) and \
             (account.get(f"last_run_{scope.lower()}_date") or "") != today and \
             _AUTO_FAILURES.get((scope, today), 0) < 3:
         return {"enabled": True, "market": scope,
@@ -3030,6 +3043,19 @@ def admin_users(db_path: str | None = None, fresh: bool = False,
 # --- 자동 실행 ---------------------------------------------------------------
 
 
+def auto_max_late_min() -> int:
+    """자동 실행 허용 지연(분) — `PAPER_AUTO_MAX_LATE_MIN`이 있으면 그 값, 없으면 기본 120분."""
+    raw = (os.environ.get("PAPER_AUTO_MAX_LATE_MIN") or "").strip()
+    if raw:
+        try:
+            value = int(float(raw))
+        except ValueError:
+            return AUTO_MAX_LATE_MIN
+        if value >= 0:
+            return value
+    return AUTO_MAX_LATE_MIN
+
+
 def is_auto_trading_day(market: str, now: datetime | None = None) -> bool:
     """그 시장의 자동 매매를 오늘 돌릴 요일인가 — 주말에는 자동 스케줄러를 건너뛴다.
 
@@ -3075,7 +3101,11 @@ def auto_due_markets(now: datetime | None = None) -> list[str]:
         if not is_auto_trading_day(market, current.replace(hour=hour, minute=minute,
                                                           second=0, microsecond=0)):
             continue
-        if minutes < hour * 60 + minute:
+        start_minutes = hour * 60 + minute
+        if minutes < start_minutes:
+            continue
+        # 너무 늦게 깨어난 서버는 그날 몫을 건너뛴다(장이 한참 지난 시세로 사고팔지 않는다).
+        if minutes > start_minutes + auto_max_late_min():
             continue
         if _AUTO_FAILURES.get((market, today), 0) >= 3:
             continue
@@ -3130,7 +3160,11 @@ def auto_due_accounts(now: datetime | None = None,
             if not is_auto_trading_day(market, current.replace(hour=hour, minute=minute,
                                                               second=0, microsecond=0)):
                 continue
-            if minutes < hour * 60 + minute:
+            start_minutes = hour * 60 + minute
+            if minutes < start_minutes:
+                continue
+            # 너무 늦게 깨어난 서버는 그날 몫을 건너뛴다(장이 한참 지난 시세로 사고팔지 않는다).
+            if minutes > start_minutes + auto_max_late_min():
                 continue
             if _AUTO_FAILURES.get(_failure_key(uid, market, today), 0) >= 3:
                 continue
@@ -3299,6 +3333,7 @@ def auto_status() -> dict:
         "running": bool(_AUTO_THREAD and _AUTO_THREAD.is_alive()),
         "kr_run_at": f"{KR_RUN_AT[0]:02d}:{KR_RUN_AT[1]:02d}",
         "us_run_at": f"{US_RUN_AT[0]:02d}:{US_RUN_AT[1]:02d}",
+        "max_late_min": auto_max_late_min(),
         **{key: AUTO_STATE.get(key) for key in
            ("last_check", "last_run", "last_error", "last_auto_grant", "last_dividend")},
     }

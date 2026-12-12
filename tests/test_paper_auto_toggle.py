@@ -31,8 +31,10 @@ except Exception:  # pragma: no cover - httpx 미설치
     TestClient = None
 
 HEADER = "X-Paper-User-Token"
-# 한국장 마감(15:40) 이후 — 자동 실행 시각이 지난 상태
+# 한국장 마감(15:40) 이후 — 한국 자동 실행 창(15:40~17:40) 안
 AFTER_KR_CLOSE = datetime(2026, 12, 1, 16, 0, tzinfo=paper_trading.KST)
+# 미국장 마감(06:20) 이후 — 미국 자동 실행 창(06:20~08:20) 안
+AFTER_US_CLOSE = datetime(2026, 12, 1, 6, 30, tzinfo=paper_trading.KST)
 
 
 class AutoToggleCase(unittest.TestCase):
@@ -75,14 +77,14 @@ class DueTests(AutoToggleCase):
         self.set_auto(False)
         self.assertFalse(self.due(paper_store.DEFAULT_USER_ID, "KR"))
         # 다른 계좌(미국)는 그대로 둔다 — 계좌별 설정이다.
-        self.assertTrue(self.due(paper_store.DEFAULT_USER_ID, "US"))
+        self.assertTrue(self.due(paper_store.DEFAULT_USER_ID, "US", now=AFTER_US_CLOSE))
 
     def test_friend_account_respects_its_own_switch(self):
         user, _ = paper_auth.authenticate("민수", "1234", self.db_path)
         self.assertTrue(self.due(user["id"], "KR"))
         self.set_auto(False, user_id=user["id"])
         self.assertFalse(self.due(user["id"], "KR"))
-        self.assertTrue(self.due(user["id"], "US"))
+        self.assertTrue(self.due(user["id"], "US", now=AFTER_US_CLOSE))
 
     def test_switch_is_stored_per_account(self):
         self.set_auto(False, "KR")
@@ -130,7 +132,7 @@ class TickTests(AutoToggleCase):
         with patch.object(paper_trading, "run", side_effect=fake_run), \
                 patch.object(paper_trading.memory_guard, "headroom", return_value=True), \
                 patch.object(paper_trading, "default_candidates", return_value=[]):
-            paper_trading._auto_tick(now=AFTER_KR_CLOSE)
+            paper_trading._auto_tick(now=AFTER_US_CLOSE)
         self.assertEqual(calls, [(paper_store.DEFAULT_USER_ID, "US")])
 
     def test_disabled_friend_account_is_skipped_while_admin_runs(self):
@@ -147,6 +149,7 @@ class TickTests(AutoToggleCase):
                 patch.object(paper_trading.memory_guard, "headroom", return_value=True), \
                 patch.object(paper_trading, "default_candidates", return_value=[]):
             paper_trading._auto_tick(now=AFTER_KR_CLOSE)
+            paper_trading._auto_tick(now=AFTER_US_CLOSE)
         self.assertIn((paper_store.DEFAULT_USER_ID, "KR"), calls)
         self.assertIn((paper_store.DEFAULT_USER_ID, "US"), calls)
         self.assertNotIn((user["id"], "KR"), calls)

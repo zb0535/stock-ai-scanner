@@ -388,12 +388,14 @@ class PushAndAutoTests(MultiUserCase):
     def test_auto_due_accounts_includes_other_users(self):
         a, _, _ = self.login("민수")
         # 2026-12-01은 화요일 — 주말(토·일)은 자동 실행에서 빠지므로 평일로 본다.
-        due = paper_trading.auto_due_accounts(
-            now=datetime(2026, 12, 1, 16, 0, tzinfo=paper_trading.KST))
-        uid_markets = {(uid, market) for uid, market in due}
-        self.assertIn((a["id"], "KR"), uid_markets)
-        self.assertIn((a["id"], "US"), uid_markets)
-        self.assertNotIn((paper_store.DEFAULT_USER_ID, "KR"), uid_markets)
+        # 자동 실행 창도 계좌마다 다르다: 한국은 15:40~17:40, 미국은 06:20~08:20 KST.
+        kr_due = {(uid, market) for uid, market in paper_trading.auto_due_accounts(
+            now=datetime(2026, 12, 1, 16, 0, tzinfo=paper_trading.KST))}
+        self.assertIn((a["id"], "KR"), kr_due)
+        self.assertNotIn((paper_store.DEFAULT_USER_ID, "KR"), kr_due)
+        us_due = {(uid, market) for uid, market in paper_trading.auto_due_accounts(
+            now=datetime(2026, 12, 1, 6, 30, tzinfo=paper_trading.KST))}
+        self.assertIn((a["id"], "US"), us_due)
 
     def test_auto_tick_runs_every_due_user_and_collects_candidates_once(self):
         self.login("민수")
