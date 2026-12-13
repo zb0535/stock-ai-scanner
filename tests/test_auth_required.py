@@ -74,6 +74,9 @@ PROTECTED = [
     # v2.22 — 🟢 접속 표시(하트비트·오프라인)도 로그인 필수다.
     ("POST", "/api/presence/ping", None),
     ("POST", "/api/presence/leave", None),
+    # v2.28 — 🧠 AI 매매 복기(승률·신호별 성과)는 계좌 데이터라 토큰 없이는 401이다.
+    ("GET", "/api/paper/review", None),
+    ("GET", "/api/paper/review?market=KR", None),
 ]
 
 
@@ -199,6 +202,8 @@ class AuthRequiredTests(unittest.TestCase):
         headers = {HEADER: self.admin_token()}
         for method, path, body in [("GET", "/api/paper/status", None),
                                    ("GET", "/api/paper/status?market=KR", None),
+                                   ("GET", "/api/paper/review", None),
+                                   ("GET", "/api/paper/review?market=KR", None),
                                    ("GET", "/api/paper/leaderboard", None),
                                    ("GET", "/api/paper/fcm/status", None),
                                    ("GET", "/api/broker/status", None)]:
@@ -210,6 +215,15 @@ class AuthRequiredTests(unittest.TestCase):
         self.assertIsNotNone(status["broker"])
         board = self.client.get("/api/paper/leaderboard", headers=headers).json()
         self.assertEqual(board["me"], paper_auth.ensure_admin(self.db_path)["id"])
+        # 🧠 v2.28 — 복기 응답은 빈 계좌에서도 정상 모양(overall.closed 0)이다.
+        review = self.client.get("/api/paper/review", headers=headers).json()
+        self.assertTrue(review["ok"])
+        self.assertEqual(review["market"], "US")
+        self.assertEqual(review["review"]["overall"]["closed"], 0)
+        self.assertIsNone(review["review"]["overall"]["win_rate_pct"])
+        # 🌡️ 상태 응답에 시장 상태(레짐) 칸이 함께 온다 — 계좌가 비어 있어도 모양은 같다.
+        self.assertIn("market_regime", status)
+        self.assertIn(status["market_regime"]["regime"], ("bull", "neutral", "bear"))
 
     def test_friend_token_passes_paper_endpoints(self):
         headers = {HEADER: self.friend_token()}
