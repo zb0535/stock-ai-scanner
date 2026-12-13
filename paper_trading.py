@@ -4032,6 +4032,9 @@ def _is_hold_run(result: dict | None) -> bool:
 # 수동(AI 끄기) 계좌의 하루 한 번 스냅샷 — 같은 프로세스에서 이미 남긴 `(계좌 id, 날짜)`는
 # DB를 다시 보지 않고 건너뛴다. 재기동하면 비지만, 그때는 DB의 오늘 행을 보고 판단한다.
 _SNAPSHOTTED: set[tuple[int, str]] = set()
+# 시장별 "오늘 몫 끝" 표시 — 한 번 다 돌면 그날은 `accounts_bulk` 조회 자체를 건너뛰다.
+# 하나라도 실패하면 표시하지 않아 다음 주기(5분)에 다시 시도한다.
+_SNAPSHOT_DONE: dict[str, str] = {}
 _SNAPSHOT_LOCK = threading.Lock()
 
 
@@ -4118,7 +4121,10 @@ def snapshot_manual_accounts(now: datetime | None = None, db_path: str | None = 
         positions_by_account = book.get("positions") or {}
         created: list[dict] = []
         for market in markets:
+            if _SNAPSHOT_DONE.get(market) == today:   # 오늘 이 시장은 다 확인했다
+                continue
             pending: list[tuple[int, dict, list[dict]]] = []
+            failed = False
             for uid, user_accounts in accounts_by_user.items():
                 account = next((acc for acc in user_accounts.values()
                                 if acc.get("market_scope") == market), None)
@@ -4137,6 +4143,7 @@ def snapshot_manual_accounts(now: datetime | None = None, db_path: str | None = 
                     continue
                 pending.append((int(uid), account, positions))
             if not pending:
+                _SNAPSHOT_DONE[market] = today
                 continue
             # 같은 시장의 여러 수동 계좌가 같은 종목을 들고 있어도 시세는 한 번만 부른다.
             symbols = sorted({position["ticker"] for _, _, rows in pending for position in rows})
@@ -4171,6 +4178,7 @@ def snapshot_manual_accounts(now: datetime | None = None, db_path: str | None = 
                 except Exception as exc:  # 계좌 하나 실패가 나머지를 막지 않는다
                     logger.warning("수동 계좌 자산 스냅샷 실패(user %s, %s): %s: %s", uid, market,
                                    type(exc).__name__, str(exc)[:160])
+                    failed = True
                     continue
                 _SNAPSHOTTED.add((aid, today))
                 created.append({"user_id": uid, "account_id": aid, "market": market,
@@ -4179,6 +4187,8 @@ def snapshot_manual_accounts(now: datetime | None = None, db_path: str | None = 
                                 "stock_value_krw": row["stock_value_krw"],
                                 "return_pct": row["return_pct"],
                                 "positions_count": len(positions)})
+            if not failed:
+                _SNAPSHOT_DONE[market] = today   # 다음 주기부터는 이 시장을 다시 보지 않는다
         if created:
             invalidate_status_cache(db_path)   # 수익률 차트(equity_history)가 든 상태 캐시
         return created
@@ -4657,6 +4667,7 @@ def clear_caches() -> None:
     broker.clear_cache()
     _AUTO_FAILURES.clear()
     _SNAPSHOTTED.clear()
+    _SNAPSHOT_DONE.clear()
     if extended_quotes and hasattr(extended_quotes, "clear_cache"):
         try:
             extended_quotes.clear_cache()

@@ -254,6 +254,18 @@ class OncePerDayTests(SnapshotCase):
         self.assertEqual([item["date"] for item in history], ["2026-12-15"])
         self.assertAlmostEqual(history[0]["total_value_krw"], 10_100_000.0)
 
+    def test_second_call_same_day_skips_the_account_read(self):
+        """그날 몫을 다 남기면 다음 주기에는 계좌·보유 조회조차 하지 않는다."""
+        self.kr_with_position()
+        self.set_mode("off")
+        paper_trading.snapshot_manual_accounts(
+            now=at(TUE, 15, 40), db_path=self.db_path,
+            price_fn=self.prices({"005930": 80_000}), fx_fn=self.fx())
+        with patch.object(paper_trading.paper_store, "accounts_bulk",
+                          side_effect=AssertionError("오늘 몫을 다 남겼으면 다시 읽지 않는다")):
+            self.assertEqual(paper_trading.snapshot_manual_accounts(
+                now=at(TUE, 17, 0), db_path=self.db_path), [])
+
     def test_next_trading_day_records_again(self):
         self.kr_with_position()
         self.set_mode("off")
