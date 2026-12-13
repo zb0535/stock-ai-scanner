@@ -598,10 +598,17 @@ function RankTrendCard({ rows, me, weeklyTop: weeklyTopProp, bestStock: bestStoc
     if (!list.length) return null;
     return list.reduce((best, row) => (Number(row.pnl_pct) > Number(best.pnl_pct) ? row : best));
   }, [rows, bestStockProp]);
-  // 기본은 나 + 상위 3명만 켜 두고, 칩으로 참여자를 더하고 끈다.
+  // 기본은 소수 참여자(6명 이하)면 전부, 많으면 나 + 상위 3명만 켜 두고 칩으로 더하고 끈다.
+  // v2.31 — 칩 클릭 후 Set이 들어와 activeIds.includes에서 화면이 크래시하던 버그를 Set으로 통일해 고침.
   const defaultIds = useMemo(() => {
-    const ids = ranked.slice(0, 3).map((row) => String(row.user_id));
-    if (me !== undefined && me !== null) ids.push(String(me));
+    const ids = new Set();
+    if (!ranked.length) return ids;
+    if (ranked.length <= 6) {
+      ranked.forEach((row) => ids.add(String(row.user_id)));
+      return ids;
+    }
+    ranked.slice(0, 3).forEach((row) => ids.add(String(row.user_id)));
+    if (me !== undefined && me !== null) ids.add(String(me));
     return ids;
   }, [ranked, me]);
   const [picked, setPicked] = useState(null);
@@ -612,7 +619,7 @@ function RankTrendCard({ rows, me, weeklyTop: weeklyTopProp, bestStock: bestStoc
     else next.add(id);
     setPicked(next);
   };
-  const visible = ranked.filter((row) => activeIds.includes(String(row.user_id)));
+  const visible = ranked.filter((row) => activeIds.has(String(row.user_id)));
   const chart = useMemo(() => {
     const byDate = new Map();
     visible.forEach((row) => {
@@ -671,7 +678,7 @@ function RankTrendCard({ rows, me, weeklyTop: weeklyTopProp, bestStock: bestStoc
 
       <div className="trend-chips" role="group" aria-label="수익률 추이 참여자">
         {ranked.map((row, index) => {
-          const on = activeIds.includes(String(row.user_id));
+          const on = activeIds.has(String(row.user_id));
           return (
             <button
               key={row.user_id}
@@ -711,7 +718,11 @@ function RankTrendCard({ rows, me, weeklyTop: weeklyTopProp, bestStock: bestStoc
                   dataKey={`u${row.user_id}`}
                   name={nicknameOf(row)}
                   stroke={TREND_COLORS[index % TREND_COLORS.length]}
-                  dot={false}
+                  // 하루치 기록뿐인 참여자(예: 새로 온 ㅊ민우)는 점이 없으면 선도 안 보이므로 점을 찍는다.
+                  dot={chart.length <= 2 || row.history.length < 2
+                    ? { r: 3, strokeWidth: 0, fill: TREND_COLORS[index % TREND_COLORS.length] }
+                    : false}
+                  activeDot={{ r: 4 }}
                   strokeWidth={2.2}
                   connectNulls
                 />
