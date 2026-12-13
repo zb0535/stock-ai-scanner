@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -28,6 +29,7 @@ import paper_store  # noqa: E402
 import paper_trading  # noqa: E402
 
 SEED = 1_000_000.0
+KST = timezone(timedelta(hours=9))
 
 
 def admin_headers(db_path=None):
@@ -655,6 +657,44 @@ class PrewarmTests(StatusCase):
         self.assertEqual(ids[0], paper_store.DEFAULT_USER_ID)
         self.assertEqual(len(ids), 2, "상한을 넘지 않는다")
         self.assertIn(second["id"], ids, "최근에 뜨던 유저를 먼저 예열한다")
+
+    def _age_user(self, user_id: int, days: int = 30) -> None:
+        """그 유저를 '오래 접속 안 한' 상태로 만든다 — 가입·마지막 로그인을 과거로."""
+        stamp = (datetime.now(KST) - timedelta(days=days)).isoformat(timespec="seconds")
+        with paper_auth._connection(self.db_path, write=True) as (conn, backend):
+            conn.execute(paper_store._sql(
+                f"UPDATE {paper_auth.TABLE_USERS} SET last_login_at = ?, created_at = ?"
+                " WHERE id = ?", backend), (stamp, stamp, int(user_id)))
+
+    def test_warm_user_ids_skips_users_idle_longer_than_window(self):
+        """v2.27 — 최근 72시간 안에 뜨지 않은 계정은 예열 대상에서 뺀다(CPU를 지금 쓰는 사람에게)."""
+        paper_auth.ensure_admin(self.db_path)
+        active = paper_auth.create_user("활성", "1234", self.db_path)
+        paper_auth.authenticate("활성", "1234", self.db_path)
+        idle = paper_auth.create_user("오래됨", "1234", self.db_path)
+        self._age_user(idle["id"])
+        ids = paper_trading._warm_user_ids(self.db_path)
+        self.assertEqual(ids[0], paper_store.DEFAULT_USER_ID, "관리자는 항상 예열")
+        self.assertIn(active["id"], ids)
+        self.assertNotIn(idle["id"], ids, "오래 안 뜬 계정은 예열하지 않는다")
+
+    def test_warm_once_does_not_touch_idle_users(self):
+        paper_auth.ensure_admin(self.db_path)
+        idle = paper_auth.create_user("오래됨", "1234", self.db_path)
+        self._age_user(idle["id"])
+        self.assertTrue(paper_trading._warm_once(self.db_path))
+        self.assertIsNotNone(paper_trading._cached_snapshot(self.db_path), "관리자는 예열")
+        self.assertIsNone(paper_trading._cached_snapshot(self.db_path, idle["id"]),
+                          "오래 안 뜬 계정은 예열하지 않는다")
+
+    def test_warm_active_window_can_be_disabled(self):
+        """`STATUS_WARM_ACTIVE_HOURS=0`이면 예전처럼 접속 창 없이 상한까지 예열한다."""
+        paper_auth.ensure_admin(self.db_path)
+        idle = paper_auth.create_user("오래됨", "1234", self.db_path)
+        self._age_user(idle["id"])
+        with patch.object(paper_trading, "STATUS_WARM_ACTIVE_HOURS", 0.0):
+            ids = paper_trading._warm_user_ids(self.db_path)
+        self.assertIn(idle["id"], ids)
 
 
 if __name__ == "__main__":

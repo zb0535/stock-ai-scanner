@@ -40,10 +40,12 @@
 - 미국 계좌: 06:20 ~ 08:20 KST(미국 정규장 마감 16:00 ET = KST 05:00~06:00 + 여유) — 미국 종목만
 - **늦은 실행 차단**: 예정 시각에서 `AUTO_MAX_LATE_MIN`(기본 120분)을 넘겨 깨어난 서버는
   그날 몫을 건너뛴다(장이 한참 지난 시세로 뒤늦게 사고파는 일을 막는다)
-- **주말 제외**: `is_auto_trading_day()`가 그 시장의 요일을 보고 토·일에는 자동 실행을 건너뛴다
-  (한국은 KST 월~금, 미국은 **미국 동부시간** 월~금 — 한국 토요일 06:20은 미국 금요일 장 마감이다).
-  요일은 `now`가 아니라 **그날의 자동 실행 시각**(한국 15:40·미국 06:20)으로 판정한다 — 미국
-  계좌가 KST 월요일 오후(ET 월요일 새벽·장 닫힘)에 밀린 몫을 뒤늦게 사는 일이 없다.
+- **주말·휴장일 제외**: `is_auto_trading_day()`가 그 시장의 요일과 **거래소 휴장일**
+  (`market_calendar` — KRX·NYSE/NASDAQ 2026~2027 공휴일·대체공휴일·연말 휴장)을 보고
+  자동 실행을 건너뛴다(한국은 KST 월~금, 미국은 **미국 동부시간** 월~금 — 한국 토요일
+  06:20은 미국 금요일 장 마감이다). 요일·날짜는 `now`가 아니라 **그날의 자동 실행 시각**
+  (한국 15:40·미국 06:20)으로 판정한다 — 미국 계좌가 KST 월요일 오후(ET 월요일 새벽·장
+  닫힘)에 밀린 몫을 뒤늦게 사는 일이 없다.
 `start_auto()`가 5분 간격으로 이 함수를 확인해 시장별로 하루 한 번씩 실행한다(`PAPER_AUTO=0`으로 끔).
 수동 `POST /api/paper/run`은 `force`를 주면 요일과 상관없이 같은 날에도 다시 돈다.
 """
@@ -68,6 +70,7 @@ import extended_quotes
 import fcm
 import history_store
 import kospi200_scanner
+import market_calendar
 import memory_guard
 import naver_finance
 import paper_auth
@@ -173,10 +176,16 @@ STATUS_STALE_SEC = float(os.environ.get("PAPER_STATUS_STALE", "180"))
 # 너무 오래된 것은 그대로 보여주지 않는다. 0 이하면 상한 없음.
 STATUS_MAX_STALE_SEC = float(os.environ.get("PAPER_STATUS_MAX_STALE", "900"))
 RANK_TTL = float(os.environ.get("PAPER_RANK_TTL", "90"))
+# v2.27 — 예열 주기 60초 → 180초. Render 0.1 vCPU에서 60초마다 전 유저의 스냅샷을 다시
+# 만들면 시세·DB 조회가 앱 첫 진입과 겹쳐 오히려 느려졌다. 3분 주기 + 아래 '최근 접속 유저만'
+# 조건이면 첫 진입은 3분 안쪽의 캐시(또는 stale-while-revalidate)를 받고, CPU는 한가할 때 쓴다.
 STATUS_WARM_DELAY = float(os.environ.get("PAPER_STATUS_WARM_DELAY", "20"))
-STATUS_WARM_INTERVAL = float(os.environ.get("PAPER_STATUS_WARM_INTERVAL", "60"))
+STATUS_WARM_INTERVAL = float(os.environ.get("PAPER_STATUS_WARM_INTERVAL", "180"))
 # 주기 예열이 한 번에 돌 유저 수 상한(기본 관리자 포함). 유저가 늘어도 한 주기가 길어지지 않게.
-STATUS_WARM_USERS = max(1, int(os.environ.get("PAPER_STATUS_WARM_USERS", "12")))
+STATUS_WARM_USERS = max(1, int(os.environ.get("PAPER_STATUS_WARM_USERS", "4")))
+# 예열 대상이 되는 '최근 접속' 창(시간). 이보다 오래 앱을 안 연 계정은 예열하지 않는다 —
+# 그 계정은 열 때 한 번 느린 대신, 서버는 지금 쓰는 사람의 요청에 CPU를 쓴다.
+STATUS_WARM_ACTIVE_HOURS = max(0.0, float(os.environ.get("PAPER_STATUS_WARM_ACTIVE_HOURS", "72")))
 _STATUS_CACHE: dict[str, dict] = {}       # 키 -> {"ts": float, "snapshot": dict}
 _STATUS_LOCK = threading.Lock()
 _STATUS_BUILD_LOCK = threading.Lock()
@@ -814,6 +823,48 @@ def _ai_decide(prompt: str, ai_call) -> tuple[dict | None, str]:
     return data, "gemini"
 
 
+def candidate_rank(candidates: list[dict] | None, symbol: str) -> tuple[int | None, int]:
+    """후보 풀에서 그 종목의 **quant_score 내림차순 순위**(1부터)와 전체 후보 수.
+
+    화면·알림에 "후보 10종목 중 2위"를 적기 위한 값이다. 후보 목록은 이미 점수 순으로
+    오지만, 정렬을 다시 계산해 순서가 바뀌어도 순위가 틀리지 않게 한다. 점수가 없는
+    후보는 맨 뒤로 보낸다. 후보에 없으면 `(None, 전체 수)`.
+    """
+    rows = [row for row in (candidates or [])
+            if isinstance(row, dict) and row.get("ticker")]
+    total = len(rows)
+    if not rows:
+        return None, 0
+    target = str(symbol or "").strip().upper()
+
+    def score_of(row: dict) -> float:
+        value = _num(row.get("quant_score"))
+        return value if value is not None else float("-inf")
+
+    ordered = sorted(rows, key=score_of, reverse=True)
+    for index, row in enumerate(ordered, 1):
+        if str(row.get("ticker") or "").strip().upper() == target:
+            return index, total
+    return None, total
+
+
+def buy_reason_with_rank(reason: str, rank: int | None, total: int,
+                         score=None) -> str:
+    """매수 사유 앞에 **후보 순위**를 붙인다 — `[후보 10종목 중 2위 · quant 88] 정배열 상승`.
+
+    순위를 모르면 사유만 그대로 돌려준다(지어내지 않는다). 저장 `reason`은 400자 한도다.
+    """
+    text = " ".join(str(reason or "").split()).strip()
+    if not rank or total <= 0:
+        return text
+    head = f"[후보 {total}종목 중 {rank}위"
+    value = _num(score)
+    if value is not None:
+        head += f" · quant {value:g}"
+    head += "]"
+    return f"{head} {text}".strip()
+
+
 def _quant_plan(candidates: list[dict], cash_krw: float, held: set[str],
                 total_value_krw: float, blocked: set[str] | None = None) -> list[dict]:
     """AI가 없을 때: 정량 점수 상위 종목을 균등 배분(최대 3종목, 종목 상한 준수).
@@ -835,8 +886,11 @@ def _quant_plan(candidates: list[dict], cash_krw: float, held: set[str],
         {
             "ticker": str(row.get("ticker") or "").upper(),
             "amount_krw": round(amount, 2),
-            "reason": (f"AI 판단 없이 서버 정량 점수 {row.get('quant_score')} 기준 "
-                       f"({', '.join(str(s) for s in (row.get('signals') or [])[:4]) or '지표 기준'})"),
+            "reason": buy_reason_with_rank(
+                f"AI 판단 없이 서버 정량 점수 {row.get('quant_score')} 기준 "
+                f"({', '.join(str(s) for s in (row.get('signals') or [])[:4]) or '지표 기준'})",
+                *candidate_rank(candidates, str(row.get("ticker") or "")),
+                score=row.get("quant_score")),
         }
         for row in picks
     ]
@@ -1907,9 +1961,18 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
             continue
         fraction = _num(item.get("fraction"))
         fraction = 1.0 if fraction is None else max(0.05, min(1.0, fraction))
-        reason = str(item.get("reason") or "AI 판단 매도")[:300]
+        # v2.27 — 매도 사유를 **누가 왜 팔았는지** 알 수 있게 남긴다: 규칙(손절·분할 익절·
+        # 트레일링 스탑)은 규칙 문구에 이미 근거가 들어 있고, AI 판단 매도는 앞에 표식을 붙인다.
+        raw_reason = " ".join(str(item.get("reason") or "").split()).strip()
+        item_source = item.get("source") or ai_source
+        if item_source == "rule":
+            reason = (raw_reason or "서버 자동 매도 규칙")[:300]
+        elif raw_reason:
+            reason = f"AI 매도 판단: {raw_reason}"[:300]
+        else:
+            reason = "AI 판단 매도"
         result = _execute_sell(position, price, fx_rate, fraction, reason, run_id,
-                               item.get("source") or ai_source, db_path, account_id)
+                               item_source, db_path, account_id)
         if not result.trade:
             skipped.append({"ticker": symbol, "reason": _order_skip_reason(result, "매도")})
             continue
@@ -1942,11 +2005,12 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
         notes.append("AI가 매수를 건너뛰었습니다(관망·현금 보유) — 정량 폴백으로 사지 않습니다.")
     if ai_buys:
         held_after = {p["ticker"] for p in paper_store.list_positions(db_path, account_id)}
+        pool_rows = [row for market in targets for row in candidates.get(market) or []]
+        pool = {row["ticker"]: row for row in pool_rows}
         for item in ai_buys:
             symbol = str(item.get("ticker") or "").strip().upper()
             if not symbol:
                 continue
-            pool = {row["ticker"]: row for market in targets for row in candidates.get(market) or []}
             if symbol not in pool:
                 skipped.append({"ticker": symbol, "reason": "후보 목록에 없는 종목(매수 무시)"})
                 continue
@@ -1959,7 +2023,11 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
                 continue
             row = pool[symbol]
             buy_plan.append({"ticker": symbol, "amount_krw": amount,
-                             "reason": str(item.get("reason") or "AI 판단 매수")[:300],
+                             # v2.27 — AI가 고른 종목이 후보 몇 위였는지까지 사유에 남긴다.
+                             "reason": buy_reason_with_rank(
+                                 item.get("reason") or "AI 판단 매수",
+                                 *candidate_rank(pool_rows, symbol),
+                                 score=row.get("quant_score"))[:300],
                              "row": row, "source": ai_source})
     elif allow_buys and decision is None:
         combined = [row for market in targets for row in candidates.get(market) or []]
@@ -2413,12 +2481,29 @@ def warm_status_cache(delay: float | None = None) -> None:
     threading.Thread(target=_work, name="paper-status-warm", daemon=True).start()
 
 
-def _warm_user_ids(db_path: str | None = None) -> list[int]:
-    """예열할 모의투자 유저 — 기본 관리자를 맨 앞에, 그다음 **가입 유저**를
-    최근 로그인 순으로 `STATUS_WARM_USERS`명까지.
+def _activity_stamp(value) -> datetime | None:
+    """`last_login_at`·`created_at` 문자열 → KST 인식 datetime. 비었거나 이상하면 None."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        stamp = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:   # 시간대 없는 값은 저장 기준(KST)으로 본다
+        stamp = stamp.replace(tzinfo=KST)
+    return stamp
 
-    예전엔 1번(관리자)만 데워서 지인 계정(`user_id=8` 등)은 앱을 열 때마다 Neon 조회·
-    시세·환율을 처음부터 기다렸다. 유저 목록은 한 번의 가벼운 조회로 가져온다.
+
+def _warm_user_ids(db_path: str | None = None) -> list[int]:
+    """예열할 모의투자 유저 — 기본 관리자를 맨 앞에, 그다음 **최근 접속한 유저**만
+    최근 순으로 `STATUS_WARM_USERS`명까지.
+
+    v2.27 — 가입 유저 전부(12명)를 3분마다 다시 데우면 Render 0.1 vCPU에서 시세·DB 조회가
+    앱 첫 진입과 겹쳤다. 이제 `STATUS_WARM_ACTIVE_HOURS`(기본 72시간) 안에 앱을 열었거나
+    계정을 만든 유저만 대상으로 한다(마지막 로그인이 없으면 가입 시각으로 본다). 그 밖의
+    계정은 앱을 열 때 첫 요청에서 한 번 만들어질 뿐, 서버가 미리 돌려 주지 않는다.
+    `STATUS_WARM_ACTIVE_HOURS=0`이면 예전처럼 창을 두지 않는다.
     """
     admin = paper_store.DEFAULT_USER_ID
     try:
@@ -2426,7 +2511,9 @@ def _warm_user_ids(db_path: str | None = None) -> list[int]:
     except Exception as exc:  # 사용자 조회 실패는 관리자 예열만 하고 넘어간다
         logger.warning("예열 대상 유저 조회 실패: %s: %s", type(exc).__name__, str(exc)[:160])
         return [admin]
-    others: list[tuple[str, int]] = []
+    cutoff = (datetime.now(KST) - timedelta(hours=STATUS_WARM_ACTIVE_HOURS)
+              if STATUS_WARM_ACTIVE_HOURS > 0 else None)
+    others: list[tuple[float, int]] = []
     for row in users or []:
         try:
             uid = int((row or {}).get("id") or 0)
@@ -2434,7 +2521,11 @@ def _warm_user_ids(db_path: str | None = None) -> list[int]:
             continue
         if uid <= 0 or uid == admin:
             continue
-        others.append((str((row or {}).get("last_login_at") or ""), uid))
+        seen = _activity_stamp((row or {}).get("last_login_at")) or \
+            _activity_stamp((row or {}).get("created_at"))
+        if cutoff is not None and (seen is None or seen < cutoff):
+            continue   # 오래 안 뜬 계정 — 지금 쓰는 사람의 CPU를 뺏지 않는다
+        others.append((seen.timestamp() if seen else 0.0, uid))
     others.sort(reverse=True)          # 최근에 앱을 뜨던 유저를 먼저
     ordered = [admin] + [uid for _, uid in others]
     return ordered[:STATUS_WARM_USERS]
@@ -2479,12 +2570,14 @@ def _warm_user_once(db_path: str | None, user_id: int) -> bool:
 
 
 def _warm_once(db_path: str | None = None) -> bool:
-    """캐시가 비었거나 TTL이 지난 스냅샷을 유저별로 새로 만들어 둔다. 실패는 삼킨다.
+    """캐시가 비었거나 TTL이 지난 스냅샷을 **최근 접속 유저만** 새로 만들어 둔다. 실패는 삼킨다.
 
-    v2.23: **기본 관리자(1번)만이 아니라 실제로 계좌를 쓰는 유저 전부**를 예열한다 —
-    예전엔 1번만 데워져 지인 계정은 앱을 열 때마다 Neon 조회·시세·환율을 기다렸다.
-    같은 종목 시세·환율은 `realtime_quotes`·`fx` 캐시를 타므로 유저가 늘어도 늘어난 만큼
-    느려지지는 않는다(추가 유저는 메모리 여유가 있을 때만, 최대 `STATUS_WARM_USERS`명).
+    v2.23: 기본 관리자(1번)만이 아니라 실제로 계좌를 쓰는 유저도 예열한다 — 예전엔 1번만
+    데워져 지인 계정은 앱을 열 때마다 Neon 조회·시세·환율을 기다렸다.
+    v2.27: 그 대상을 **최근 `STATUS_WARM_ACTIVE_HOURS`(72시간) 안에 접속한 유저**로 줄이고
+    주기를 3분으로 늘렸다. 12명 전부를 1분마다 다시 데우면 0.1 vCPU에서 앱 첫 진입과
+    CPU가 겹쳐 오히려 느려졌기 때문이다. 같은 종목 시세·환율은 캐시를 타므로 유저가 몇 명
+    더 늘어도 한 주기가 크게 길어지지 않고, 남은 유저는 첫 요청에서 한 번만 만들어진다.
 
     같은 주기로 지인 랭킹도 미리 계산해 둔다 — 사용자가 랭킹 카드를 열 때 시세·DB를
     기다리지 않고 `PAPER_RANK_TTL`(90초) 안의 결과를 바로 받는다.
@@ -2518,10 +2611,10 @@ def _warm_once(db_path: str | None = None) -> bool:
 
 
 def start_status_warm(delay: float | None = None, interval: float | None = None) -> bool:
-    """기동 뒤 상태 스냅샷을 **주기적으로** 미리 채운다 — 앱을 열 때마다 기다리지 않게.
+    """기동 뒤 상태 스냅샷을 **주기적으로** 미리 채운다 — 앱을 열 때 기다리지 않게.
 
-    기본은 20초 뒤 시작해 `PAPER_STATUS_WARM_INTERVAL`(60초)마다 한 번. 백그라운드에서
-    만들어 두므로 사용자 요청은 캐시를 바로 받는다(가장 오래된 값도 1분 안쪽).
+    기본은 20초 뒤 시작해 `PAPER_STATUS_WARM_INTERVAL`(v2.27부터 180초)마다 한 번. 백그라운드에서
+    만들어 두므로 사용자 요청은 캐시를 바로 받는다(가장 오래된 값도 3분 안쪽).
     `PAPER_STATUS_PREWARM=0`이면 시작하지 않는다 — 단위 테스트·로컬 실행용.
     """
     if (os.environ.get("PAPER_STATUS_PREWARM") or "1").strip() in ("0", "false", "False"):
@@ -3057,19 +3150,22 @@ def auto_max_late_min() -> int:
 
 
 def is_auto_trading_day(market: str, now: datetime | None = None) -> bool:
-    """그 시장의 자동 매매를 오늘 돌릴 요일인가 — 주말에는 자동 스케줄러를 건너뛴다.
+    """그 시장의 자동 매매를 오늘 돌릴 날인가 — 주말·증시 휴장일에는 자동 스케줄러를 건너뛴다.
 
-    - `KR`: KST 기준 월~금(`weekday() < 5`). 토·일은 자동 실행하지 않는다.
-    - `US`: **미국 동부시간** 기준 월~금(`eastern.weekday() < 5`). KST와 요일이 어긋나므로
-      KST 토요일 06:20은 미국 금요일 장 마감(ET 금 16:20)이라 실행하고(`True`),
-      KST 일요일 06:20(ET 토요일)·KST 월요일 06:20(ET 일요일)은 건너뛴다(`False`).
+    - `KR`: KST 기준 월~금이면서 **한국거래소 휴장일이 아닌 날**. 휴장일은 공휴일·대체공휴일
+      뿐 아니라 근로자의 날(5/1)·전국동시지방선거(2026-06-03)·연말 휴장(12/31)처럼 증시만
+      쉬는 날을 포함한다(`market_calendar`).
+    - `US`: **미국 동부시간** 기준 월~금이면서 **NYSE/NASDAQ 휴장일이 아닌 날**(성금요일 포함).
+      KST와 요일이 어긋나므로 KST 토요일 06:20은 미국 금요일 장 마감(ET 금 16:20)이라
+      실행하고(`True`), KST 일요일 06:20(ET 토요일)·KST 월요일 06:20(ET 일요일)은 건너뛴다.
+      ET 금요일이 휴장(추수감사절 다음 날이 아닌 성금요일 등)이면 그 KST 토요일 몫도 건너뛴다.
 
     수동 실행(`trigger="manual"`·`force=True`)은 이 함수를 보지 않고 언제나 돈다 —
     여기서는 자동 스케줄러(`auto_due_markets`·`auto_due_accounts`)만 막는다.
 
     스케줄러는 `now`가 아니라 **그날의 자동 실행 시각**(예: 미국 06:20)을 넣어 부른다.
     그래야 KST 월요일 낮(ET 월요일 새벽·장 닫힘)처럼, 전날 밀린 미국 몫을 장이
-    닫힌 시각에 뒤늦게 사는 일이 없다 — 그날 몫은 그날 실행 시각의 요일로 정한다.
+    닫힌 시각에 뒤늦게 사는 일이 없다 — 그날 몫은 그날 실행 시각의 요일·날짜로 정한다.
     모르는 시장 값은 기존 동작을 지키려고 막지 않는다(`True`).
     """
     current = now or datetime.now(KST)
@@ -3077,9 +3173,11 @@ def is_auto_trading_day(market: str, now: datetime | None = None) -> bool:
         current = current.replace(tzinfo=KST)
     scope = str(market or "").strip().upper()
     if scope == "KR":
-        return current.astimezone(KST).weekday() < 5
+        day = current.astimezone(KST).date()
+        return day.weekday() < 5 and not market_calendar.is_market_holiday("KR", day)
     if scope == "US":
-        return current.astimezone(US_EASTERN).weekday() < 5
+        day = current.astimezone(US_EASTERN).date()
+        return day.weekday() < 5 and not market_calendar.is_market_holiday("US", day)
     return True
 
 

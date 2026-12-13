@@ -237,6 +237,20 @@ def _sell_body(trade: dict) -> str:
     return f"순손익 {_won_signed(realized)}{pct_text}"
 
 
+def _reason_snippet(trade: dict, limit: int = 110) -> str:
+    """체결 사유 한 줄 — 알림 본문에 붙일 수 있게 공백을 다듬고 자른다(없으면 빈 문자열).
+
+    v2.27 — 매수는 `[후보 10종목 중 2위 · quant 88] …`, 매도는 `손절 기준(-5%) …`·
+    `AI 매도 판단: …` 꼴로 `paper_trades.reason`에 저장되므로, 알림에도 그대로 보여 준다.
+    """
+    text = " ".join(str(trade.get("reason") or "").split()).strip()
+    if not text:
+        return ""
+    if len(text) > limit:
+        text = text[:limit - 1].rstrip() + "…"
+    return text
+
+
 def _account_badge(markets: list[str]) -> str:
     """체결 시장 → 계좌 구분 표식(`[미국]` / `[한국]` / `[미국+한국]`)."""
     labels = {"US": "미국", "KR": "한국"}
@@ -268,13 +282,20 @@ def build_fill_message(sells: list[dict] | None, buys: list[dict] | None) -> dic
     if len(trades) == 1:
         trade = trades[0]
         name = _display_name(trade)
+        why = _reason_snippet(trade)
         if str(trade.get("side") or "").upper() == "SELL":
-            return {"title": f"{head}AI 매도 체결 · {name}",
-                    "body": account_text + _sell_body(trade), "data": data}
+            body = account_text + _sell_body(trade)
+            if why:
+                body += f"\n{why}"
+                data["reason"] = why
+            return {"title": f"{head}AI 매도 체결 · {name}", "body": body, "data": data}
         body = f"{_shares(trade.get('shares'))}주 · {_won(trade.get('amount_krw'))}"
         fee = float(trade.get("fee_krw") or 0.0)
         if fee > 0:
             body += f" (수수료 {_won(fee)})"
+        if why:
+            body += f"\n{why}"
+            data["reason"] = why
         return {"title": f"{head}AI 매수 체결 · {name}",
                 "body": account_text + body, "data": data}
 
@@ -288,6 +309,15 @@ def build_fill_message(sells: list[dict] | None, buys: list[dict] | None) -> dic
         detail = (f"매수 {_won(sum(_settle_krw(t) for t in buy_rows))} · "
                   f"매도 {_won(sum(_settle_krw(t) for t in sell_rows))}")
     body = f"{_display_name(trades[0])} 외 {len(trades) - 1}건 {detail}"
+    # 사유가 하나라도 있으면 종목별로 한 줄씩 붙인다(최대 3건) — 여러 건이 체결된 날에도
+    # "왜 샀는지·왜 팔았는지"가 알림 안에서 보이게.
+    why_lines = [f"· {_display_name(t)} {'매도' if str(t.get('side') or '').upper() == 'SELL' else '매수'}"
+                 f" — {why}" for t in trades[:3]
+                 for why in [_reason_snippet(t, 90)] if why]
+    if why_lines:
+        body += "\n" + "\n".join(why_lines)
+        if len(trades) > 3:
+            body += f"\n· 외 {len(trades) - 3}건"
     return {"title": f"{head}AI 모의투자 {len(trades)}건 체결",
             "body": account_text + body, "data": data}
 
@@ -410,6 +440,10 @@ def build_price_alert_message(orders: list[dict] | None, market: str | None = No
         body += f" 외 {len(rows) - 3}건"
     if len(body) > PRICE_ALERT_BODY_MAX:
         body = body[:PRICE_ALERT_BODY_MAX - 1].rstrip() + "…"
+    if len(rows) == 1:   # v2.27 — 한 건이면 왜 사/팔라는 건지(순위·사유)도 같이 보여 준다
+        why = _reason_snippet(rows[0], 90)
+        if why:
+            body += f"\n{why}"
     buys = sum(1 for order in rows if str(order.get("side") or "").upper() == "BUY")
     sells = len(rows) - buys
     if len(rows) == 1:
