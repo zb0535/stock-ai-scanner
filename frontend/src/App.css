@@ -50,6 +50,8 @@ body {
     "Segoe UI", "Malgun Gothic", "Noto Sans KR", sans-serif;
   font-size: 15px;
   line-height: 1.6;
+  word-break: keep-all;
+  overflow-wrap: break-word;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
@@ -1381,7 +1383,9 @@ tbody tr:hover {
 }
 
 .run-btn:disabled {
-  opacity: 0.6;
+  color: var(--faint);
+  background: var(--surface-3);
+  box-shadow: none;
   cursor: wait;
   transform: none;
 }
@@ -1707,7 +1711,8 @@ tbody tr:hover {
 }
 
 .paper-table td.reason {
-  max-width: 330px;
+  min-width: 240px;
+  max-width: 340px;
   white-space: normal;
   color: var(--muted);
   font-size: 12.5px;
@@ -4269,10 +4274,10 @@ textarea:focus {
 
 .auction-countdown.idle strong {
   font-size: 31px;
-  background: linear-gradient(135deg, #64748b, #94a3b8);
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
+  background: none;
+  -webkit-background-clip: border-box;
+  background-clip: border-box;
+  color: #475569;
 }
 
 .auction-countdown em {
@@ -4503,7 +4508,7 @@ textarea:focus {
 
 .auction-stats {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(178px, 1fr));
   gap: 10px;
 }
 
@@ -5857,6 +5862,16 @@ textarea:focus {
   .q-table table {
     min-width: 300px;
   }
+  .paper-table td.reason {
+    min-width: 200px;
+    max-width: 240px;
+    font-size: 12px;
+  }
+  /* 가로로 더 있을 때만 오른쪽을 살짝 흐리게 — 스크롤 가능하다는 표시 */
+  .table-scroll {
+    mask-image: linear-gradient(to right, #000 94%, rgba(0, 0, 0, 0.35) 100%);
+    -webkit-mask-image: linear-gradient(to right, #000 94%, rgba(0, 0, 0, 0.35) 100%);
+  }
 
   /* 모달 · 시트 */
   .modal-backdrop,
@@ -5908,7 +5923,11 @@ textarea:focus {
     padding: 16px 15px 22px;
   }
   .paper-modal-head {
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
+    align-items: flex-start;
+  }
+  .paper-modal-head > div:first-child {
+    min-width: 0;
   }
   .trades-modal-actions {
     flex-direction: column;
@@ -6063,6 +6082,11 @@ textarea:focus {
   .auction-hero h2 {
     font-size: 21px;
   }
+  .auction-kicker {
+    font-size: 10.5px;
+    letter-spacing: 0.06em;
+    line-height: 1.5;
+  }
   .auction-hero p {
     font-size: 13px;
   }
@@ -6167,7 +6191,8 @@ textarea:focus {
 
 @media (max-width: 420px) {
   .app-tab {
-    flex: 1 1 100%;
+    padding: 10px 6px;
+    font-size: 12px;
   }
   .auction-timeline li {
     grid-template-columns: minmax(0, 1fr) auto;

@@ -1579,7 +1579,7 @@ export default function PaperTradingView({ session, onUnauthorized }) {
               onClick={() => setMarket(row.market)}
             >
               <span className="paper-compare-label">
-                {row.label || row.market} 계좌
+                {String(row.label || row.market).toUpperCase()} 계좌
                 {row.auto_enabled === false && <em className="sub">자동 꺼짐</em>}
               </span>
               <strong>{won(row.total_value_krw)}</strong>
