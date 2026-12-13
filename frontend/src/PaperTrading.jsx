@@ -2180,7 +2180,7 @@ export default function PaperTradingView({ session, onUnauthorized }) {
                   contentStyle={{ background: "#ffffff", border: "1px solid #e3e9f2", borderRadius: "12px", color: "#0f172a", boxShadow: "0 10px 26px -14px rgba(15, 23, 42, 0.3)" }}
                   formatter={(value) => [won(value), "총 자산"]}
                 />
-                <ReferenceLine y={account?.initial_cash_krw} stroke="#cbd5e1" strokeDasharray="4 4" />
+                <ReferenceLine y={account?.initial_cash_krw} stroke="#94a3b8" strokeDasharray="4 4" />
                 <Line type="monotone" dataKey="total" stroke="#4f46e5" dot={false} strokeWidth={2.2} />
               </LineChart>
             </ResponsiveContainer>
