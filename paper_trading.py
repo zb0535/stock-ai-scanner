@@ -4027,6 +4027,165 @@ def _is_hold_run(result: dict | None) -> bool:
     return bool(result.get("hold"))
 
 
+# --- 수동 계좌 자산 스냅샷 ----------------------------------------------------
+
+# 수동(AI 끄기) 계좌의 하루 한 번 스냅샷 — 같은 프로세스에서 이미 남긴 `(계좌 id, 날짜)`는
+# DB를 다시 보지 않고 건너뛴다. 재기동하면 비지만, 그때는 DB의 오늘 행을 보고 판단한다.
+_SNAPSHOTTED: set[tuple[int, str]] = set()
+_SNAPSHOT_LOCK = threading.Lock()
+
+
+def snapshot_markets(now: datetime | None = None) -> list[str]:
+    """지금 수동 계좌 자산 스냅샷을 남길 시장 — 그 시장 장 마감 시각이 지났고 오늘 장이 열린 날.
+
+    `auto_due_markets`와 달리 **늦은 실행 상한(2시간)을 두지 않는다**. 스냅샷은 주문이 아니고
+    장 마감 뒤에는 그날 종가가 그대로 남아 있어서, 서버가 늦게 깨어났다고 그날 자산 기록까지
+    빠지면 차트 선이 끊긴다. 휴장일·주말은 자동 실행과 같은 기준(`is_auto_trading_day`)으로 건너뛴다.
+    """
+    current = now or datetime.now(KST)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=KST)
+    current = current.astimezone(KST)
+    minutes = current.hour * 60 + current.minute
+    out: list[str] = []
+    for market in ACCOUNT_ORDER:
+        hour, minute = RUN_AT[market]
+        if minutes < hour * 60 + minute:
+            continue
+        if not is_auto_trading_day(market, current.replace(hour=hour, minute=minute,
+                                                          second=0, microsecond=0)):
+            continue
+        out.append(market)
+    return out
+
+
+def _snapshot_exists(account_id: int, day: str, db_path: str | None = None,
+                     positions: list[dict] | None = None) -> bool:
+    """그 계좌에 `day` 자산 스냅샷이 이미 있나 — '진짜 스냅샷'만 인정한다.
+
+    계좌를 만들 때 `init_store`·상태 스냅샷이 **시드 시점 행**(현금=총자산·주식 0)을 오늘
+    날짜로 하나 넣어 둔다. 그 행을 스냅샷으로 오인하면 오늘 보유 종목 평가액이 빠진 채로
+    하루가 끝나므로, 보유 종목이 있는데 주식 평가액이 0인 행은 시드 행으로 보고 다시 쓴다.
+    조회 실패는 '없음'으로 보고 남긴다.
+    """
+    try:
+        rows = paper_store.equity_history(2, db_path, account_id)
+    except Exception as exc:
+        logger.warning("수동 계좌 스냅샷 확인 실패(계좌 %s): %s: %s", account_id,
+                       type(exc).__name__, str(exc)[:160])
+        return False
+    for row in rows:
+        if str(row.get("date") or "")[:10] != day:
+            continue
+        seeded = bool(positions) and abs(float(row.get("stock_value_krw") or 0.0)) < 0.01
+        return not seeded       # 시드 행이면 '아직 없음'으로 본다(다시 기록)
+    return False
+
+
+def snapshot_manual_accounts(now: datetime | None = None, db_path: str | None = None,
+                             price_fn=None, fx_fn=None) -> list[dict]:
+    """AI를 끈(수동) 계좌도 장 마감 뒤 하루 한 번 자산 기록을 남긴다 — `record_equity`만.
+
+    매수·매도 주문, AI 호출, 푸시, `last_run_*_date` 갱신은 **하지 않는다**. 수동 계좌가
+    AI 실행 이력·관망 알림에 끼어들면 "오늘 AI가 돌았다"는 표시가 잘못 남기 때문이다.
+    하는 일은 세 가지뿐이다: 보유 종목 현재가 한 번 조회(같은 시장 계좌는 한 번에 묶어서),
+    현금 + 평가액 계산, `record_equity` 쓰기. 같은 날짜 행은 `record_equity`가 덮어쓰므로
+    하루 한 번만 쓰고, 이미 오늘 행이 있으면 시세 조회도 하지 않는다.
+
+    반환은 남긴 기록 목록(관측·테스트용). 계좌 하나가 실패해도 나머지는 그대로 남긴다.
+    """
+    current = now or datetime.now(KST)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=KST)
+    current = current.astimezone(KST)
+    today = current.date().isoformat()
+    markets = snapshot_markets(current)
+    if not markets:
+        return []
+    if not _SNAPSHOT_LOCK.acquire(blocking=False):
+        return []          # 다른 스레드가 이미 남기는 중 — 다음 주기(5분)에 하면 된다
+    try:
+        price_fn = price_fn or default_prices
+        fx_fn = fx_fn or get_usd_krw
+        try:
+            # 계좌·보유 종목을 **연결 1회**로 읽는다 — 원격 DB 왕복도, 계좌를 새로 만드는 쓰기도 없다.
+            book = paper_store.accounts_bulk(db_path)
+        except Exception as exc:  # 저장소 장애 — 이번 주기는 건너뛴다
+            logger.warning("수동 계좌 스냅샷 계좌 조회 실패: %s: %s", type(exc).__name__,
+                           str(exc)[:160])
+            return []
+        accounts_by_user = book.get("accounts") or {}
+        positions_by_account = book.get("positions") or {}
+        created: list[dict] = []
+        for market in markets:
+            pending: list[tuple[int, dict, list[dict]]] = []
+            for uid, user_accounts in accounts_by_user.items():
+                account = next((acc for acc in user_accounts.values()
+                                if acc.get("market_scope") == market), None)
+                if not account:
+                    continue
+                # AI가 도는 계좌는 실행기(_run_locked)가 체결 뒤 스냅샷을 남긴다 — 여기서 또 쓰지 않는다.
+                if paper_store.normalize_auto_mode(account.get("auto_mode"),
+                                                   account.get("auto_enabled")) != "off":
+                    continue
+                aid = int(account["id"])
+                if (aid, today) in _SNAPSHOTTED:
+                    continue
+                positions = positions_by_account.get(aid) or []
+                if _snapshot_exists(aid, today, db_path, positions):
+                    _SNAPSHOTTED.add((aid, today))
+                    continue
+                pending.append((int(uid), account, positions))
+            if not pending:
+                continue
+            # 같은 시장의 여러 수동 계좌가 같은 종목을 들고 있어도 시세는 한 번만 부른다.
+            symbols = sorted({position["ticker"] for _, _, rows in pending for position in rows})
+            prices: dict = {}
+            sources: dict = {}
+            if symbols:
+                try:
+                    prices, sources = price_fn(symbols)
+                except Exception as exc:  # 시세 장애 → 원가 평가(실행기와 같은 폴백)
+                    logger.warning("수동 계좌 스냅샷 시세 실패(%s): %s: %s", market,
+                                   type(exc).__name__, str(exc)[:160])
+                    prices, sources = {}, {}
+            fx = {"rate": DEFAULT_USD_KRW, "source": "fixed_fallback"}
+            if market == "US":
+                try:
+                    fx = fx_fn() or fx
+                except Exception as exc:
+                    logger.warning("수동 계좌 스냅샷 환율 실패: %s: %s", type(exc).__name__,
+                                   str(exc)[:160])
+            fx_rate = float(fx.get("rate") or DEFAULT_USD_KRW)
+            if len(_SNAPSHOTTED) > 512:   # 날짜가 바뀌며 쌓인 예전 키 정리
+                _SNAPSHOTTED.clear()
+            for uid, account, positions in pending:
+                aid = int(account["id"])
+                try:
+                    views = _valuation(positions, prices or {}, sources or {}, fx_rate)
+                    cash = float(account["cash_krw"])
+                    summary = _summary(account, cash, views["stock_value_krw"])
+                    row = paper_store.record_equity(today, summary["total_value_krw"], cash,
+                                                    views["stock_value_krw"],
+                                                    summary["total_return_pct"], db_path, aid)
+                except Exception as exc:  # 계좌 하나 실패가 나머지를 막지 않는다
+                    logger.warning("수동 계좌 자산 스냅샷 실패(user %s, %s): %s: %s", uid, market,
+                                   type(exc).__name__, str(exc)[:160])
+                    continue
+                _SNAPSHOTTED.add((aid, today))
+                created.append({"user_id": uid, "account_id": aid, "market": market,
+                                "date": today, "total_value_krw": row["total_value_krw"],
+                                "cash_krw": row["cash_krw"],
+                                "stock_value_krw": row["stock_value_krw"],
+                                "return_pct": row["return_pct"],
+                                "positions_count": len(positions)})
+        if created:
+            invalidate_status_cache(db_path)   # 수익률 차트(equity_history)가 든 상태 캐시
+        return created
+    finally:
+        _SNAPSHOT_LOCK.release()
+
+
 def _auto_tick(ai_call=None, now: datetime | None = None, hold_fn=None) -> dict | None:
     """하루 1회씩 밀린 계좌를 **순서대로** 실행한다.
 
@@ -4058,6 +4217,18 @@ def _auto_tick(ai_call=None, now: datetime | None = None, hold_fn=None) -> dict 
             invalidate_status_cache()
     except Exception:  # 지급 실패가 이번 주기 자동 매매를 막지 않는다
         logger.exception("월 정기 자동 시드 지급 실패")
+
+    # 📈 수동(AI 끄기) 계좌도 장 마감 뒤 하루 한 번 자산 기록 — 매매·AI·알림 없이 스냅샷만.
+    # 오늘 매매할 계좌가 없어도(=due가 비어도) 남아야 하므로 틱 앞에서 확인한다.
+    try:
+        snapshots = snapshot_manual_accounts(now=now)
+        if snapshots:
+            AUTO_STATE["last_manual_snapshot"] = {"at": paper_store._now(),
+                                                  "count": len(snapshots),
+                                                  "items": snapshots[:10]}
+            logger.info("수동 계좌 자산 스냅샷 %d건 기록", len(snapshots))
+    except Exception:  # 스냅샷 실패가 자동 매매 루프를 막지 않는다
+        logger.exception("수동 계좌 자산 스냅샷 실패")
 
     legacy_due = [(paper_store.DEFAULT_USER_ID, market) for market in auto_due_markets(now=now)]
     due = legacy_due + [pair for pair in auto_due_accounts(now=now) if pair not in legacy_due]
@@ -4160,7 +4331,8 @@ def auto_status() -> dict:
         "us_run_at": f"{US_RUN_AT[0]:02d}:{US_RUN_AT[1]:02d}",
         "max_late_min": auto_max_late_min(),
         **{key: AUTO_STATE.get(key) for key in
-           ("last_check", "last_run", "last_error", "last_auto_grant", "last_dividend")},
+           ("last_check", "last_run", "last_error", "last_auto_grant", "last_dividend",
+            "last_manual_snapshot")},
     }
 
 
@@ -4484,6 +4656,7 @@ def clear_caches() -> None:
     invalidate_status_cache()
     broker.clear_cache()
     _AUTO_FAILURES.clear()
+    _SNAPSHOTTED.clear()
     if extended_quotes and hasattr(extended_quotes, "clear_cache"):
         try:
             extended_quotes.clear_cache()
