@@ -2967,7 +2967,9 @@ def cached_status(db_path: str | None = None, market: str | None = None,
         return status(db_path=db_path, market=scope, user_id=uid,
                       include_broker=include_broker,
                       include_custom_prompt=include_custom_prompt,
-                      _snapshot_override=snapshot, _account_id=account_id)
+                      _snapshot_override=snapshot, _account_id=account_id,
+                      # 설정 저장 같은 '빠른 응답' 경로 — 레짐은 캐시만 읽고 지수 조회를 기다리지 않는다.
+                      regime_fn=market_regime.summary)
     except Exception as exc:  # 캐시 모양이 깨졌으면 평소 조회로 돌아간다
         logger.warning("캐시 상태 응답 실패: %s: %s", type(exc).__name__, str(exc)[:120])
         return None
