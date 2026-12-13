@@ -579,23 +579,25 @@ function TradePriceDialog({ trade, busy, error, onSubmit, onClose }) {
 const TREND_COLORS = ["#4f46e5", "#0ea5e9", "#059669", "#d97706", "#7c3aed", "#dc2626",
   "#0891b2", "#65a30d"];
 
-function RankTrendCard({ rows, me }) {
+function RankTrendCard({ rows, me, weeklyTop: weeklyTopProp, bestStock: bestStockProp }) {
   const ranked = useMemo(
     () => (rows || []).filter((row) => Array.isArray(row.history) && row.history.length),
     [rows]
   );
   const weeklyTop = useMemo(() => {
+    if (weeklyTopProp) return weeklyTopProp;
     const list = (rows || []).filter((row) => row.weekly_return_pct !== null && row.weekly_return_pct !== undefined);
     if (!list.length) return null;
     return list.reduce((best, row) =>
       Number(row.weekly_return_pct) > Number(best.weekly_return_pct) ? row : best
     );
-  }, [rows]);
+  }, [rows, weeklyTopProp]);
   const bestStock = useMemo(() => {
+    if (bestStockProp) return bestStockProp;
     const list = (rows || []).filter((row) => row.best_stock).map((row) => row.best_stock);
     if (!list.length) return null;
     return list.reduce((best, row) => (Number(row.pnl_pct) > Number(best.pnl_pct) ? row : best));
-  }, [rows]);
+  }, [rows, bestStockProp]);
   // 기본은 나 + 상위 3명만 켜 두고, 칩으로 참여자를 더하고 끈다.
   const defaultIds = useMemo(() => {
     const ids = ranked.slice(0, 3).map((row) => String(row.user_id));
@@ -2841,7 +2843,12 @@ export default function PaperTradingView({ session, onUnauthorized }) {
         open={rankOpen}
         onToggle={() => setRankOpen(!rankOpen)}
       >
-        <RankTrendCard rows={ranking?.rows} me={session.userId} />
+        <RankTrendCard
+          rows={ranking?.rows}
+          me={session.userId}
+          weeklyTop={ranking?.weekly_top}
+          bestStock={ranking?.best_stock}
+        />
         <LeaderboardCard
           rows={ranking?.rows}
           me={session.userId}
