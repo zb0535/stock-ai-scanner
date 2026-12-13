@@ -575,6 +575,280 @@ function TradePriceDialog({ trade, busy, error, onSubmit, onClose }) {
   );
 }
 
+// 🏆 v2.30 — 주간 1등·최고 수익 종목 요약 + 수익률 추이 겹쳐 보기.
+const TREND_COLORS = ["#4f46e5", "#0ea5e9", "#059669", "#d97706", "#7c3aed", "#dc2626",
+  "#0891b2", "#65a30d"];
+
+function RankTrendCard({ rows, me }) {
+  const ranked = useMemo(
+    () => (rows || []).filter((row) => Array.isArray(row.history) && row.history.length),
+    [rows]
+  );
+  const weeklyTop = useMemo(() => {
+    const list = (rows || []).filter((row) => row.weekly_return_pct !== null && row.weekly_return_pct !== undefined);
+    if (!list.length) return null;
+    return list.reduce((best, row) =>
+      Number(row.weekly_return_pct) > Number(best.weekly_return_pct) ? row : best
+    );
+  }, [rows]);
+  const bestStock = useMemo(() => {
+    const list = (rows || []).filter((row) => row.best_stock).map((row) => row.best_stock);
+    if (!list.length) return null;
+    return list.reduce((best, row) => (Number(row.pnl_pct) > Number(best.pnl_pct) ? row : best));
+  }, [rows]);
+  // 기본은 나 + 상위 3명만 켜 두고, 칩으로 참여자를 더하고 끈다.
+  const defaultIds = useMemo(() => {
+    const ids = ranked.slice(0, 3).map((row) => String(row.user_id));
+    if (me !== undefined && me !== null) ids.push(String(me));
+    return ids;
+  }, [ranked, me]);
+  const [picked, setPicked] = useState(null);
+  const activeIds = picked ?? defaultIds;
+  const toggle = (id) => {
+    const next = new Set(activeIds);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    setPicked(next);
+  };
+  const visible = ranked.filter((row) => activeIds.includes(String(row.user_id)));
+  const chart = useMemo(() => {
+    const byDate = new Map();
+    visible.forEach((row) => {
+      row.history.forEach((point) => {
+        const key = point.date;
+        if (!byDate.has(key)) byDate.set(key, { date: key });
+        byDate.get(key)[`u${row.user_id}`] = point.return_pct;
+      });
+    });
+    return [...byDate.values()].sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+  }, [visible]);
+  const nicknameOf = (row) => row.nickname || `#${row.user_id}`;
+
+  if (!ranked.length) {
+    return (
+      <div className="list-empty trend-empty">
+        아직 수익률 기록이 하루치뿐입니다. AI 매매가 하루 더 돌면 참여자별 추이 선이 그려집니다.
+      </div>
+    );
+  }
+
+  return (
+    <div className="trend-card">
+      <div className="trend-summary">
+        <div className="trend-summary-item">
+          <span>🏆 주간 1등 · 최근 7일</span>
+          {weeklyTop ? (
+            <>
+              <b>{nicknameOf(weeklyTop)}</b>
+              <em className={retClass(weeklyTop.weekly_return_pct)}>
+                {pct(weeklyTop.weekly_return_pct)} 변화
+              </em>
+            </>
+          ) : (
+            <b className="sub">아직 7일 기록이 없음</b>
+          )}
+        </div>
+        <div className="trend-summary-item">
+          <span>💎 최고 수익 종목</span>
+          {bestStock ? (
+            <>
+              <b>
+                {bestStock.name || bestStock.ticker}
+                <em className="sub"> {bestStock.ticker}</em>
+              </b>
+              <em className={retClass(bestStock.pnl_pct)}>
+                {pct(bestStock.pnl_pct)} · {bestStock.nickname || "보유 중"}
+                {bestStock.source === "closed" ? " · 청산" : ""}
+              </em>
+            </>
+          ) : (
+            <b className="sub">아직 보유·청산 기록이 없음</b>
+          )}
+        </div>
+      </div>
+
+      <div className="trend-chips" role="group" aria-label="수익률 추이 참여자">
+        {ranked.map((row, index) => {
+          const on = activeIds.includes(String(row.user_id));
+          return (
+            <button
+              key={row.user_id}
+              type="button"
+              className={`trend-chip ${on ? "on" : ""}`}
+              style={on ? { borderColor: TREND_COLORS[index % TREND_COLORS.length], color: TREND_COLORS[index % TREND_COLORS.length] } : undefined}
+              onClick={() => toggle(String(row.user_id))}
+              aria-pressed={on}
+            >
+              {String(row.user_id) === String(me) ? "나" : nicknameOf(row)}
+            </button>
+          );
+        })}
+      </div>
+
+      {visible.length === 0 ? (
+        <div className="list-empty">참여자를 한 명 이상 골라 주세요.</div>
+      ) : (
+        <div className="chart-wrap trend-chart">
+          <ResponsiveContainer width="100%" height={230}>
+            <LineChart data={chart} margin={{ top: 10, right: 12, left: 0, bottom: 0 }}>
+              <CartesianGrid strokeDasharray="3 3" stroke="#e3e9f2" />
+              <XAxis dataKey="date" tick={{ fill: "#94a3b8", fontSize: 11 }} minTickGap={24} />
+              <YAxis tick={{ fill: "#94a3b8", fontSize: 11 }} tickFormatter={(value) => `${Number(value).toFixed(1)}%`} />
+              <Tooltip
+                contentStyle={{ background: "#ffffff", border: "1px solid #e3e9f2", borderRadius: "12px", color: "#0f172a", boxShadow: "0 10px 26px -14px rgba(15, 23, 42, 0.3)" }}
+                formatter={(value, key) => {
+                  const row = visible.find((item) => `u${item.user_id}` === key);
+                  return [pct(value), row ? nicknameOf(row) : key];
+                }}
+              />
+              <ReferenceLine y={0} stroke="#94a3b8" strokeDasharray="4 4" />
+              {visible.map((row, index) => (
+                <Line
+                  key={row.user_id}
+                  type="monotone"
+                  dataKey={`u${row.user_id}`}
+                  name={nicknameOf(row)}
+                  stroke={TREND_COLORS[index % TREND_COLORS.length]}
+                  dot={false}
+                  strokeWidth={2.2}
+                  connectNulls
+                />
+              ))}
+            </LineChart>
+          </ResponsiveContainer>
+        </div>
+      )}
+      <p className="paper-caption">
+        두 계좌(미국·한국)의 그날 총자산을 시드 대비 수익률로 그린 선입니다. 기록이 없는 날은 선이 끊깁니다.
+      </p>
+    </div>
+  );
+}
+
+// 📋 오늘 AI 추천 체크리스트 — 추천 목록과 체크·실제 체결가 입력.
+function ChecklistRow({ item, busy, onSave, onToggle }) {
+  const [price, setPrice] = useState(
+    item.actual_price !== null && item.actual_price !== undefined ? String(item.actual_price) : ""
+  );
+  const guide =
+    item.guide_low || item.guide_high
+      ? `${nativePrice(item.guide_low, item.currency)} ~ ${nativePrice(item.guide_high, item.currency)}`
+      : "-";
+  return (
+    <div className={`check-row ${item.checked ? "done" : ""}`}>
+      <label className="check-head">
+        <input
+          type="checkbox"
+          checked={Boolean(item.checked)}
+          disabled={busy}
+          onChange={(event) => onToggle(item, event.target.checked)}
+        />
+        <span className={`side ${item.side === "BUY" ? "buy" : "sell"}`}>{SIDE_LABEL[item.side] || item.side}</span>
+        <b>{item.name || item.ticker}</b>
+        <span className={`mini-tag ${item.market === "KR" ? "kr" : ""}`}>{item.ticker}</span>
+        <span className={`check-status ${item.status}`}>{REC_STATUS_LABEL[item.status] || item.status}</span>
+      </label>
+      <div className="check-meta">
+        기준가 <b>{nativePrice(item.base_price, item.currency)}</b>
+        <span className="sub"> · 가이드(±1%) {guide}</span>
+      </div>
+      {item.reason && <p className="check-reason">{item.reason}</p>}
+      <div className="check-fill">
+        <input
+          type="number"
+          inputMode="decimal"
+          step="any"
+          min="0"
+          value={price}
+          placeholder={`실제 체결가 (${nativePrice(item.actual_price ?? item.base_price, item.currency)})`}
+          onChange={(event) => setPrice(event.target.value)}
+          disabled={busy}
+          aria-label={`${item.name || item.ticker} 실제 체결가`}
+        />
+        <button
+          type="button"
+          className="ghost check-save"
+          disabled={busy || !Number(price)}
+          onClick={() => onSave(item, Number(price))}
+        >
+          실제 체결가 저장
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function TodayChecklistCard({ checklist, busy, onSave, onToggle }) {
+  const items = checklist?.items || [];
+  if (!items.length) {
+    return (
+      <div className="list-empty">
+        오늘 추천이 아직 없습니다. AI 매매가 한 번 돌면 오늘의 매수·매도 후보와 ±1% 가이드가가 여기에 쌓입니다.
+      </div>
+    );
+  }
+  return (
+    <>
+      <p className="paper-caption">
+        AI가 오늘 뽑은 후보입니다. 체크하면 기록되고, 실제 체결가를 넣으면 기존 체결 기록·현금·수익률에 바로 반영됩니다.
+        가이드는 예약 주문용 여유 가격(매수 +1% · 매도 -1%)입니다.
+      </p>
+      <div className="check-list">
+        {items.map((item) => (
+          <ChecklistRow
+            key={`${item.side}:${item.ticker}:${item.actual_price ?? ""}`}
+            item={item}
+            busy={busy}
+            onSave={onSave}
+            onToggle={onToggle}
+          />
+        ))}
+      </div>
+    </>
+  );
+}
+
+// 📝 Top 3 승인 대기 — 승인 체결 / 건너뛰기.
+function ApprovalCard({ approvals, busy, onApprove, onSkip }) {
+  const items = approvals?.items || [];
+  if (!items.length) {
+    return (
+      <div className="list-empty">
+        승인 대기 중인 추천이 없습니다. 실행 모드가 ‘Top 3 추천 승인’이면 자동 실행 시각에 후보가 최대 3건까지 여기에 남습니다.
+      </div>
+    );
+  }
+  return (
+    <div className="approval-list">
+      {items.map((item) => (
+        <div key={item.id} className="approval-row">
+          <div className="approval-head">
+            <span className={`side ${item.side === "BUY" ? "buy" : "sell"}`}>{SIDE_LABEL[item.side] || item.side}</span>
+            <b>{item.name || item.ticker}</b>
+            <span className={`mini-tag ${item.market === "KR" ? "kr" : ""}`}>{item.ticker}</span>
+          </div>
+          <div className="approval-meta">
+            기준가 <b>{nativePrice(item.base_price, item.currency)}</b>
+            {item.amount_krw ? <span className="sub"> · 금액 {won(item.amount_krw)}</span> : null}
+            {item.side === "SELL" && item.fraction < 1 ? (
+              <span className="sub"> · 보유 {Math.round(item.fraction * 100)}%</span>
+            ) : null}
+          </div>
+          {item.reason && <p className="check-reason">{item.reason}</p>}
+          <div className="approval-actions">
+            <button type="button" className="run-btn" disabled={busy} onClick={() => onApprove(item)}>
+              ✅ 승인 체결
+            </button>
+            <button type="button" className="ghost" disabled={busy} onClick={() => onSkip(item)}>
+              ⏭️ 건너뛰기
+            </button>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 // 🏆 지인 수익률 랭킹 — 순위·닉네임·AI 모드 배지·합산/미장/국장 수익률. PIN·토큰은 서버가 보내지 않는다.
 // 행을 누르면 그 친구의 보유 종목 팝업이 열리고, 관리자는 PIN 재설정·계정 삭제 버튼도 본다.
 // 🏆 지인 수익률 랭킹 — 순위·닉네임·AI 모드 배지·합산/미장/국장 수익률.
@@ -684,6 +958,23 @@ const AI_MODE_LABEL = {
   buy_only: "매수만",
   sell_only: "매도만",
   off: "수동",
+};
+
+// v2.30 — 실행 모드(완전 자동 / Top 3 추천 승인)와 안전장치 기본값.
+const EXECUTION_MODES = [
+  { value: "auto", label: "완전 자동", hint: "지금처럼 바로 체결" },
+  { value: "top3_approval", label: "Top 3 추천 승인", hint: "승인 뒤 체결" },
+];
+
+const executionModeOf = (account) =>
+  String(account?.execution_mode || "").trim() === "top3_approval" ? "top3_approval" : "auto";
+
+const SIDE_LABEL = { BUY: "매수", SELL: "매도" };
+const REC_STATUS_LABEL = {
+  pending: "추천만",
+  auto_filled: "AI 체결",
+  done: "체크 완료",
+  skipped: "건너뜀",
 };
 
 /** 두 계좌를 합친 AI 모드 — 랭킹 행 배지 하나로 줄인다(문자열 모드도 그대로 받는다). */
@@ -1024,6 +1315,16 @@ export default function PaperTradingView({ session, onUnauthorized }) {
   const [editTrade, setEditTrade] = useState(null);
   const [editBusy, setEditBusy] = useState(false);
   const [editError, setEditError] = useState("");
+  // v2.30 — 실행 모드·하루 손실 한도 설정값.
+  const [execMode, setExecMode] = useState("auto");
+  const [dailyLimit, setDailyLimit] = useState("0");
+  // 📋 오늘 AI 추천 체크리스트 · 📝 Top 3 승인 대기.
+  const [checklistOpen, setChecklistOpen] = useState(false);
+  const [checklist, setChecklist] = useState(null);
+  const [checklistBusy, setChecklistBusy] = useState(false);
+  const [approvalsOpen, setApprovalsOpen] = useState(false);
+  const [approvals, setApprovals] = useState(null);
+  const [approvalBusy, setApprovalBusy] = useState(false);
 
   const apply = useCallback((body) => {
     setData(body);
@@ -1032,6 +1333,8 @@ export default function PaperTradingView({ session, onUnauthorized }) {
     setBuyPrompt(body?.account?.buy_prompt ?? "");
     setSellPrompt(body?.account?.sell_prompt ?? "");
     setCustomPrompt(body?.account?.custom_prompt ?? "");
+    setExecMode(executionModeOf(body?.account));
+    setDailyLimit(String(body?.account?.daily_loss_limit_pct ?? 0));
     if (body?.broker) setBroker(body.broker);
   }, []);
 
@@ -1116,10 +1419,128 @@ export default function PaperTradingView({ session, onUnauthorized }) {
     }
   }, [session]);
 
+  // 📋 오늘 AI 추천 체크리스트 · 📝 Top 3 승인 대기 — 부가 정보라 실패해도 화면을 깨지 않는다.
+  const loadChecklist = useCallback(async (scope = market, active = session) => {
+    if (!active?.token) return;
+    try {
+      const res = await fetch(`${API_BASE}/api/paper/checklist?market=${scope}`, {
+        headers: authHeaders(active),
+      });
+      if (res.ok) setChecklist(await res.json());
+    } catch {
+      /* 체크리스트는 부가 정보 */
+    }
+  }, [market, session]);
+
+  const loadApprovals = useCallback(async (scope = market, active = session) => {
+    if (!active?.token) return;
+    try {
+      const res = await fetch(`${API_BASE}/api/paper/approvals?market=${scope}`, {
+        headers: authHeaders(active),
+      });
+      if (res.ok) setApprovals(await res.json());
+    } catch {
+      /* 승인 대기도 부가 정보 */
+    }
+  }, [market, session]);
+
+  // 체크박스 — 가격 없이 체크/해제만 한다.
+  const toggleChecklist = async (item, checked) => {
+    setChecklistBusy(true);
+    setError("");
+    try {
+      const res = await fetch(`${API_BASE}/api/paper/checklist`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...authHeaders(session) },
+        body: JSON.stringify({ market, ticker: item.ticker, side: item.side, checked }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(apiError(body, res.status, "체크를 저장하지 못했어요"));
+      setChecklist(body.checklist);
+      setNotice(body.message || "");
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setChecklistBusy(false);
+    }
+  };
+
+  // 실제 체결가 저장 — 입력한 가격으로 기존 체결가를 고치거나 직접 체결한다.
+  const saveChecklistPrice = async (item, price) => {
+    setChecklistBusy(true);
+    setError("");
+    try {
+      const res = await fetch(`${API_BASE}/api/paper/checklist`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...authHeaders(session) },
+        body: JSON.stringify({ market, ticker: item.ticker, side: item.side, checked: true, price }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(apiError(body, res.status, "체결가를 저장하지 못했어요"));
+      setChecklist(body.checklist);
+      setNotice(body.message || "저장했어요.");
+      if (body.trade) {
+        load(false, market, session, false);
+        loadRanking();
+        if (reviewOpen) loadReview(market);
+      }
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setChecklistBusy(false);
+    }
+  };
+
+  const approveItem = async (item) => {
+    setApprovalBusy(true);
+    setError("");
+    try {
+      const res = await fetch(
+        `${API_BASE}/api/paper/approvals/${item.id}/approve?market=${market}`,
+        { method: "POST", headers: authHeaders(session) }
+      );
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(apiError(body, res.status, "승인 체결에 실패했어요"));
+      setApprovals(body.approvals);
+      setChecklist(body.checklist);
+      setNotice(body.message || "");
+      if (body.status) apply(body.status);
+      loadRanking();
+      if (reviewOpen) loadReview(market);
+    } catch (err) {
+      setError(err.message);
+      loadApprovals();
+    } finally {
+      setApprovalBusy(false);
+    }
+  };
+
+  const skipItem = async (item) => {
+    setApprovalBusy(true);
+    setError("");
+    try {
+      const res = await fetch(
+        `${API_BASE}/api/paper/approvals/${item.id}/skip?market=${market}`,
+        { method: "POST", headers: authHeaders(session) }
+      );
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(apiError(body, res.status, "건너뛰기를 저장하지 못했어요"));
+      setApprovals(body.approvals);
+      setNotice(body.message || "");
+      loadChecklist();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setApprovalBusy(false);
+    }
+  };
+
   useEffect(() => {
     if (session?.token) {
       load(false, market);
       loadRanking();
+      loadChecklist(market, session);
+      loadApprovals(market, session);
     } else {
       setLoading(false);
     }
@@ -1193,6 +1614,8 @@ export default function PaperTradingView({ session, onUnauthorized }) {
           buy_prompt: buyPrompt.slice(0, 1000),
           sell_prompt: sellPrompt.slice(0, 1000),
           custom_prompt: customPrompt.slice(0, 1500),
+          execution_mode: execMode,
+          daily_loss_limit_pct: Number(dailyLimit) || 0,
           reset,
         }),
       });
@@ -1337,6 +1760,8 @@ export default function PaperTradingView({ session, onUnauthorized }) {
       setRunResult(body.result);
       apply(body.status);
       loadRanking();
+      loadChecklist(market, session);
+      loadApprovals(market, session);
       if (reviewOpen) loadReview(market);
     } catch (err) {
       setError(err.message);
@@ -1644,6 +2069,28 @@ export default function PaperTradingView({ session, onUnauthorized }) {
         </div>
 
         <RegimeBanner regime={data?.market_regime} market={market} />
+
+        {data?.safety?.blocked && (
+          <div className="paper-safety-banner danger">
+            🛡️ 하루 최대 손실 한도(-{Number(data.safety.daily_loss?.limit_pct || 0).toFixed(1)}%) 발동 — 오늘 신규 매수를 멈췄습니다.
+            <em>
+              오늘 시작 {won(data.safety.daily_loss?.start_value_krw)} → 지금 {won(data.safety.daily_loss?.current_value_krw)}{" "}
+              ({pct(data.safety.daily_loss?.change_pct)}) · 매도·손절은 그대로 가능
+            </em>
+          </div>
+        )}
+        {(data?.safety?.pending_approvals || 0) > 0 && (
+          <button
+            type="button"
+            className="paper-safety-banner approval"
+            onClick={() => {
+              setApprovalsOpen(true);
+              document.getElementById("paper-approvals")?.scrollIntoView({ behavior: "smooth", block: "center" });
+            }}
+          >
+            📝 Top 3 승인 대기 {data.safety.pending_approvals}건 — 눌러서 승인·건너뛰기
+          </button>
+        )}
 
         <div className="paper-ai-mode">
           <div className="paper-ai-mode-head">
@@ -2153,6 +2600,47 @@ export default function PaperTradingView({ session, onUnauthorized }) {
             ♻️ 계좌 초기화
           </button>
         </div>
+
+        <div className="paper-safety-settings">
+          <p className="paper-caption">🛡️ 실계좌 대비 안전 설정</p>
+          <div className="paper-ai-chips compact" role="group" aria-label="실행 모드">
+            {EXECUTION_MODES.map((item) => (
+              <button
+                key={item.value}
+                type="button"
+                className={`ai-chip ${execMode === item.value ? "active" : ""} ${item.value === "top3_approval" ? "approval" : ""}`}
+                onClick={() => setExecMode(item.value)}
+                aria-pressed={execMode === item.value}
+                title={item.hint}
+              >
+                <b>{item.label}</b>
+                <small>{item.hint}</small>
+              </button>
+            ))}
+          </div>
+          <label className="paper-loss-field">
+            하루 최대 손실 한도 (%)
+            <input
+              type="number"
+              inputMode="decimal"
+              min="0"
+              max="50"
+              step="0.5"
+              value={dailyLimit}
+              onChange={(event) => setDailyLimit(event.target.value)}
+            />
+            <em>
+              0이면 미사용입니다. 3을 넣으면 오늘 시작 자산보다 -3% 이하로 내려갈 때 그날 신규 매수만
+              자동으로 멈춥니다(매도·손절은 계속).
+            </em>
+          </label>
+          <p className="paper-safety-note">
+            실행 모드 <b>{execMode === "top3_approval" ? "Top 3 추천 승인" : "완전 자동"}</b> ·
+            {execMode === "top3_approval"
+              ? " 자동 실행 시각에는 체결하지 않고 추천 최대 3건을 승인 대기에 남깁니다."
+              : " 지금처럼 자동 실행 시각에 바로 모의 체결합니다."}
+          </p>
+        </div>
       </Accordion>
 
       <Accordion
@@ -2186,6 +2674,55 @@ export default function PaperTradingView({ session, onUnauthorized }) {
             </ResponsiveContainer>
           </div>
         )}
+      </Accordion>
+
+
+      <Accordion
+        icon="📋"
+        title="오늘 AI 추천 체크리스트"
+        subtitle="AI가 뽑은 오늘의 매수·매도 · 체크하고 실제 체결가를 바로 기록"
+        badge={
+          checklist?.counts?.total
+            ? `${checklist.counts.done}/${checklist.counts.total} 완료`
+            : "오늘 없음"
+        }
+        open={checklistOpen}
+        onToggle={() => setChecklistOpen(!checklistOpen)}
+      >
+        <TodayChecklistCard
+          checklist={checklist}
+          busy={checklistBusy}
+          onSave={saveChecklistPrice}
+          onToggle={toggleChecklist}
+        />
+      </Accordion>
+
+      <Accordion
+        icon="📝"
+        title="Top 3 승인 대기"
+        subtitle="실행 모드가 ‘Top 3 추천 승인’일 때 후보를 여기서 승인·건너뛰기"
+        badge={
+          approvals?.items?.length
+            ? `${approvals.items.length}건 대기`
+            : execMode === "top3_approval"
+              ? "대기 없음"
+              : "완전 자동 모드"
+        }
+        open={approvalsOpen}
+        onToggle={() => setApprovalsOpen(!approvalsOpen)}
+        className="paper-approvals"
+      >
+        <div id="paper-approvals" />
+        <p className="paper-caption">
+          승인을 누르면 그 시점의 현재가로 모의 체결하고 대기 목록에서 닫습니다. 추천 금액(현금·비중 한도 안)과
+          매도 비율만큼 체결하며, 이미 처리된 항목은 다시 체결되지 않습니다.
+        </p>
+        <ApprovalCard
+          approvals={approvals}
+          busy={approvalBusy}
+          onApprove={approveItem}
+          onSkip={skipItem}
+        />
       </Accordion>
 
 
@@ -2304,6 +2841,7 @@ export default function PaperTradingView({ session, onUnauthorized }) {
         open={rankOpen}
         onToggle={() => setRankOpen(!rankOpen)}
       >
+        <RankTrendCard rows={ranking?.rows} me={session.userId} />
         <LeaderboardCard
           rows={ranking?.rows}
           me={session.userId}

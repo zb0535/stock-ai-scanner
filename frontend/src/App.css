@@ -6219,3 +6219,278 @@ textarea:focus {
     margin-left: 0;
   }
 }
+
+/* ==========================================================================
+   v2.30 — 🏆 수익률 추이 겹쳐 보기 · 📋 오늘 추천 체크리스트 · 📝 Top 3 승인 · 🛡️ 안전 설정
+   ========================================================================== */
+
+.trend-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-bottom: 18px;
+}
+
+.trend-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+  gap: 10px;
+}
+
+.trend-summary-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--surface-2);
+}
+
+.trend-summary-item > span {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+.trend-summary-item b {
+  font-size: 17px;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.trend-summary-item em {
+  font-style: normal;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.trend-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.trend-chip {
+  padding: 6px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: #fff;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.trend-chip.on {
+  background: var(--surface-indigo);
+  border-color: currentColor;
+}
+
+.trend-chart {
+  margin-top: 2px;
+}
+
+.check-list,
+.approval-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.check-row,
+.approval-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--surface-2);
+}
+
+.check-row.done {
+  background: var(--up-soft);
+  border-color: #bbf7d0;
+}
+
+.check-head,
+.approval-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 14px;
+  color: var(--text-2);
+}
+
+.check-head {
+  cursor: pointer;
+}
+
+.check-head input {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--brand);
+}
+
+.check-status {
+  margin-left: auto;
+  padding: 3px 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: #fff;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.check-status.auto_filled {
+  color: var(--brand);
+  border-color: #c7d2fe;
+  background: var(--surface-indigo);
+}
+
+.check-status.done {
+  color: var(--up);
+  border-color: #bbf7d0;
+  background: var(--up-soft);
+}
+
+.check-status.skipped {
+  color: var(--faint);
+}
+
+.check-meta,
+.approval-meta {
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.check-meta b,
+.approval-meta b {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.check-reason {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-2);
+}
+
+.check-fill,
+.approval-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.check-fill input {
+  flex: 1 1 170px;
+  min-width: 0;
+}
+
+.check-save {
+  white-space: nowrap;
+}
+
+.approval-actions .run-btn,
+.approval-actions .ghost {
+  flex: 1 1 150px;
+}
+
+.paper-safety-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px dashed var(--line-strong);
+}
+
+.paper-loss-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-2);
+}
+
+.paper-loss-field input {
+  max-width: 180px;
+}
+
+.paper-loss-field em {
+  font-style: normal;
+  font-weight: 400;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.paper-safety-note {
+  margin: 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.paper-safety-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  margin-top: 12px;
+  padding: 12px 14px;
+  border: 1px solid;
+  border-radius: 14px;
+  font-size: 13.5px;
+  font-weight: 700;
+  text-align: left;
+}
+
+.paper-safety-banner.danger {
+  color: #991b1b;
+  background: var(--down-soft);
+  border-color: #fecaca;
+}
+
+.paper-safety-banner em {
+  font-style: normal;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: #b91c1c;
+}
+
+.paper-safety-banner.approval {
+  color: var(--brand-strong);
+  background: var(--surface-indigo);
+  border-color: #c7d2fe;
+  cursor: pointer;
+}
+
+.ai-chip.approval.active {
+  background: var(--surface-indigo);
+  border-color: #c7d2fe;
+  color: var(--brand-strong);
+}
+
+@media (max-width: 420px) {
+  .trend-summary {
+    grid-template-columns: 1fr;
+  }
+  .check-status {
+    margin-left: 0;
+  }
+  .check-fill input,
+  .approval-actions .run-btn,
+  .approval-actions .ghost {
+    flex: 1 1 100%;
+  }
+  .paper-loss-field input {
+    max-width: 100%;
+  }
+}

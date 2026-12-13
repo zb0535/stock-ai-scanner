@@ -381,6 +381,20 @@ def _num(value):
     return out if math.isfinite(out) else None
 
 
+def _guide_prices(price, currency: str) -> tuple[float, float]:
+    """추천 기준가의 예약 가이드 상한(+1%)·하한(-1%) — 가격 안내 알림과 같은 호가 단위를 쓴다.
+
+    한국은 가격대별 KRX 호가 단위로, 미국은 센트로 내림해서 그대로 지정가에 넣을 수 있는 숫자다.
+    가격이 없으면 (0, 0).
+    """
+    value = _num(price)
+    if value is None or value <= 0:
+        return 0.0, 0.0
+    high = fcm.reserve_price(value, currency, "BUY")
+    low = fcm.reserve_price(value, currency, "SELL")
+    return round(float(high or 0.0), 4), round(float(low or 0.0), 4)
+
+
 def _round_shares(shares: float, currency: str) -> float:
     """미국은 소수점 4자리, 한국은 1주 정수."""
     if currency == "KRW":
@@ -1527,6 +1541,318 @@ def manual_order(side, user_id: int | None = None, market=None, ticker=None, que
     }
 
 
+def _checklist_item(recommendations: list[dict], side: str, ticker: str) -> dict | None:
+    """추천 체크리스트에서 `(방향, 종목)` 한 항목을 찾는다."""
+    for row in recommendations or []:
+        if row.get("side") == side and row.get("ticker") == ticker:
+            return row
+    return None
+
+
+def checklist(user_id: int | None = None, market=None, day: str | None = None,
+              db_path: str | None = None) -> dict:
+    """📋 **오늘 AI 추천 체크리스트** — 그 계좌에 오늘 추천된 매수·매도와 체크/체결 기록.
+
+    추천이 없는 날(아직 AI가 안 돌았거나 관망)에도 `items: []`으로 정상 응답한다.
+    실제 체결된 추천은 `status='auto_filled'`·`trade_id`가 붙고, 사용자가 체크하면
+    `record_checklist`가 `done`과 실제 체결가를 적는다.
+    """
+    scope = account_scope(market)
+    uid = int(user_id or paper_store.DEFAULT_USER_ID)
+    account_id = paper_store.account_id_for(uid, scope, db_path)
+    target_day = str(day or paper_store.kst_today_str())
+    items = paper_store.list_recommendations(target_day, account_id, db_path)
+    counts = {"total": len(items),
+              "pending": sum(1 for row in items if row.get("status") == "pending"),
+              "auto_filled": sum(1 for row in items if row.get("status") == "auto_filled"),
+              "done": sum(1 for row in items if row.get("status") == "done"),
+              "skipped": sum(1 for row in items if row.get("status") == "skipped")}
+    return {
+        "ok": True, "user_id": uid, "account_id": account_id, "market": scope,
+        "label": account_label(scope), "day": target_day, "items": items,
+        "counts": counts, "as_of": paper_store._now(),
+    }
+
+
+def record_checklist(user_id: int | None = None, market=None, ticker=None, side=None,
+                     checked: bool = True, price=None, shares=None, amount=None,
+                     day: str | None = None, db_path: str | None = None,
+                     price_fn=None, fx_fn=None) -> dict:
+    """📋 오늘 AI 추천 체크리스트의 한 항목을 체크하고 **실제 체결가를 기록·반영**한다.
+
+    - 체크만(`price` 없음): 그 항목의 상태만 표시한다(이미 체결된 항목은 `done`).
+    - 체크 + `price`: 이 계좌가 이미 체결한 매수라면 기존 체결가 수정(`allow_trade_edit`가
+      켜진 계좌만)으로, 아직 체결하지 않은 추천이라면 **지금 그 가격으로 직접 매수·매도**로
+      기존 체결 기록과 같은 회계로 반영한다. 매도 체결가는 회계 수정 대상이 아니어서
+      실제 가격은 체크리스트에만 남긴다.
+    - 체크 해제(`checked=False`): 상태만 `pending`으로 돌리고 체결은 건드리지 않는다.
+    """
+    scope = account_scope(market)
+    uid = int(user_id or paper_store.DEFAULT_USER_ID)
+    account_id = paper_store.account_id_for(uid, scope, db_path)
+    target_day = str(day or paper_store.kst_today_str())
+    symbol = _clean_symbol(ticker)
+    token_side = str(side or "").strip().upper()
+    if token_side in ("매수",):
+        token_side = "BUY"
+    elif token_side in ("매도",):
+        token_side = "SELL"
+    if token_side not in ("BUY", "SELL"):
+        raise OrderError("side_invalid", "방향은 매수(BUY) 또는 매도(SELL)여야 해요.")
+    if not symbol:
+        raise OrderError("symbol_invalid", "종목 티커를 확인해 주세요.")
+    rec = _checklist_item(paper_store.list_recommendations(target_day, account_id, db_path),
+                          token_side, symbol)
+    if not rec:
+        raise OrderError("recommendation_not_found",
+                         "오늘 추천 목록에 그 종목이 없어요. 목록을 새로고침해 주세요.", 404)
+
+    if not checked:
+        updated = paper_store.mark_recommendation(
+            token_side, symbol, target_day, account_id, status="pending", checked=False,
+            db_path=db_path)
+        return {"ok": True, "market": scope, "checked": False, "trade": None,
+                "recommendation": updated, "message": "체크를 해제했어요.",
+                "checklist": checklist(uid, scope, target_day, db_path)}
+
+    price_value = _num(price)
+    if price_value is None or price_value <= 0:
+        # 가격 없이 체크 — 실제 체결이 이미 있으면 그 가격으로 완료 표시.
+        if price_value is not None and price_value <= 0:
+            raise OrderError("price_invalid", "실제 체결가는 0보다 큰 숫자로 입력해 주세요.")
+        trade = (paper_store.get_trade(rec["trade_id"], db_path, account_id)
+                 if rec.get("trade_id") else None)
+        status = "done" if (trade or rec.get("trade_id")) else "pending"
+        actual = _num((trade or {}).get("price")) if trade else None
+        updated = paper_store.mark_recommendation(
+            token_side, symbol, target_day, account_id, status=status, checked=True,
+            actual_price=actual, db_path=db_path)
+        return {"ok": True, "market": scope, "checked": True, "trade": trade,
+                "recommendation": updated,
+                "message": "체크했어요. 실제 체결가를 입력하면 기록에 반영됩니다.",
+                "checklist": checklist(uid, scope, target_day, db_path)}
+
+    trade: dict | None = None
+    note = ""
+    existing = (paper_store.get_trade(rec["trade_id"], db_path, account_id)
+                if rec.get("trade_id") else None)
+    if existing:
+        if token_side == "BUY":
+            try:
+                result = edit_buy_trade_price(existing["id"], price_value,
+                                              account_id=account_id, allow_edit=False,
+                                              db_path=db_path)
+                trade = result.get("trade") or existing
+                note = f"실제 체결가 {price_value:g}(으)로 고쳤어요."
+            except OrderError as exc:
+                if exc.code != "trade_edit_forbidden":
+                    raise
+                trade = existing
+                note = "이 계좌는 체결가 수정이 닫혀 있어 회계는 그대로 두고 실제 가격만 적었어요."
+        else:
+            trade = existing
+            note = "매도 체결가는 회계 수정 대상이 아니라 실제 가격만 적었어요."
+    else:
+        # 추천만 있고 체결은 없던 항목 — 실제 가격으로 직접 주문해 기존 체결 기록으로 남긴다.
+        currency = rec.get("currency") or ("KRW" if scope == "KR" else "USD")
+        rate = 1.0
+        if currency == "USD":
+            try:
+                rate = float(((fx_fn or get_usd_krw)() or {}).get("rate") or DEFAULT_USD_KRW)
+            except Exception as exc:
+                logger.warning("체크리스트 체결가 환율 실패: %s: %s", type(exc).__name__, str(exc)[:120])
+                rate = DEFAULT_USD_KRW
+            if rate <= 0:
+                rate = DEFAULT_USD_KRW
+        if not _RUN_LOCK.acquire(blocking=False):
+            raise OrderError("run_in_progress",
+                             "지금 AI 매매가 실행 중이에요. 끝난 뒤 다시 저장해 주세요.", 409)
+        try:
+            run_id = "c" + uuid.uuid4().hex[:9]
+            reason = f"[추천 체크] {rec.get('reason') or ''}"[:300]
+            if token_side == "BUY":
+                budget = _num(amount)
+                if budget is None and rec.get("amount_krw"):
+                    budget = float(rec["amount_krw"]) / rate if currency == "USD" else float(rec["amount_krw"])
+                # 추천 금액이 지금 입력한 가격의 1주 값보다 작으면 1주도 못 산다 — 그 때는 1주분으로
+                # 올려 직접 체결한다(소액 계좌에서 실제 체결가만 바꿔 적는 경우).
+                buy_fee_rate, _ = fee_rates(scope)
+                one_native = round(price_value * (1.0 + buy_fee_rate), 2)
+                if shares is None and budget is not None and 0 < budget < one_native:
+                    budget = one_native
+                filled, note = _manual_buy(symbol, scope, rec.get("name") or "", currency,
+                                           price_value, rate, shares, budget, reason, run_id,
+                                           db_path, account_id)
+            else:
+                fraction = rec.get("fraction") if rec.get("fraction") is not None else 1.0
+                filled, note = _manual_sell(symbol, scope, rec.get("name") or "", currency,
+                                            price_value, rate, shares, amount, fraction, reason,
+                                            run_id, db_path, account_id)
+            trade = filled
+        finally:
+            invalidate_status_cache(db_path)
+            _RUN_LOCK.release()
+        note = note or "추천 가격으로 체결했어요."
+
+    updated = paper_store.mark_recommendation(
+        token_side, symbol, target_day, account_id, status="done", checked=True,
+        actual_price=price_value, trade_id=(trade or {}).get("id"), note=note, db_path=db_path)
+    return {"ok": True, "market": scope, "checked": True, "trade": trade,
+            "recommendation": updated, "message": note or "저장했어요.",
+            "checklist": checklist(uid, scope, target_day, db_path)}
+
+
+def pending_approvals(user_id: int | None = None, market=None,
+                      db_path: str | None = None) -> dict:
+    """⚙️ **Top 3 승인 대기 목록** — 그 계좌의 아직 결정하지 않은 후보."""
+    scope = account_scope(market)
+    uid = int(user_id or paper_store.DEFAULT_USER_ID)
+    account_id = paper_store.account_id_for(uid, scope, db_path)
+    items = paper_store.list_pending_approvals(account_id, db_path)
+    return {"ok": True, "user_id": uid, "account_id": account_id, "market": scope,
+            "label": account_label(scope), "items": items, "count": len(items),
+            "as_of": paper_store._now()}
+
+
+def _approval_target(approval_id, user_id: int | None, market=None,
+                     db_path: str | None = None) -> tuple[dict, int, str]:
+    """승인 항목·그 유저의 계좌 id·시장 — 남의 계좌 승인은 건드리지 않는다."""
+    item = paper_store.get_pending_approval(approval_id, db_path)
+    if not item:
+        raise OrderError("approval_not_found", "그 승인 항목을 찾지 못했어요. 목록을 새로고침해 주세요.",
+                         404)
+    scope = account_scope(market or item.get("market"))
+    uid = int(user_id or paper_store.DEFAULT_USER_ID)
+    account_id = paper_store.account_id_for(uid, scope, db_path)
+    if int(item.get("account_id")) != int(account_id) or \
+            str(item.get("market") or "") != scope:
+        raise OrderError("approval_not_found", "그 승인 항목을 찾지 못했어요.", 404)
+    return item, account_id, scope
+
+
+def approve_pending(approval_id, user_id: int | None = None, market=None,
+                    db_path: str | None = None, price_fn=None,
+                    fx_fn=None) -> dict:
+    """✅ **승인 체결** — 승인을 누른 **지금의 현재가**로 모의 체결하고 대기 목록에서 닫는다.
+
+    매수는 추천된 금액(현금·비중 한도 안에서), 매도는 추천된 비율만큼 지금 보유량 기준으로
+    체결한다. 이미 결정된 항목은 다시 체결하지 않는다(`approval_not_pending`).
+    """
+    item, account_id, scope = _approval_target(approval_id, user_id, market, db_path)
+    if item.get("status") != "pending":
+        raise OrderError("approval_not_pending", "이미 처리된 항목이에요. 목록을 새로고침해 주세요.", 409)
+    symbol = item["ticker"]
+    side = item["side"]
+    currency = item.get("currency") or ("KRW" if scope == "KR" else "USD")
+    try:
+        prices, sources = (price_fn or default_prices)([symbol])
+    except Exception as exc:
+        logger.warning("승인 체결 시세 실패(%s): %s: %s", symbol, type(exc).__name__, str(exc)[:160])
+        prices, sources = {}, {}
+    price = _num((prices or {}).get(symbol))
+    if price is None or price <= 0:
+        raise OrderError("price_unavailable",
+                         f"{symbol} 현재가를 지금 조회할 수 없어 체결하지 않았어요. 잠시 뒤 다시 눌러 주세요.",
+                         503, ticker=symbol)
+    rate = 1.0
+    if currency == "USD":
+        try:
+            rate = float(((fx_fn or get_usd_krw)() or {}).get("rate") or DEFAULT_USD_KRW)
+        except Exception as exc:
+            logger.warning("승인 체결 환율 실패: %s: %s", type(exc).__name__, str(exc)[:120])
+            rate = DEFAULT_USD_KRW
+        if rate <= 0:
+            rate = DEFAULT_USD_KRW
+
+    if not _RUN_LOCK.acquire(blocking=False):
+        raise OrderError("run_in_progress", "지금 AI 매매가 실행 중이에요. 끝난 뒤 다시 눌러 주세요.", 409)
+    try:
+        run_id = "a" + uuid.uuid4().hex[:9]
+        reason = f"[Top 3 승인] {item.get('reason') or ''}"[:300]
+        if side == "BUY":
+            account = paper_store.get_account(account_id, db_path)
+            cash_now = float(account["cash_krw"])
+            positions_now = paper_store.list_positions(db_path, account_id)
+            total_now = cash_now + sum(float(row.get("cost_krw") or 0.0) for row in positions_now)
+            amount = _num(item.get("amount_krw"))
+            if amount is None or amount <= 0:
+                amount = round(total_now * 0.1, 2)
+            if len(positions_now) >= MAX_POSITIONS:
+                paper_store.decide_pending_approval(approval_id, "skipped", account_id,
+                                                    note=f"최대 보유 종목 수({MAX_POSITIONS}) 도달",
+                                                    db_path=db_path)
+                raise OrderError("max_positions",
+                                 f"최대 보유 종목 수({MAX_POSITIONS})에 닿아 매수하지 않았어요.", 400)
+            result = _execute_buy(symbol, market_of(symbol), item.get("name") or "", currency,
+                                  price, min(amount, cash_now), rate, reason, run_id, "approval",
+                                  db_path, account_id, total_value_krw=total_now)
+            trade = result.trade
+            if not trade:
+                paper_store.decide_pending_approval(approval_id, "skipped", account_id,
+                                                    note=_order_skip_reason(result, "매수"),
+                                                    db_path=db_path)
+                raise OrderError("order_rejected", _order_skip_reason(result, "매수"), 400)
+        else:
+            position = paper_store.get_position(symbol, db_path, account_id)
+            if not position:
+                paper_store.decide_pending_approval(approval_id, "skipped", account_id,
+                                                    note="보유하지 않은 종목", db_path=db_path)
+                raise OrderError("no_position",
+                                 f"{symbol}을(를) 보유하고 있지 않아 매도하지 못했어요.", 409)
+            fraction = _num(item.get("fraction"))
+            fraction = 1.0 if fraction is None else max(0.05, min(1.0, fraction))
+            result = _execute_sell(position, price, rate, fraction, reason, run_id, "approval",
+                                   db_path, account_id)
+            trade = result.trade
+            if not trade:
+                paper_store.decide_pending_approval(approval_id, "skipped", account_id,
+                                                    note=_order_skip_reason(result, "매도"),
+                                                    db_path=db_path)
+                raise OrderError("order_rejected", _order_skip_reason(result, "매도"), 400)
+        updated = paper_store.decide_pending_approval(
+            approval_id, "approved", account_id, trade_id=trade.get("id"), price=price,
+            note=f"현재가 {price:g}로 체결", db_path=db_path)
+    finally:
+        invalidate_status_cache(db_path)
+        _RUN_LOCK.release()
+
+    # 오늘 추천 체크리스트에도 승인 체결을 반영한다(있으면).
+    try:
+        paper_store.mark_recommendation(
+            side, symbol, paper_store.kst_today_str(), account_id, status="done", checked=True,
+            actual_price=price, trade_id=(trade or {}).get("id"),
+            note="Top 3 승인으로 체결", db_path=db_path)
+    except Exception as exc:  # 체크리스트 표시 실패는 체결을 되돌리지 않는다
+        logger.warning("승인 체결의 체크리스트 반영 실패: %s: %s", type(exc).__name__, str(exc)[:120])
+    name = item.get("name") or symbol
+    return {"ok": True, "market": scope, "approval": updated, "trade": trade,
+            "price": round(float(price), 4), "price_source": str((sources or {}).get(symbol) or "unknown"),
+            "message": (f"{name} {_shares_text((trade or {}).get('shares'), currency)}를 "
+                        f"현재가로 승인 체결했어요."),
+            "checklist": checklist(user_id, scope, None, db_path),
+            "approvals": pending_approvals(user_id, scope, db_path)}
+
+
+def skip_pending(approval_id, user_id: int | None = None, market=None, note=None,
+                 db_path: str | None = None) -> dict:
+    """⏭️ **건너뛰기** — 그 후보를 체결하지 않고 닫는다(오늘 추천 체크리스트에도 표시)."""
+    item, account_id, scope = _approval_target(approval_id, user_id, market, db_path)
+    if item.get("status") != "pending":
+        raise OrderError("approval_not_pending", "이미 처리된 항목이에요. 목록을 새로고침해 주세요.", 409)
+    updated = paper_store.decide_pending_approval(
+        approval_id, "skipped", account_id, note=note or "사용자가 건너뛰기", db_path=db_path)
+    try:
+        paper_store.mark_recommendation(
+            item["side"], item["ticker"], paper_store.kst_today_str(), account_id,
+            status="skipped", note="Top 3 승인 건너뛰기", db_path=db_path)
+    except Exception as exc:
+        logger.warning("건너뛰기의 체크리스트 반영 실패: %s: %s", type(exc).__name__, str(exc)[:120])
+    invalidate_status_cache(db_path)
+    return {"ok": True, "market": scope, "approval": updated,
+            "message": f"{item.get('name') or item['ticker']} 건너뛰었어요.",
+            "approvals": pending_approvals(user_id, scope, db_path)}
+
+
 def position_detail(user_id: int | None = None, market=None, ticker=None,
                     db_path: str | None = None, price_fn=None, fx_fn=None,
                     history_fn=None, points: int = 60) -> dict:
@@ -1936,17 +2262,30 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
     cash = float(account["cash_krw"])
     total_value = cash + views["stock_value_krw"]
 
+    sells: list[dict] = []
+    buys: list[dict] = []
+    skipped: list[dict] = []
+    notes: list[str] = []
+
+    # --- 0-1) 하루 최대 손실 한도(v2.30) — 오늘 시작 자산보다 한도 이상 떨어졌으면 신규 매수를 막는다. ---
+    # 매도(손절·익절)는 막지 않는다: 손실을 줄이는 방향의 주문까지 막으면 안전장치가 아니라 함정이 된다.
+    daily_loss = paper_store.daily_loss_state(account, total_value, today, db_path)
+    if daily_loss.get("triggered") and allow_buys:
+        allow_buys = False
+        notes.append(
+            f"🛡️ 하루 최대 손실 한도(-{daily_loss['limit_pct']:.1f}%) 발동 — 오늘 신규 매수를 중단합니다 "
+            f"(오늘 시작 ₩{daily_loss['start_value_krw']:,.0f} → 지금 ₩{daily_loss['current_value_krw']:,.0f} "
+            f"· {daily_loss['change_pct']:+.2f}%). 매도·손절은 그대로 할 수 있습니다.")
+
+    # Top 3 승인 모드(v2.30) — 자동 시각에 바로 체결하지 않고 후보를 승인 대기로 남긴다.
+    approval_mode = paper_store.normalize_execution_mode(account.get("execution_mode")) == "top3_approval"
+
     # 최근 매도 종목(매도 후 추격 매수 금지) — 판 종목은 직전 매도가 대비 충분히 내려오기 전에는 다시 안 산다.
     try:
         recent_sells = paper_store.recent_sells(REENTRY_COOLDOWN_DAYS, db_path, account_id)
     except Exception as exc:   # 이력 조회가 깨져도 매매 자체는 계속한다
         logger.warning("모의투자 최근 매도 조회 실패: %s: %s", type(exc).__name__, str(exc)[:160])
         recent_sells = {}
-
-    sells: list[dict] = []
-    buys: list[dict] = []
-    skipped: list[dict] = []
-    notes: list[str] = []
 
     # --- 0) 시장 상태(레짐) — 지수가 하락장이면 매수 금액·건수를 줄이고 현금 바닥을 만든다. ---
     # 지수를 못 받으면 `market_regime`이 중립으로 돌려주므로 매매는 멈추지 않는다.
@@ -2087,7 +2426,7 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
         data["source"] = item_source
         sell_plan[symbol] = data
 
-    for symbol, item in (sell_plan.items() if allow_sells else []):
+    for symbol, item in (sell_plan.items() if allow_sells and not approval_mode else []):
         position = held[symbol]
         view = view_by_ticker.get(symbol) or {}
         price = _num(view.get("current_price")) or 0.0
@@ -2179,7 +2518,8 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
                 buy_plan.append({**item, "row": row, "source": "quant"})
 
     # --- 6) 매수 체결: 현금·비중·종목 수 한도 ---
-    for item in buy_plan:
+    # Top 3 승인 모드에서는 여기서 체결하지 않는다 — 아래 6.3에서 승인 대기로 남긴다.
+    for item in ([] if approval_mode else buy_plan):
         row = item["row"]
         symbol = item["ticker"]
         positions_now = paper_store.list_positions(db_path, account_id)
@@ -2268,6 +2608,111 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
         else:
             skipped.append({"ticker": symbol, "reason": _order_skip_reason(result, "매수")})
 
+    # --- 6.3) Top 3 승인 모드 — 이번 실행의 후보(매도 먼저, 그다음 매수)를 승인 대기로 남긴다. ---
+    # 체결은 사용자가 **승인**을 누른 시점의 현재가로 일어난다(승인 API). 알림은 보조 수단이라
+    # 실패해도 대기 목록은 그대로 남는다.
+    approvals: list[dict] = []
+    approval_push: dict | None = None
+    if approval_mode:
+        pending_items: list[dict] = []
+        for symbol, item in (sell_plan.items() if allow_sells else []):
+            position = held.get(symbol) or {}
+            view = view_by_ticker.get(symbol) or {}
+            price = _num(view.get("current_price")) or 0.0
+            fraction = _num(item.get("fraction"))
+            fraction = 1.0 if fraction is None else max(0.05, min(1.0, fraction))
+            currency = position.get("currency") or ("KRW" if market_of(symbol) == "KR" else "USD")
+            high, low = _guide_prices(price, currency)
+            pending_items.append({
+                "side": "SELL", "ticker": symbol, "market": market_of(symbol),
+                "name": position.get("name") or "", "currency": currency,
+                "base_price": price, "guide_high": high, "guide_low": low,
+                "shares": round(float(position.get("shares") or 0.0) * fraction, 4),
+                "fraction": fraction, "amount_krw": None,
+                "reason": str(item.get("reason") or "AI 매도 판단")[:300],
+                "ai_source": item.get("source") or ai_source,
+            })
+        for item in buy_plan:
+            row = item["row"]
+            price = _num(row.get("price")) or 0.0
+            currency = row.get("currency") or ("KRW" if market_of(item["ticker"]) == "KR" else "USD")
+            high, low = _guide_prices(price, currency)
+            pending_items.append({
+                "side": "BUY", "ticker": item["ticker"], "market": market_of(item["ticker"]),
+                "name": row.get("name") or "", "currency": currency,
+                "base_price": price, "guide_high": high, "guide_low": low,
+                "shares": None, "amount_krw": round(float(item.get("amount_krw") or 0.0), 2),
+                "fraction": 1.0,
+                "reason": str(item.get("reason") or "AI 매수 판단")[:300],
+                "ai_source": item.get("source") or ai_source,
+            })
+        kept = pending_items[:paper_store.MAX_PENDING_APPROVALS]
+        for extra in pending_items[paper_store.MAX_PENDING_APPROVALS:]:
+            skipped.append({"ticker": extra.get("ticker"),
+                            "reason": (f"Top 3 승인 모드 — 상위 {paper_store.MAX_PENDING_APPROVALS}건 밖"
+                                       "(이번 실행에서는 대기시키지 않음)")})
+        if kept:
+            approvals = paper_store.create_pending_approvals(
+                kept, today, account_id, uid, db_path)
+            try:
+                approval_push = fcm.notify_approvals(kept, scope, db_path, user_id=uid)
+            except Exception as exc:  # 알림 실패가 대기 목록을 깨지 않는다
+                logger.warning("승인 대기 푸시 생략(%s: %s)", type(exc).__name__, str(exc)[:200])
+                approval_push = {"sent": 0, "failed": 0, "error": "push_failed"}
+        else:
+            notes.append("Top 3 승인 모드 — 이번 실행에서 승인에 올릴 후보가 없습니다.")
+
+    # --- 6.35) 오늘 AI 추천 체크리스트(v2.30) — 실제로 체결된 것이 있으면 그 체결 id·가격을 붙인다. ---
+    recommendations: list[dict] = []
+    try:
+        rec_items: list[dict] = []
+        filled_trade = {}
+        for trade in list(sells) + list(buys):
+            filled_trade[(str(trade.get("side") or "").upper(),
+                          str(trade.get("ticker") or "").upper())] = trade
+        for symbol, item in (sell_plan.items() if allow_sells else []):
+            position = held.get(symbol) or {}
+            view = view_by_ticker.get(symbol) or {}
+            price = _num(view.get("current_price")) or 0.0
+            fraction = _num(item.get("fraction"))
+            fraction = 1.0 if fraction is None else max(0.05, min(1.0, fraction))
+            currency = position.get("currency") or ("KRW" if market_of(symbol) == "KR" else "USD")
+            high, low = _guide_prices(price, currency)
+            trade = filled_trade.get(("SELL", symbol))
+            rec_items.append({
+                "run_id": run_id, "side": "SELL", "ticker": symbol,
+                "market": market_of(symbol), "name": position.get("name") or "",
+                "currency": currency, "base_price": price, "guide_high": high, "guide_low": low,
+                "shares": round(float(position.get("shares") or 0.0) * fraction, 4),
+                "reason": str(item.get("reason") or "AI 매도 판단")[:300],
+                "ai_source": item.get("source") or ai_source,
+                "status": "auto_filled" if trade else "pending",
+                "trade_id": (trade or {}).get("id"),
+            })
+        for item in buy_plan:
+            row = item["row"]
+            symbol = item["ticker"]
+            price = _num(row.get("price")) or 0.0
+            currency = row.get("currency") or ("KRW" if market_of(symbol) == "KR" else "USD")
+            high, low = _guide_prices(price, currency)
+            trade = filled_trade.get(("BUY", symbol))
+            rec_items.append({
+                "run_id": run_id, "side": "BUY", "ticker": symbol,
+                "market": market_of(symbol), "name": row.get("name") or "",
+                "currency": currency, "base_price": price, "guide_high": high, "guide_low": low,
+                "amount_krw": round(float(item.get("amount_krw") or 0.0), 2),
+                "reason": str(item.get("reason") or "AI 매수 판단")[:300],
+                "ai_source": item.get("source") or ai_source,
+                "status": "auto_filled" if trade else "pending",
+                "trade_id": (trade or {}).get("id"),
+            })
+        if rec_items:
+            recommendations = paper_store.record_recommendations(
+                rec_items, today, account_id, db_path)
+    except Exception as exc:  # 체크리스트는 부가 정보 — 매매 결과를 깨지 않는다
+        logger.warning("AI 추천 체크리스트 저장 실패(%s): %s", scope, type(exc).__name__)
+        recommendations = []
+
     # --- 6.4) 매수·매도 가격 안내 알림(v2.23): "삼성전자를 72,000원에 매수하세요" ---
     # 유저가 알림 설정에서 켜 둔 경우에만 보낸다(기본 켜짐, 설정에서 끄면 발송하지 않는다).
     # 실제 체결된 주문의 체결가를 그대로 쓴다 — 알림의 가격이 체결 가격과 어긋나지 않게.
@@ -2297,7 +2742,7 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
     # --- 6.5-1) 관망 판단 — AI가 정상 응답을 줬는데도 아무것도 사고팔지 않았을 때만 True.
     # (모드가 꺼졌거나·오늘 이미 돌았거나·실계좌 모드처럼 **판단 자체가 없던** 실행은 False다.)
     ai_note = " ".join(str((decision or {}).get("market_note") or "").split()).strip()
-    hold = bool(decision is not None and not sells and not buys)
+    hold = bool(decision is not None and not sells and not buys and not approvals)
     hold_reason = (ai_note or " ".join(next((note for note in notes if str(note).strip()), "").split())
                    ).strip()
 
@@ -2325,6 +2770,16 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
         "strategy": strategy,
         "auto_mode": mode,
         "auto_mode_label": paper_store.AUTO_MODE_LABELS.get(mode, mode),
+        # v2.30 — 실행 모드·하루 손실 한도·승인 대기·오늘 추천 체크리스트.
+        "execution_mode": paper_store.normalize_execution_mode(account.get("execution_mode")),
+        "execution_mode_label": paper_store.EXECUTION_MODE_LABELS.get(
+            paper_store.normalize_execution_mode(account.get("execution_mode")),
+            paper_store.DEFAULT_EXECUTION_MODE),
+        "daily_loss": daily_loss,
+        "approval_mode": approval_mode,
+        "approvals": approvals,
+        "approval_push": approval_push,
+        "recommendations": recommendations,
         # AI가 실제로 보고도 사고팔지 않은 경우(관망) — 자동 실행이 이 값으로 관망 푸시를 보낸다.
         "ai_note": ai_note,
         "hold": hold,
@@ -2885,6 +3340,27 @@ def status(db_path: str | None = None, price_fn=None, fx_fn=None,
         regime = market_regime.detect(scope)
     else:
         regime = market_regime.summary(scope)
+    # v2.30 — 실계좌 대비 안전장치: 실행 모드·하루 손실 한도 발동 여부·승인 대기 수.
+    # 총자산은 방금 평가한 값(캐시 포함)을 써서 시세를 다시 부르지 않는다.
+    try:
+        loss_state = paper_store.daily_loss_state(account, summary["total_value_krw"], today,
+                                                 db_path)
+        approval_count = paper_store.pending_approval_count(account_id, db_path)
+    except Exception as exc:  # 안전장치 조회 실패가 상태 화면을 막지 않는다
+        logger.warning("안전장치 상태 조회 실패: %s: %s", type(exc).__name__, str(exc)[:160])
+        loss_state = {"enabled": False, "limit_pct": 0.0, "triggered": False,
+                      "reason": None}
+        approval_count = 0
+    safety = {
+        "execution_mode": paper_store.normalize_execution_mode(account.get("execution_mode")),
+        "execution_mode_label": paper_store.EXECUTION_MODE_LABELS.get(
+            paper_store.normalize_execution_mode(account.get("execution_mode")),
+            paper_store.DEFAULT_EXECUTION_MODE),
+        "daily_loss": loss_state,
+        "pending_approvals": approval_count,
+        "blocked": bool(loss_state.get("triggered")),
+        "blocked_reason": loss_state.get("reason"),
+    }
     return {
         "market": scope,
         "user": paper_auth.public_user(user),
@@ -2914,6 +3390,13 @@ def status(db_path: str | None = None, price_fn=None, fx_fn=None,
             "dividend_krw": rows[scope].get("dividend_krw", 0.0),
             # v2.25 — 이 계좌의 매수 체결 실제 체결가 수정 허용 여부(화면이 수정 버튼을 그린다).
             "allow_trade_edit": bool(account.get("allow_trade_edit")),
+            # v2.30 — 실행 모드·하루 손실 한도(설정 화면 스위치·입력값).
+            "execution_mode": paper_store.normalize_execution_mode(account.get("execution_mode")),
+            "execution_mode_label": paper_store.EXECUTION_MODE_LABELS.get(
+                paper_store.normalize_execution_mode(account.get("execution_mode")),
+                paper_store.DEFAULT_EXECUTION_MODE),
+            "daily_loss_limit_pct": paper_store.normalize_daily_loss_limit(
+                account.get("daily_loss_limit_pct")),
             "fx_rate": round(snapshot["fx_rate"], 2),
             "fx_source": snapshot["fx"].get("source"),
             "created_at": account.get("created_at"),
@@ -2927,6 +3410,7 @@ def status(db_path: str | None = None, price_fn=None, fx_fn=None,
         # v2.28 — 시장 상태(상승장·중립·하락장)와 하락장 매수 제한값. 웹·앱의 레짐 배지와
         # "왜 현금을 쥐고 있는지" 설명이 이 값 하나로 그려진다.
         "market_regime": regime,
+        "safety": safety,
         "auto_schedule": schedule,
         "next_auto": next_auto_info(account),
         "fee_policy": fee_policy(),
@@ -3047,6 +3531,7 @@ def configure(account: str | None = None, initial_cash_krw=None, markets=None, s
               auto_enabled=None, reset: bool = False, db_path: str | None = None,
               user_id: int | None = None, custom_prompt=None,
               auto_mode=None, buy_prompt=None, sell_prompt=None,
+              execution_mode=None, daily_loss_limit_pct=None,
               allow_seed_change: bool = True) -> dict:
     """한 계좌(미국/한국)의 시드머니·전략·AI 모드·매수/매도 규칙 설정. `reset=True`면 그 계좌만 초기화한다.
 
@@ -3123,6 +3608,23 @@ def configure(account: str | None = None, initial_cash_krw=None, markets=None, s
             raise ValueError(f"{field}_too_long")
         rules[field] = cleaned
 
+    # 실행 모드(완전 자동 / Top 3 추천 승인) · 하루 최대 손실 한도(%).
+    exec_value = None
+    if execution_mode is not None:
+        token = str(execution_mode).strip().lower().replace("-", "_")
+        aliases = {"auto": "auto", "자동": "auto", "완전자동": "auto",
+                   "top3_approval": "top3_approval", "top3": "top3_approval",
+                   "approval": "top3_approval", "승인": "top3_approval"}
+        if token not in aliases:
+            raise ValueError("execution_mode_invalid")
+        exec_value = aliases[token]
+    loss_value = None
+    if daily_loss_limit_pct is not None:
+        limit = _num(daily_loss_limit_pct)
+        if limit is None or limit < 0 or limit > paper_store.MAX_DAILY_LOSS_LIMIT_PCT:
+            raise ValueError("daily_loss_limit_invalid")
+        loss_value = round(limit, 2)
+
     if reset:
         # 초기화는 매매 실행과 겹치면 안 된다. 겹치면 리셋이 끼어든 뒤 진행 중이던 실행이
         # 포지션·체결·스냅샷을 다시 써서 "현금만 초기값인" 반쪽 계좌가 남는다(F5).
@@ -3141,6 +3643,10 @@ def configure(account: str | None = None, initial_cash_krw=None, markets=None, s
                 patch["auto_enabled"] = 1 if auto_enabled else 0
             if custom_value is not None:
                 patch["custom_prompt"] = custom_value
+            if exec_value is not None:
+                patch["execution_mode"] = exec_value
+            if loss_value is not None:
+                patch["daily_loss_limit_pct"] = loss_value
             patch.update(rules)
             if patch:
                 updated = paper_store.update_account(patch, db_path, account_id)
@@ -3166,6 +3672,10 @@ def configure(account: str | None = None, initial_cash_krw=None, markets=None, s
         patch["auto_enabled"] = 1 if auto_enabled else 0
     if custom_value is not None:
         patch["custom_prompt"] = custom_value
+    if exec_value is not None:
+        patch["execution_mode"] = exec_value
+    if loss_value is not None:
+        patch["daily_loss_limit_pct"] = loss_value
     patch.update(rules)
     updated = paper_store.update_account(patch, db_path, account_id) if patch else current
     # 단순 설정 변경은 **캐시된 평가를 그대로 쓰고 계좌 값만 갈아 끼운다** — 실시간 시세 재조회·
@@ -3672,6 +4182,17 @@ def merged_ai_mode(modes) -> str:
     return "both"
 
 
+def _weekly_top(rows: list[dict]) -> dict | None:
+    """이번 주(최근 7일) 수익률 변화가 가장 큰 유저 한 명 — 없으면 None."""
+    candidates = [row for row in rows or [] if row.get("weekly_return_pct") is not None]
+    if not candidates:
+        return None
+    top = max(candidates, key=lambda row: float(row["weekly_return_pct"]))
+    return {"user_id": top["user_id"], "nickname": top.get("nickname") or "",
+            "weekly_return_pct": top["weekly_return_pct"],
+            "total_return_pct": top.get("total_return_pct")}
+
+
 def leaderboard(db_path: str | None = None, price_fn=None, fx_fn=None,
                 fresh: bool = False) -> dict:
     """지인 수익률 랭킹 — 모든 유저의 미국·한국 계좌를 한 번에 평가해 합산 수익률 순으로 돌려준다.
@@ -3699,6 +4220,21 @@ def leaderboard(db_path: str | None = None, price_fn=None, fx_fn=None,
     users = bulk.get("users") or paper_auth.list_users(db_path)
     accounts = bulk["accounts"]
     positions = bulk["positions"]
+
+    # v2.30 — 수익률 추이(겹쳐 보기)·주간 1등·최고 수익 종목을 위한 일괄 조회(연결 1회씩).
+    all_account_ids = [aid for per_user in accounts.values() for aid in per_user]
+    try:
+        equity_map = paper_store.equity_bulk(all_account_ids, 30, db_path)
+    except Exception as exc:
+        logger.warning("랭킹 수익률 추이 조회 실패: %s: %s", type(exc).__name__, str(exc)[:160])
+        equity_map = {}
+    try:
+        sells_map = paper_store.recent_sells_bulk(all_account_ids, 30, db_path)
+    except Exception as exc:
+        logger.warning("랭킹 최근 매도 조회 실패: %s: %s", type(exc).__name__, str(exc)[:160])
+        sells_map = {}
+    today = paper_store.kst_today_str()
+    week_cutoff = (datetime.now(KST) - timedelta(days=7)).date().isoformat()
 
     tickers: list[str] = []
     for rows in positions.values():
@@ -3728,6 +4264,14 @@ def leaderboard(db_path: str | None = None, price_fn=None, fx_fn=None,
     fx_rate = float(fx["rate"])
 
     rows: list[dict] = []
+    best_stock: dict | None = None
+    def _consider_best(candidate: dict | None) -> None:
+        nonlocal best_stock
+        if not candidate or candidate.get("pnl_pct") is None:
+            return
+        if best_stock is None or float(candidate["pnl_pct"]) > float(best_stock["pnl_pct"]):
+            best_stock = candidate
+
     for user in users:
         uid = int(user["id"])
         per: dict[str, dict] = {}
@@ -3735,6 +4279,8 @@ def leaderboard(db_path: str | None = None, price_fn=None, fx_fn=None,
         total_initial = 0.0
         positions_count = 0
         modes: list[str] = []
+        # 날짜별 (그 날 기록이 있는 계좌만 합산) → 겹쳐 보기용 수익률 추이.
+        series: dict[str, dict] = {}
         for aid, account in (accounts.get(uid) or {}).items():
             mkt = account["market_scope"]
             view = _valuation(positions.get(aid, []), prices, sources, fx_rate)
@@ -3748,6 +4294,40 @@ def leaderboard(db_path: str | None = None, price_fn=None, fx_fn=None,
             total_initial += summary["initial_cash_krw"]
             positions_count += len(positions.get(aid, []))
             modes.append(account.get("auto_mode") or paper_store.DEFAULT_AUTO_MODE)
+            nickname = user.get("nickname") or ""
+            for row in view["positions"]:
+                _consider_best({"ticker": row["ticker"], "name": row.get("name") or row["ticker"],
+                                "market": mkt, "currency": row.get("currency"),
+                                "pnl_pct": row.get("pnl_pct"), "source": "holding",
+                                "user_id": uid, "nickname": nickname})
+            for trade in sells_map.get(aid, []):
+                settled = _num(trade.get("settle_krw")) or 0.0
+                realized = _num(trade.get("realized_pnl_krw"))
+                cost = settled - (realized or 0.0)
+                if realized is None or cost <= 0:
+                    continue
+                _consider_best({"ticker": trade["ticker"], "name": trade.get("name") or trade["ticker"],
+                                "market": mkt, "currency": trade.get("currency"),
+                                "pnl_pct": round(realized / cost * 100, 2), "source": "closed",
+                                "user_id": uid, "nickname": nickname,
+                                "closed_at": trade.get("traded_at")})
+            for row in equity_map.get(aid, []):
+                point = series.setdefault(str(row.get("date") or ""), {"total": 0.0, "initial": 0.0})
+                point["total"] += float(row.get("total_value_krw") or 0.0)
+                point["initial"] += float(summary["initial_cash_krw"] or 0.0)
+        history = []
+        for date_value in sorted(series):
+            point = series[date_value]
+            if point["initial"] <= 0:
+                continue
+            history.append({"date": date_value,
+                            "return_pct": round((point["total"] - point["initial"])
+                                                / point["initial"] * 100, 2)})
+        weekly = None
+        if len(history) >= 2:
+            base_point = next((p for p in reversed(history) if p["date"] <= week_cutoff),
+                              history[0])
+            weekly = round(history[-1]["return_pct"] - base_point["return_pct"], 2)
         pnl = total_value - total_initial
         rows.append({
             "user_id": uid,
@@ -3761,6 +4341,9 @@ def leaderboard(db_path: str | None = None, price_fn=None, fx_fn=None,
             "total_return_pct": (round(pnl / total_initial * 100, 2)
                                  if total_initial > 0 else None),
             "positions_count": positions_count,
+            # v2.30 — 최근 30일 일자별 수익률(겹쳐 보기)·최근 7일 수익률 변화.
+            "history": history,
+            "weekly_return_pct": weekly,
             "us": per.get("US"),
             "kr": per.get("KR"),
         })
@@ -3778,6 +4361,10 @@ def leaderboard(db_path: str | None = None, price_fn=None, fx_fn=None,
             "fx_source": fx.get("source"), "as_of": paper_store._now(),
             "storage_backend": bulk.get("storage_backend"),
             "took_ms": round((time.perf_counter() - started) * 1000, 1),
+            # v2.30 — 7일 수익률 1등 한 명과 최고 수익 종목 한 건(없으면 null).
+            "weekly_top": _weekly_top(rows),
+            "best_stock": best_stock,
+            "history_days": 30,
             "cache": {"hit": False}}
     if price_fn is None and fx_fn is None:
         _RANK_CACHE[cache_key] = {"ts": time.time(), "data": body}

@@ -406,6 +406,11 @@ def _reserve_price(price: Any, currency: str, side: str) -> float:
     return float(math.floor(round(target / tick, 6)) * tick)
 
 
+def reserve_price(price: Any, currency: str, side: str) -> float:
+    """예약 주문용 여유 가격(매수 +1%·매도 -1%)을 바깥(추천 체크리스트)에서도 쓸 수 있게 공개한다."""
+    return _reserve_price(price, currency, side)
+
+
 def _price_alert_line(order: dict) -> str:
     """한 주문 → `"삼성전자를 72,000원(예약 상한 72,700원)에 매수하세요"`.
 
@@ -667,6 +672,52 @@ def notify_auction_win(round_row: dict, db_path: str | None = None,
                          db_path, user_id)
     except Exception as exc:  # 발송은 부가 기능
         logger.warning("낙찰 푸시 처리 실패: %s: %s", type(exc).__name__, str(exc)[:200])
+        return {"configured": False, "sent": 0, "failed": 0, "removed": 0, "tokens": 0,
+                "error": "push_failed"}
+
+
+def build_approval_message(items: list[dict] | None, market: str | None = None) -> dict:
+    """Top 3 승인 모드 — "승인해 주세요" 알림 문구(제목·본문·data).
+
+    본문은 `삼성전자 매수 · 72,000원` 처럼 방향·가격을 앞세우고 최대 3건을 이어 붙인다.
+    문구를 다듬기 위해 종목명은 `_display_name`, 가격은 통화에 맞춰 표기한다.
+    """
+    rows = [item for item in (items or []) if isinstance(item, dict) and item.get("ticker")]
+    if not rows:
+        return {}
+    lines = []
+    for item in rows[:3]:
+        side = "매수" if str(item.get("side") or "").upper() == "BUY" else "매도"
+        lines.append(f"{_display_name(item)} {side} · "
+                     f"{_price_text(item.get('base_price'), item.get('currency'))}")
+    body = " · ".join(lines)
+    if len(rows) > 3:
+        body += f" 외 {len(rows) - 3}건"
+    if len(body) > PRICE_ALERT_BODY_MAX:
+        body = body[:PRICE_ALERT_BODY_MAX - 1].rstrip() + "…"
+    scope = str(market or "").strip().upper()
+    scope = scope if scope in ("US", "KR") else (
+        str(rows[0].get("market") or "").strip().upper() or "ALL")
+    head = "📝 Top 3 승인 대기" if len(rows) > 1 else "📝 추천 승인 대기"
+    return {
+        "title": f"{head} · {len(rows)}건",
+        "body": body + "\n앱에서 승인 또는 건너뛰기를 눌러 주세요.",
+        "data": {"screen": "paper", "market": scope, "count": str(len(rows)),
+                 "action": "approval"},
+    }
+
+
+def notify_approvals(items: list[dict] | None, market: str | None = None,
+                     db_path: str | None = None, user_id: int | None = None) -> dict:
+    """Top 3 승인 대기 저장 직후 — 그 유저의 기기로만 보낸다(예외는 밖으로 던지지 않는다)."""
+    try:
+        message = build_approval_message(items, market)
+        if not message:
+            return {"configured": is_configured(), "sent": 0, "failed": 0, "removed": 0,
+                    "tokens": 0, "skipped": "no_items"}
+        return _dispatch(message["title"], message["body"], message["data"], db_path, user_id)
+    except Exception as exc:
+        logger.warning("승인 대기 푸시 처리 실패: %s: %s", type(exc).__name__, str(exc)[:200])
         return {"configured": False, "sent": 0, "failed": 0, "removed": 0, "tokens": 0,
                 "error": "push_failed"}
 

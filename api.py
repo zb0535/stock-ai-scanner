@@ -1999,6 +1999,9 @@ class PaperConfigureRequest(BaseModel):
     # 매수·매도 규칙 2칸(각 1,000자) — 그 방향 판단에만 붙는다. 빈 문자열이면 끈다.
     buy_prompt: str | None = None
     sell_prompt: str | None = None
+    # v2.30 — 실행 모드(완전 자동 / Top 3 추천 승인) · 하루 최대 손실 한도(%, 0이면 미사용).
+    execution_mode: str | None = None
+    daily_loss_limit_pct: float | None = None
     # 관리자만 — 다른 지인의 계좌를 설정/조회할 때 그 유저 id(또는 account_id).
     user_id: int | None = None
     account_id: int | None = None
@@ -2098,6 +2101,8 @@ def paper_configure(req: PaperConfigureRequest, request: Request):
             custom_prompt=req.custom_prompt,
             buy_prompt=req.buy_prompt,
             sell_prompt=req.sell_prompt,
+            execution_mode=req.execution_mode,
+            daily_loss_limit_pct=req.daily_loss_limit_pct,
             # v2.19 — 시드머니는 관리자만 바꾼다(일반 유저 403 `admin_only_seed`).
             allow_seed_change=bool(user.get("is_admin")),
         )
@@ -2123,6 +2128,16 @@ def paper_configure(req: PaperConfigureRequest, request: Request):
             raise HTTPException(status_code=400, detail={
                 "code": "auto_mode_invalid",
                 "message": "AI 모드는 both · buy_only · sell_only · off 중 하나예요.",
+            }) from exc
+        if str(exc) == "execution_mode_invalid":
+            raise HTTPException(status_code=400, detail={
+                "code": "execution_mode_invalid",
+                "message": "실행 모드는 auto(완전 자동) · top3_approval(Top 3 추천 승인) 중 하나예요.",
+            }) from exc
+        if str(exc) == "daily_loss_limit_invalid":
+            raise HTTPException(status_code=400, detail={
+                "code": "daily_loss_limit_invalid",
+                "message": "하루 최대 손실 한도는 0~50% 사이 숫자로 정해 주세요(0이면 미사용).",
             }) from exc
         raise HTTPException(status_code=409 if str(exc) == "run_in_progress" else 400,
                             detail=str(exc))
@@ -2285,6 +2300,141 @@ def paper_trade_edit_price(req: PaperTradeEditRequest, request: Request):
                 market=market, use_cache=False, user_id=target,
                 include_broker=bool(user.get("is_admin")),
                 include_custom_prompt=bool(target == int(user["id"]) or user.get("is_admin")))}
+
+
+class PaperChecklistRequest(BaseModel):
+    """`POST /api/paper/checklist` — 오늘 AI 추천 한 항목 체크 + 실제 체결가 기록.
+
+    - `market`: "US" | "KR". `ticker`·`side`로 오늘 추천 목록의 항목을 고른다.
+    - `checked`: true(체크)/false(체크 해제).
+    - `price`: 실제 체결가 — 비우면 체크만 하고, 있으면 기존 체결가 수정 또는 직접 체결로 반영한다.
+    - `shares`/`amount`: 직접 체결할 때의 수량·금액(계좌 통화). 비우면 추천 값(금액·비중)을 쓴다.
+    """
+
+    market: str | None = None
+    ticker: str
+    side: str
+    checked: bool = True
+    price: float | None = None
+    shares: float | None = None
+    amount: float | None = None
+    user_id: int | None = None
+
+
+@app.get("/api/paper/checklist")
+def paper_checklist(request: Request, market: str = "US", user_id: int | None = None):
+    """📋 오늘 AI 추천 체크리스트 — 추천(방향·기준가·±1% 가이드·사유)과 체크·체결 기록.
+
+    추천이 없는 날에도 `items: []`으로 정상 응답한다. 다른 지인 계좌 지정은 관리자만.
+    """
+    user = _paper_user(request)
+    target, _is_self = _paper_target(user, user_id=user_id)
+    try:
+        return paper_trading.checklist(user_id=target, market=market)
+    except ValueError as exc:
+        raise _paper_value_error(exc) from exc
+    except Exception as exc:
+        logger.exception("추천 체크리스트 조회 실패: %s", exc)
+        raise HTTPException(status_code=503, detail={
+            "code": "paper_storage_unavailable",
+            "message": "체크리스트를 불러오지 못했어요. 잠시 뒤 다시 시도해 주세요.",
+        }) from exc
+
+
+@app.post("/api/paper/checklist")
+def paper_checklist_save(req: PaperChecklistRequest, request: Request):
+    """📋 오늘 추천 체크 + 실제 체결가 저장 — 체결 기록·현금·수익률에 바로 반영한다.
+
+    이미 AI가 체결한 매수라면 `allow_trade_edit`가 켜진 계좌에서만 체결가를 고치고, 아직
+    체결하지 않은 추천이면 입력한 가격으로 직접 매수·매도한다(기존 수동 주문과 같은 회계).
+    """
+    user = _paper_user(request)
+    target, is_self = _paper_target(user, user_id=req.user_id)
+    market = req.market or "US"
+    try:
+        result = paper_trading.record_checklist(
+            user_id=target, market=market, ticker=req.ticker, side=req.side,
+            checked=req.checked, price=req.price, shares=req.shares, amount=req.amount)
+    except paper_trading.OrderError as exc:
+        detail = {"code": exc.code, "message": exc.message}
+        if exc.extra:
+            detail.update(exc.extra)
+        raise HTTPException(status_code=exc.status, detail=detail) from exc
+    except ValueError as exc:
+        raise _paper_value_error(exc) from exc
+    except Exception as exc:
+        logger.exception("추천 체크리스트 저장 실패: %s", exc)
+        raise HTTPException(status_code=503, detail={
+            "code": "paper_storage_unavailable",
+            "message": "체크리스트에 저장하지 못했어요. 잠시 뒤 다시 시도해 주세요.",
+        }) from exc
+    paper_trading.invalidate_rank_cache()
+    paper_trading.invalidate_status_cache()
+    return {"ok": True, **result}
+
+
+@app.get("/api/paper/approvals")
+def paper_approvals(request: Request, market: str = "US"):
+    """⚙️ Top 3 승인 대기 목록 — 실행 모드가 `top3_approval`일 때 자동 실행이 남긴 후보."""
+    user = _paper_user(request)
+    try:
+        return paper_trading.pending_approvals(user_id=user["id"], market=market)
+    except ValueError as exc:
+        raise _paper_value_error(exc) from exc
+    except Exception as exc:
+        logger.exception("승인 대기 조회 실패: %s", exc)
+        raise HTTPException(status_code=503, detail={
+            "code": "paper_storage_unavailable",
+            "message": "승인 대기 목록을 불러오지 못했어요.",
+        }) from exc
+
+
+@app.post("/api/paper/approvals/{approval_id}/approve")
+def paper_approval_approve(approval_id: int, request: Request, market: str = "US"):
+    """✅ 승인 체결 — 승인 시점의 현재가로 모의 체결하고 대기 목록에서 닫는다."""
+    user = _paper_user(request)
+    try:
+        result = paper_trading.approve_pending(approval_id, user_id=user["id"], market=market)
+    except paper_trading.OrderError as exc:
+        detail = {"code": exc.code, "message": exc.message}
+        if exc.extra:
+            detail.update(exc.extra)
+        raise HTTPException(status_code=exc.status, detail=detail) from exc
+    except ValueError as exc:
+        raise _paper_value_error(exc) from exc
+    except Exception as exc:
+        logger.exception("승인 체결 실패: %s", exc)
+        raise HTTPException(status_code=503, detail={
+            "code": "paper_storage_unavailable",
+            "message": "승인 체결에 실패했어요. 잠시 뒤 다시 시도해 주세요.",
+        }) from exc
+    paper_trading.invalidate_rank_cache()
+    paper_trading.invalidate_status_cache()
+    logger.info("모의투자 승인 체결: 유저 #%s 승인 #%s", user["id"], approval_id)
+    return {"ok": True, **result,
+            "status": paper_trading.status(market=market, use_cache=False, user_id=user["id"],
+                                           include_broker=bool(user.get("is_admin")))}
+
+
+@app.post("/api/paper/approvals/{approval_id}/skip")
+def paper_approval_skip(approval_id: int, request: Request, market: str = "US"):
+    """⏭️ 건너뛰기 — 체결하지 않고 대기 목록에서 닫는다."""
+    user = _paper_user(request)
+    try:
+        result = paper_trading.skip_pending(approval_id, user_id=user["id"], market=market)
+    except paper_trading.OrderError as exc:
+        raise HTTPException(status_code=exc.status, detail={"code": exc.code,
+                                                            "message": exc.message}) from exc
+    except ValueError as exc:
+        raise _paper_value_error(exc) from exc
+    except Exception as exc:
+        logger.exception("승인 건너뛰기 실패: %s", exc)
+        raise HTTPException(status_code=503, detail={
+            "code": "paper_storage_unavailable",
+            "message": "건너뛰기를 저장하지 못했어요.",
+        }) from exc
+    paper_trading.invalidate_status_cache()
+    return {"ok": True, **result}
 
 
 @app.get("/api/paper/position/{ticker}")

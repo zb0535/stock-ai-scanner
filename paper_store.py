@@ -49,6 +49,8 @@ TABLE_USERS = "paper_users"          # 닉네임 + PIN 사용자(paper_auth가 �
 TABLE_SETTINGS = "paper_settings"    # 서버 비밀값·알림 설정 보관(토큰 서명 키 등)
 TABLE_GRANTS = "paper_admin_grants"  # 관리자가 지급한 시드 보너스 기록(누가·언제·얼마·메모)
 TABLE_DIVIDENDS = "paper_dividends"  # 보유 종목 배당금 입금 기록 — (계좌, 종목, 배당락일)이 중복 방지 키
+TABLE_RECS = "paper_recommendations"        # 오늘 AI 추천 체크리스트 — (계좌, 날짜, 방향, 종목) 단위
+TABLE_APPROVALS = "paper_pending_approvals"  # Top 3 승인 대기 — 승인/건너뛰기 전까지 남는 후보
 # 관리자가 계정을 지운 뒤, 새 유저 id가 지운 id를 다시 쓰지 않도록 남기는 표시.
 DELETED_USER_SETTING = "paper_deleted_user_id"
 
@@ -82,6 +84,22 @@ MAX_GRANT_KRW = MAX_INITIAL_CASH_KRW
 MIN_AUTO_GRANT_DAY = 1
 MAX_AUTO_GRANT_DAY = 28
 AUTO_GRANT_MEMO = "월 정기 자동 시드"
+# --- 실행 모드 · 안전장치 (v2.30) --------------------------------------------
+# `auto`(기본, 기존과 같은 자동 체결) vs `top3_approval`(Top 3 추천 승인 뒤 체결).
+EXECUTION_MODES = ("auto", "top3_approval")
+DEFAULT_EXECUTION_MODE = "auto"
+EXECUTION_MODE_LABELS = {
+    "auto": "완전 자동",
+    "top3_approval": "Top 3 추천 승인",
+}
+# 승인 모드에서 한 번에 대기시키는 최대 후보 수 — 'Top 3 추천'.
+MAX_PENDING_APPROVALS = 3
+# 추천 체크리스트·승인 대기에 남는 항목 상태.
+RECOMMENDATION_STATUSES = ("pending", "auto_filled", "done", "skipped")
+APPROVAL_STATUSES = ("pending", "approved", "skipped", "expired")
+# 하루 최대 손실 한도(%) — 0이면 미사용, 50%를 넘는 값은 받지 않는다.
+MAX_DAILY_LOSS_LIMIT_PCT = 50.0
+
 # 알림 설정(유저별) — `paper_settings`에 JSON으로 보관한다.
 PUSH_PREFS_SETTING = "paper_push_prefs"
 # 매수·매도 가격 안내("~를 ~ 가격에 매수/매도하세요") 알림 기본값 — 사용자가 끄기 전까지 보낸다.
@@ -136,6 +154,8 @@ CREATE TABLE IF NOT EXISTS {TABLE_ACCOUNT} (
     auto_grant_krw      REAL    NOT NULL DEFAULT 0,
     auto_grant_day      INTEGER NOT NULL DEFAULT 1,
     last_auto_grant_ym  TEXT,
+    execution_mode      TEXT    NOT NULL DEFAULT 'auto',
+    daily_loss_limit_pct REAL   NOT NULL DEFAULT 0,
     created_at       TEXT,
     updated_at       TEXT
 );
@@ -238,6 +258,59 @@ CREATE TABLE IF NOT EXISTS {TABLE_DIVIDENDS} (
     paid_at          TEXT,
     UNIQUE(account_id, ticker, ex_date)
 );
+
+CREATE TABLE IF NOT EXISTS {TABLE_RECS} (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id   INTEGER NOT NULL DEFAULT 1,
+    day          TEXT    NOT NULL,
+    run_id       TEXT    NOT NULL DEFAULT '',
+    side         TEXT    NOT NULL,
+    ticker       TEXT    NOT NULL,
+    market       TEXT    NOT NULL DEFAULT 'US',
+    name         TEXT    NOT NULL DEFAULT '',
+    currency     TEXT    NOT NULL DEFAULT 'USD',
+    base_price   REAL    NOT NULL DEFAULT 0,
+    guide_high   REAL    NOT NULL DEFAULT 0,
+    guide_low    REAL    NOT NULL DEFAULT 0,
+    reason       TEXT    NOT NULL DEFAULT '',
+    ai_source    TEXT    NOT NULL DEFAULT '',
+    amount_krw   REAL,
+    shares       REAL,
+    status       TEXT    NOT NULL DEFAULT 'pending',
+    checked      INTEGER NOT NULL DEFAULT 0,
+    actual_price REAL,
+    trade_id     INTEGER,
+    note         TEXT    NOT NULL DEFAULT '',
+    created_at   TEXT,
+    updated_at   TEXT,
+    UNIQUE(account_id, day, side, ticker)
+);
+
+CREATE TABLE IF NOT EXISTS {TABLE_APPROVALS} (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id  INTEGER NOT NULL DEFAULT 1,
+    user_id     INTEGER NOT NULL DEFAULT 1,
+    day         TEXT    NOT NULL,
+    run_id      TEXT    NOT NULL DEFAULT '',
+    side        TEXT    NOT NULL,
+    ticker      TEXT    NOT NULL,
+    market      TEXT    NOT NULL DEFAULT 'US',
+    name        TEXT    NOT NULL DEFAULT '',
+    currency    TEXT    NOT NULL DEFAULT 'USD',
+    base_price  REAL    NOT NULL DEFAULT 0,
+    shares      REAL,
+    amount_krw  REAL,
+    fraction    REAL    NOT NULL DEFAULT 1,
+    reason      TEXT    NOT NULL DEFAULT '',
+    ai_source   TEXT    NOT NULL DEFAULT '',
+    status      TEXT    NOT NULL DEFAULT 'pending',
+    trade_id    INTEGER,
+    decided_at  TEXT,
+    created_at  TEXT,
+    updated_at  TEXT
+);
+CREATE INDEX IF NOT EXISTS paper_pending_approvals_account
+    ON {TABLE_APPROVALS} (account_id, status);
 """
 
 # PostgreSQL: AUTOINCREMENT 대신 SERIAL, REAL 대신 DOUBLE PRECISION.
@@ -264,6 +337,8 @@ CREATE TABLE IF NOT EXISTS {TABLE_ACCOUNT} (
     auto_grant_krw      REAL    NOT NULL DEFAULT 0,
     auto_grant_day      INTEGER NOT NULL DEFAULT 1,
     last_auto_grant_ym  TEXT,
+    execution_mode      TEXT    NOT NULL DEFAULT 'auto',
+    daily_loss_limit_pct DOUBLE PRECISION NOT NULL DEFAULT 0,
     created_at       TEXT,
     updated_at       TEXT
 );
@@ -366,6 +441,59 @@ CREATE TABLE IF NOT EXISTS {TABLE_DIVIDENDS} (
     paid_at          TEXT,
     UNIQUE(account_id, ticker, ex_date)
 );
+
+CREATE TABLE IF NOT EXISTS {TABLE_RECS} (
+    id           SERIAL PRIMARY KEY,
+    account_id   INTEGER NOT NULL DEFAULT 1,
+    day          TEXT    NOT NULL,
+    run_id       TEXT    NOT NULL DEFAULT '',
+    side         TEXT    NOT NULL,
+    ticker       TEXT    NOT NULL,
+    market       TEXT    NOT NULL DEFAULT 'US',
+    name         TEXT    NOT NULL DEFAULT '',
+    currency     TEXT    NOT NULL DEFAULT 'USD',
+    base_price   DOUBLE PRECISION NOT NULL DEFAULT 0,
+    guide_high   DOUBLE PRECISION NOT NULL DEFAULT 0,
+    guide_low    DOUBLE PRECISION NOT NULL DEFAULT 0,
+    reason       TEXT    NOT NULL DEFAULT '',
+    ai_source    TEXT    NOT NULL DEFAULT '',
+    amount_krw   DOUBLE PRECISION,
+    shares       DOUBLE PRECISION,
+    status       TEXT    NOT NULL DEFAULT 'pending',
+    checked      INTEGER NOT NULL DEFAULT 0,
+    actual_price DOUBLE PRECISION,
+    trade_id     INTEGER,
+    note         TEXT    NOT NULL DEFAULT '',
+    created_at   TEXT,
+    updated_at   TEXT,
+    UNIQUE(account_id, day, side, ticker)
+);
+
+CREATE TABLE IF NOT EXISTS {TABLE_APPROVALS} (
+    id          SERIAL PRIMARY KEY,
+    account_id  INTEGER NOT NULL DEFAULT 1,
+    user_id     INTEGER NOT NULL DEFAULT 1,
+    day         TEXT    NOT NULL,
+    run_id      TEXT    NOT NULL DEFAULT '',
+    side        TEXT    NOT NULL,
+    ticker      TEXT    NOT NULL,
+    market      TEXT    NOT NULL DEFAULT 'US',
+    name        TEXT    NOT NULL DEFAULT '',
+    currency    TEXT    NOT NULL DEFAULT 'USD',
+    base_price  DOUBLE PRECISION NOT NULL DEFAULT 0,
+    shares      DOUBLE PRECISION,
+    amount_krw  DOUBLE PRECISION,
+    fraction    DOUBLE PRECISION NOT NULL DEFAULT 1,
+    reason      TEXT    NOT NULL DEFAULT '',
+    ai_source   TEXT    NOT NULL DEFAULT '',
+    status      TEXT    NOT NULL DEFAULT 'pending',
+    trade_id    INTEGER,
+    decided_at  TEXT,
+    created_at  TEXT,
+    updated_at  TEXT
+);
+CREATE INDEX IF NOT EXISTS paper_pending_approvals_account
+    ON {TABLE_APPROVALS} (account_id, status);
 """
 
 _WRITE_LOCK = threading.Lock()
@@ -472,6 +600,12 @@ def _ensure_pg_schema(conn, key: str) -> None:
         conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN IF NOT EXISTS auto_grant_day "
                      "INTEGER NOT NULL DEFAULT 1")
         conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN IF NOT EXISTS last_auto_grant_ym TEXT")
+        # v2.30 — 실행 모드(완전 자동 / Top 3 추천 승인) · 하루 최대 손실 한도(%).
+        # 기존 계좌는 모두 'auto'(기존과 같은 자동 체결) · 0(미사용)으로 시작한다.
+        conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN IF NOT EXISTS execution_mode "
+                     "TEXT NOT NULL DEFAULT 'auto'")
+        conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN IF NOT EXISTS daily_loss_limit_pct "
+                     "DOUBLE PRECISION NOT NULL DEFAULT 0")
         # 알림 설정(유저별) 표 — paper_auth가 만드는 표와 같은 모양(없으면 만들어 둔다).
         conn.execute(f"CREATE TABLE IF NOT EXISTS {TABLE_SETTINGS} ("
                      " key TEXT PRIMARY KEY, value TEXT, updated_at TEXT)")
@@ -591,6 +725,13 @@ def _ensure_sqlite_schema(conn, key: str) -> None:
             conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN auto_grant_day INTEGER NOT NULL DEFAULT 1")
         if "last_auto_grant_ym" not in _sqlite_columns(conn, TABLE_ACCOUNT):
             conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN last_auto_grant_ym TEXT")
+        # v2.30 — 실행 모드 · 하루 최대 손실 한도(%).
+        if "execution_mode" not in _sqlite_columns(conn, TABLE_ACCOUNT):
+            conn.execute(f"ALTER TABLE {TABLE_ACCOUNT}"
+                         " ADD COLUMN execution_mode TEXT NOT NULL DEFAULT 'auto'")
+        if "daily_loss_limit_pct" not in _sqlite_columns(conn, TABLE_ACCOUNT):
+            conn.execute(f"ALTER TABLE {TABLE_ACCOUNT}"
+                         " ADD COLUMN daily_loss_limit_pct REAL NOT NULL DEFAULT 0")
         conn.execute(f"CREATE TABLE IF NOT EXISTS {TABLE_SETTINGS}"
                      " (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT)")
         conn.execute(f"UPDATE {TABLE_ACCOUNT} SET auto_mode = 'off'"
@@ -812,6 +953,8 @@ def _default_account(account_id: int = ACCOUNT_US, seed: float | None = None,
         "auto_grant_krw": 0.0,
         "auto_grant_day": 1,
         "last_auto_grant_ym": None,
+        "execution_mode": DEFAULT_EXECUTION_MODE,
+        "daily_loss_limit_pct": 0.0,
         "created_at": stamp,
         "updated_at": stamp,
     }
@@ -890,7 +1033,31 @@ def _normalize_account(row: dict) -> dict:
     out["auto_grant_krw"] = float(out.get("auto_grant_krw") or 0.0)
     out["auto_grant_day"] = normalize_auto_grant_day(out.get("auto_grant_day"))
     out["last_auto_grant_ym"] = (str(out.get("last_auto_grant_ym") or "").strip()[:7] or None)
+    # v2.30 — 실행 모드·하루 최대 손실 한도. 모르는 값은 안전한 기본값(auto·미사용)으로.
+    mode = normalize_execution_mode(out.get("execution_mode"))
+    out["execution_mode"] = mode
+    out["execution_mode_label"] = EXECUTION_MODE_LABELS[mode]
+    out["daily_loss_limit_pct"] = normalize_daily_loss_limit(out.get("daily_loss_limit_pct"))
     return out
+
+
+def normalize_execution_mode(value: Any = None) -> str:
+    """`auto` | `top3_approval` 정규화 — 모르는 값은 `auto`(기존과 같은 자동 체결)."""
+    token = str(value or "").strip().lower().replace("-", "_")
+    if token in ("top3_approval", "top3", "approval", "approve", "top_3_approval"):
+        return "top3_approval"
+    return DEFAULT_EXECUTION_MODE
+
+
+def normalize_daily_loss_limit(value: Any = None) -> float:
+    """하루 최대 손실 한도(%) — 0(미사용)~50%, 소수 둘째 자리. 이상한 값은 0."""
+    try:
+        pct = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(pct) or pct <= 0:
+        return 0.0
+    return round(min(pct, MAX_DAILY_LOSS_LIMIT_PCT), 2)
 
 
 def normalize_auto_grant_day(value: Any = None) -> int:
@@ -931,7 +1098,7 @@ def update_account(fields: dict, db_path: str | None = None,
                "auto_mode", "buy_prompt", "sell_prompt",
                "auto_enabled", "last_run_date", "last_run_us_date", "last_run_kr_date",
                "allow_min_one_share", "allow_trade_edit", "auto_grant_enabled", "auto_grant_krw",
-               "auto_grant_day", "last_auto_grant_ym"}
+               "auto_grant_day", "last_auto_grant_ym", "execution_mode", "daily_loss_limit_pct"}
     payload = {k: v for k, v in (fields or {}).items() if k in allowed}
     if not payload:
         return get_account(aid, db_path)
@@ -954,6 +1121,10 @@ def update_account(fields: dict, db_path: str | None = None,
         payload["auto_grant_krw"] = round(float(payload["auto_grant_krw"] or 0.0), 2)
     if "auto_grant_day" in payload:
         payload["auto_grant_day"] = normalize_auto_grant_day(payload["auto_grant_day"])
+    if "execution_mode" in payload:
+        payload["execution_mode"] = normalize_execution_mode(payload["execution_mode"])
+    if "daily_loss_limit_pct" in payload:
+        payload["daily_loss_limit_pct"] = normalize_daily_loss_limit(payload["daily_loss_limit_pct"])
     payload["updated_at"] = _now()
     assignments = ", ".join(f"{name} = ?" for name in payload)
     with _connection(db_path, write=True) as (conn, backend):
@@ -1761,6 +1932,390 @@ def clear_equity(db_path: str | None = None, account_id: Any = ACCOUNT_US) -> in
         return int(getattr(cur, "rowcount", 0) or 0)
 
 
+def equity_bulk(account_ids: list[int], days: int = 30, db_path: str | None = None,
+                now: datetime | None = None) -> dict[int, list[dict]]:
+    """계좌 여러 개의 최근 `days`일 수익률 스냅샷을 **연결 1회**로 읽는다(랭킹 추이용).
+
+    반환은 `{account_id: [행(날짜 오름차순)]}`. 계좌가 많아도 왕복은 한 번이고, 행이 없는
+    계좌는 빈 목록이다(신규 유저도 오류 없이 빈 배열).
+    """
+    ids = [normalize_account_id(aid) for aid in account_ids or []]
+    if not ids:
+        return {}
+    base = now or history_store.kst_now()
+    if base.tzinfo is None:
+        base = base.replace(tzinfo=KST)
+    span = max(1, min(int(days or 30), 365))
+    cutoff = (base - timedelta(days=span)).date().isoformat()
+    placeholders = ", ".join("?" for _ in ids)
+    with _connection(db_path) as (conn, backend):
+        rows = _rows(conn.execute(_sql(
+            f"SELECT * FROM {TABLE_EQUITY} WHERE account_id IN ({placeholders}) AND date >= ?"
+            " ORDER BY date, account_id", backend), (*ids, cutoff)))
+    out: dict[int, list[dict]] = {aid: [] for aid in ids}
+    for row in rows:
+        aid = normalize_account_id(row.get("account_id"))
+        out.setdefault(aid, []).append(_normalize_equity_row(row))
+    return out
+
+
+def recent_sells_bulk(account_ids: list[int], days: float = 30,
+                      db_path: str | None = None,
+                      now: datetime | None = None) -> dict[int, list[dict]]:
+    """계좌 여러 개의 최근 `days`일 매도 체결을 **연결 1회**로 읽는다(최고 수익 종목용)."""
+    ids = [normalize_account_id(aid) for aid in account_ids or []]
+    if not ids:
+        return {}
+    base = now or history_store.kst_now()
+    if base.tzinfo is None:
+        base = base.replace(tzinfo=KST)
+    cutoff = (base - timedelta(days=max(1.0, float(days or 30)))).isoformat(timespec="seconds")
+    placeholders = ", ".join("?" for _ in ids)
+    with _connection(db_path) as (conn, backend):
+        rows = _rows(conn.execute(_sql(
+            f"SELECT * FROM {TABLE_TRADES} WHERE side = 'SELL' AND account_id IN"
+            f" ({placeholders}) AND traded_at >= ? ORDER BY traded_at ASC, id ASC", backend),
+            (*ids, cutoff)))
+    out: dict[int, list[dict]] = {aid: [] for aid in ids}
+    for row in rows:
+        aid = normalize_account_id(row.get("account_id"))
+        out.setdefault(aid, []).append(_normalize_trade(row))
+    return out
+
+
+def day_start_value(account: dict, day: str | None = None,
+                    db_path: str | None = None) -> dict:
+    """하루 손실 한도의 기준값 — **오늘 이전 마지막 수익률 스냅샷**의 총자산.
+
+    스냅샷이 하나도 없으면 계좌의 초기 시드(기준 원금)를 쓴다. 반환은
+    `{value_krw, date}` — `date`가 None이면 시드 기준이다.
+    """
+    aid = normalize_account_id(account.get("id"))
+    today = str(day or kst_today_str())
+    with _connection(db_path) as (conn, backend):
+        row = _row(conn.execute(_sql(
+            f"SELECT date, total_value_krw FROM {TABLE_EQUITY}"
+            " WHERE account_id = ? AND date < ? ORDER BY date DESC LIMIT 1", backend),
+            (aid, today)))
+    if row and float(row.get("total_value_krw") or 0.0) > 0:
+        return {"value_krw": round(float(row["total_value_krw"]), 2),
+                "date": str(row.get("date") or "") or None}
+    seed = float(account.get("initial_cash_krw") or 0.0)
+    return {"value_krw": round(seed, 2), "date": None}
+
+
+def daily_loss_state(account: dict, current_value_krw: float, day: str | None = None,
+                    db_path: str | None = None) -> dict:
+    """하루 최대 손실 한도 발동 여부 — 지금 총자산을 **오늘 시작 자산**과 비교한다.
+
+    `daily_loss_limit_pct`가 0이면 `enabled=False`(미사용). 3.0이면 오늘 시작 자산보다
+    `-3.0%` 이하로 내려갔을 때 `triggered=True`이고, 실행기는 그날 신규 매수를 막는다.
+    기준은 전일 마지막 스냅샷(없으면 시드)이다 — 당일 평가손익을 그대로 보려는 의도다.
+    """
+    limit = normalize_daily_loss_limit(account.get("daily_loss_limit_pct"))
+    start = day_start_value(account, day, db_path)
+    baseline = float(start["value_krw"] or 0.0)
+    current = float(current_value_krw or 0.0)
+    change_pct = (round((current - baseline) / baseline * 100, 2)
+                  if baseline > 0 else None)
+    triggered = bool(limit > 0 and change_pct is not None and change_pct <= -limit)
+    return {
+        "enabled": bool(limit > 0),
+        "limit_pct": limit,
+        "start_value_krw": round(baseline, 2),
+        "start_date": start["date"],
+        "current_value_krw": round(current, 2),
+        "change_pct": change_pct,
+        "loss_limit_pct": (-limit if limit > 0 else 0.0),
+        "triggered": triggered,
+        "reason": "daily_loss_triggered" if triggered else None,
+    }
+
+
+# --- 오늘 AI 추천 체크리스트 ----------------------------------------------------
+
+
+def _normalize_recommendation(row: dict) -> dict:
+    out = dict(row)
+    out["account_id"] = normalize_account_id(out.get("account_id"))
+    out["side"] = str(out.get("side") or "").upper()
+    out["ticker"] = str(out.get("ticker") or "").upper()
+    for field in ("base_price", "guide_high", "guide_low", "actual_price"):
+        out[field] = None if out.get(field) is None else float(out[field])
+    for field in ("amount_krw", "shares"):
+        out[field] = None if out.get(field) is None else float(out[field])
+    out["checked"] = bool(out.get("checked"))
+    out["status"] = str(out.get("status") or "pending")
+    if out["status"] not in RECOMMENDATION_STATUSES:
+        out["status"] = "pending"
+    out["trade_id"] = None if out.get("trade_id") is None else int(out["trade_id"])
+    return out
+
+
+def record_recommendations(items: list[dict], day: str | None = None,
+                           account_id: Any = ACCOUNT_US,
+                           db_path: str | None = None) -> list[dict]:
+    """오늘 AI가 뽁은 추천을 체크리스트에 저장한다 — `(계좌, 날짜, 방향, 종목)` 단위 upsert.
+
+    같은 날 다시 실행하면 추천 내용(기준가·가이드가·사유)만 새로 쓰고, 사용자가 이미 체크한
+    항목(`done`·`skipped`)의 상태·실제 체결가는 보존한다. 체결된 추천은 `trade_id`도 남긴다.
+    반환은 그 날짜·계좌의 전체 체크리스트(매도 먼저, 그다음 매수).
+    """
+    aid = normalize_account_id(account_id)
+    target_day = str(day or kst_today_str())
+    stamp = _now()
+    rows = [item for item in (items or []) if isinstance(item, dict)]
+    with _connection(db_path, write=True) as (conn, backend):
+        for item in rows:
+            side = str(item.get("side") or "").strip().upper()
+            ticker = str(item.get("ticker") or "").strip().upper()
+            if side not in ("BUY", "SELL") or not ticker:
+                continue
+            status = str(item.get("status") or "pending")
+            if status not in RECOMMENDATION_STATUSES:
+                status = "pending"
+            values = {
+                "run_id": str(item.get("run_id") or "")[:32],
+                "market": str(item.get("market") or account_market(aid))[:8],
+                "name": str(item.get("name") or "")[:120],
+                "currency": str(item.get("currency") or "USD")[:8],
+                "base_price": round(float(item.get("base_price") or 0.0), 4),
+                "guide_high": round(float(item.get("guide_high") or 0.0), 4),
+                "guide_low": round(float(item.get("guide_low") or 0.0), 4),
+                "reason": str(item.get("reason") or "")[:400],
+                "ai_source": str(item.get("ai_source") or "")[:32],
+                "amount_krw": (None if item.get("amount_krw") is None
+                               else round(float(item["amount_krw"]), 2)),
+                "shares": (None if item.get("shares") is None
+                           else round(float(item["shares"]), 4)),
+                "status": status,
+                "trade_id": (None if item.get("trade_id") is None
+                             else int(item["trade_id"])),
+                "updated_at": stamp,
+            }
+            existing = _row(conn.execute(_sql(
+                f"SELECT * FROM {TABLE_RECS} WHERE account_id = ? AND day = ?"
+                " AND side = ? AND ticker = ?", backend), (aid, target_day, side, ticker)))
+            if existing:
+                if str(existing.get("status") or "") in ("done", "skipped"):
+                    values["status"] = str(existing["status"])
+                    values["trade_id"] = (existing.get("trade_id")
+                                         if existing.get("trade_id") is not None
+                                         else values["trade_id"])
+                assignments = ", ".join(f"{name} = ?" for name in values)
+                conn.execute(_sql(
+                    f"UPDATE {TABLE_RECS} SET {assignments}"
+                    " WHERE account_id = ? AND day = ? AND side = ? AND ticker = ?", backend),
+                    (*values.values(), aid, target_day, side, ticker))
+            else:
+                payload = {"account_id": aid, "day": target_day, "side": side,
+                           "ticker": ticker, **values, "checked": 0,
+                           "actual_price": None, "note": "", "created_at": stamp}
+                columns = ", ".join(payload)
+                marks = ", ".join("?" for _ in payload)
+                conn.execute(_sql(f"INSERT INTO {TABLE_RECS} ({columns}) VALUES ({marks})",
+                                  backend), tuple(payload.values()))
+    return list_recommendations(target_day, aid, db_path)
+
+
+def list_recommendations(day: str | None = None, account_id: Any = ACCOUNT_US,
+                         db_path: str | None = None) -> list[dict]:
+    """그 날짜·계좌의 AI 추천 체크리스트 — 매도(위험 관리) 먼저, 그다음 매수."""
+    aid = normalize_account_id(account_id)
+    target_day = str(day or kst_today_str())
+    with _connection(db_path) as (conn, backend):
+        rows = _rows(conn.execute(_sql(
+            f"SELECT * FROM {TABLE_RECS} WHERE account_id = ? AND day = ?"
+            " ORDER BY CASE side WHEN 'SELL' THEN 0 ELSE 1 END, id", backend),
+            (aid, target_day)))
+    return [_normalize_recommendation(row) for row in rows]
+
+
+def mark_recommendation(side: Any, ticker: Any, day: str | None = None,
+                        account_id: Any = ACCOUNT_US, status: str | None = None,
+                        actual_price: Any = None, trade_id: Any = None,
+                        note: str | None = None, checked: bool | None = None,
+                        db_path: str | None = None) -> dict | None:
+    """체크리스트 한 항목의 상태·실제 체결가를 표시한다. 없는 항목이면 None."""
+    aid = normalize_account_id(account_id)
+    target_day = str(day or kst_today_str())
+    token_side = str(side or "").strip().upper()
+    sym = str(ticker or "").strip().upper()
+    patch: dict = {}
+    if status is not None:
+        token = str(status or "").strip().lower()
+        if token not in RECOMMENDATION_STATUSES:
+            raise ValueError("status_invalid")
+        patch["status"] = token
+    if actual_price is not None:
+        price = float(actual_price)
+        if price <= 0:
+            raise ValueError("price_invalid")
+        patch["actual_price"] = round(price, 4)
+    if trade_id is not None:
+        patch["trade_id"] = int(trade_id)
+    if note is not None:
+        patch["note"] = str(note)[:300]
+    if checked is not None:
+        patch["checked"] = 1 if checked else 0
+    if not patch:
+        return None
+    patch["updated_at"] = _now()
+    assignments = ", ".join(f"{name} = ?" for name in patch)
+    with _connection(db_path, write=True) as (conn, backend):
+        conn.execute(_sql(
+            f"UPDATE {TABLE_RECS} SET {assignments}"
+            " WHERE account_id = ? AND day = ? AND side = ? AND ticker = ?", backend),
+            (*patch.values(), aid, target_day, token_side, sym))
+        row = _row(conn.execute(_sql(
+            f"SELECT * FROM {TABLE_RECS} WHERE account_id = ? AND day = ?"
+            " AND side = ? AND ticker = ?", backend), (aid, target_day, token_side, sym)))
+    return _normalize_recommendation(row) if row else None
+
+
+# --- Top 3 승인 대기 -------------------------------------------------------
+
+
+def _normalize_approval(row: dict) -> dict:
+    out = dict(row)
+    out["account_id"] = normalize_account_id(out.get("account_id"))
+    out["user_id"] = int(out.get("user_id") or DEFAULT_USER_ID)
+    out["side"] = str(out.get("side") or "").upper()
+    out["ticker"] = str(out.get("ticker") or "").upper()
+    for field in ("base_price", "fraction"):
+        out[field] = float(out.get(field) or 0.0)
+    for field in ("amount_krw", "shares"):
+        out[field] = None if out.get(field) is None else float(out[field])
+    out["trade_id"] = None if out.get("trade_id") is None else int(out["trade_id"])
+    out["status"] = str(out.get("status") or "pending")
+    if out["status"] not in APPROVAL_STATUSES:
+        out["status"] = "pending"
+    return out
+
+
+def create_pending_approvals(items: list[dict], day: str | None = None,
+                             account_id: Any = ACCOUNT_US, user_id: int | None = None,
+                             db_path: str | None = None,
+                             limit: int | None = None) -> list[dict]:
+    """Top 3 승인 모드 — 이번 실행의 후보를 `pending`으로 저장한다.
+
+    같은 계좌의 **이전 pending**은 `expired`로 닫는다(새 추천이 그 자리를 대신한다).
+    저장하는 후보는 최대 `limit`(기본 3)건이다. 반환은 지금 남은 pending 목록(오래된 순).
+    """
+    aid = normalize_account_id(account_id)
+    uid = int(user_id or DEFAULT_USER_ID)
+    target_day = str(day or kst_today_str())
+    cap = max(1, min(int(limit or MAX_PENDING_APPROVALS), MAX_PENDING_APPROVALS))
+    stamp = _now()
+    rows = [item for item in (items or []) if isinstance(item, dict)][:cap]
+    with _connection(db_path, write=True) as (conn, backend):
+        conn.execute(_sql(
+            f"UPDATE {TABLE_APPROVALS} SET status = 'expired', decided_at = ?, updated_at = ?"
+            " WHERE account_id = ? AND status = 'pending'", backend),(stamp, stamp, aid))
+        for item in rows:
+            side = str(item.get("side") or "").strip().upper()
+            ticker = str(item.get("ticker") or "").strip().upper()
+            if side not in ("BUY", "SELL") or not ticker:
+                continue
+            payload = {
+                "account_id": aid, "user_id": uid, "day": target_day,
+                "run_id": str(item.get("run_id") or "")[:32], "side": side,
+                "ticker": ticker,
+                "market": str(item.get("market") or account_market(aid))[:8],
+                "name": str(item.get("name") or "")[:120],
+                "currency": str(item.get("currency") or "USD")[:8],
+                "base_price": round(float(item.get("base_price") or 0.0), 4),
+                "shares": (None if item.get("shares") is None
+                           else round(float(item["shares"]), 4)),
+                "amount_krw": (None if item.get("amount_krw") is None
+                               else round(float(item["amount_krw"]), 2)),
+                "fraction": round(float(item.get("fraction") or 1.0), 4),
+                "reason": str(item.get("reason") or "")[:400],
+                "ai_source": str(item.get("ai_source") or "")[:32],
+                "status": "pending", "created_at": stamp, "updated_at": stamp,
+            }
+            columns = ", ".join(payload)
+            marks = ", ".join("?" for _ in payload)
+            conn.execute(_sql(f"INSERT INTO {TABLE_APPROVALS} ({columns}) VALUES ({marks})",
+                              backend), tuple(payload.values()))
+    return list_pending_approvals(aid, db_path)
+
+
+def list_pending_approvals(account_id: Any = ACCOUNT_US, db_path: str | None = None,
+                           include_decided: bool = False, limit: int = 20) -> list[dict]:
+    """그 계좌의 승인 대기 목록 — 기본은 아직 결정하지 않은 `pending`만(오래된 순)."""
+    aid = normalize_account_id(account_id)
+    n = max(1, min(int(limit or 20), 100))
+    where = "" if include_decided else " AND status = 'pending'"
+    with _connection(db_path) as (conn, backend):
+        rows = _rows(conn.execute(_sql(
+            f"SELECT * FROM {TABLE_APPROVALS} WHERE account_id = ?{where}"
+            " ORDER BY id DESC LIMIT ?", backend), (aid, n)))
+    return [_normalize_approval(row) for row in reversed(rows)]
+
+
+def pending_approval_count(account_id: Any = ACCOUNT_US, db_path: str | None = None) -> int:
+    aid = normalize_account_id(account_id)
+    with _connection(db_path) as (conn, backend):
+        row = _row(conn.execute(_sql(
+            f"SELECT COUNT(*) AS n FROM {TABLE_APPROVALS}"
+            " WHERE account_id = ? AND status = 'pending'", backend), (aid,)))
+    return int((row or {}).get("n") or 0)
+
+
+def get_pending_approval(approval_id: Any, db_path: str | None = None) -> dict | None:
+    """승인 항목 하나 — 계좌 확인은 호출부가 한다(남의 승인을 건드리지 않게)."""
+    try:
+        ident = int(approval_id)
+    except (TypeError, ValueError):
+        return None
+    with _connection(db_path) as (conn, backend):
+        row = _row(conn.execute(_sql(f"SELECT * FROM {TABLE_APPROVALS} WHERE id = ?", backend),
+                                (ident,)))
+    return _normalize_approval(row) if row else None
+
+
+def decide_pending_approval(approval_id: Any, status: str, account_id: Any = None,
+                            trade_id: Any = None, price: Any = None,
+                            note: str | None = None,
+                            db_path: str | None = None) -> dict | None:
+    """승인/건너뛰기 결과를 적는다 — `pending`인 항목만 바꿀 수 있다(중복 체결 방지).
+
+    반환은 갱신된 항목. 항목이 없으면 None, 이미 결정된 항목이면 `ValueError('approval_not_pending')`.
+    """
+    try:
+        ident = int(approval_id)
+    except (TypeError, ValueError):
+        return None
+    token = str(status or "").strip().lower()
+    if token not in ("approved", "skipped"):
+        raise ValueError("status_invalid")
+    stamp = _now()
+    with _connection(db_path, write=True) as (conn, backend):
+        current = _row(conn.execute(_sql(f"SELECT * FROM {TABLE_APPROVALS} WHERE id = ?",
+                                         backend), (ident,)))
+        if not current:
+            return None
+        if account_id is not None and normalize_account_id(current.get("account_id")) \
+                != normalize_account_id(account_id):
+            return None
+        if str(current.get("status") or "") != "pending":
+            raise ValueError("approval_not_pending")
+        patch = {"status": token, "decided_at": stamp, "updated_at": stamp}
+        if trade_id is not None:
+            patch["trade_id"] = int(trade_id)
+        if price is not None and float(price) > 0:
+            patch["base_price"] = round(float(price), 4)
+        if note:
+            patch["reason"] = (str(current.get("reason") or "") + f" · {str(note)[:120]}")[:400]
+        assignments = ", ".join(f"{name} = ?" for name in patch)
+        conn.execute(_sql(f"UPDATE {TABLE_APPROVALS} SET {assignments} WHERE id = ?", backend),
+                     (*patch.values(), ident))
+        row = _row(conn.execute(_sql(f"SELECT * FROM {TABLE_APPROVALS} WHERE id = ?", backend),
+                                (ident,)))
+    return _normalize_approval(row) if row else None
+
+
 # --- FCM 토큰(체결 푸시 알림 기기) ---------------------------------------------
 
 
@@ -1871,7 +2426,8 @@ def reset(db_path: str | None = None, initial_cash_krw: float | None = None,
                               (aid,))) or _default_account(aid))
         seed = (float(initial_cash_krw) if initial_cash_krw is not None
                 else account["initial_cash_krw"])
-        for table in (TABLE_POSITIONS, TABLE_TRADES, TABLE_EQUITY, TABLE_DIVIDENDS):
+        for table in (TABLE_POSITIONS, TABLE_TRADES, TABLE_EQUITY, TABLE_DIVIDENDS,
+                      TABLE_RECS, TABLE_APPROVALS):
             conn.execute(_sql(f"DELETE FROM {table} WHERE account_id = ?", backend), (aid,))
         conn.execute(
             _sql(f"UPDATE {TABLE_ACCOUNT} SET initial_cash_krw = ?, cash_krw = ?,"
@@ -2203,11 +2759,14 @@ def delete_user_accounts(user_id: int, db_path: str | None = None) -> dict:
         account_ids = [int(row["id"]) for row in _rows(conn.execute(_sql(
             f"SELECT id FROM {TABLE_ACCOUNT} WHERE user_id = ? ORDER BY id", backend), (uid,)))]
         deleted = {"accounts": 0, "positions": 0, "trades": 0, "equity": 0,
-                   "fcm_tokens": 0, "users": 0, "grants": 0, "dividends": 0}
+                   "fcm_tokens": 0, "users": 0, "grants": 0, "dividends": 0,
+                   "recommendations": 0, "approvals": 0}
         if account_ids:
             placeholders = ", ".join("?" for _ in account_ids)
             for table, key in ((TABLE_POSITIONS, "positions"), (TABLE_TRADES, "trades"),
-                               (TABLE_EQUITY, "equity"), (TABLE_DIVIDENDS, "dividends")):
+                               (TABLE_EQUITY, "equity"), (TABLE_DIVIDENDS, "dividends"),
+                               (TABLE_RECS, "recommendations"),
+                               (TABLE_APPROVALS, "approvals")):
                 deleted[key] = _affected(conn.execute(_sql(
                     f"DELETE FROM {table} WHERE account_id IN ({placeholders})", backend),
                     tuple(account_ids)))
