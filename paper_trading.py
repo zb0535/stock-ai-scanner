@@ -4233,9 +4233,14 @@ def _auto_tick(ai_call=None, now: datetime | None = None, hold_fn=None) -> dict 
     try:
         snapshots = snapshot_manual_accounts(now=now)
         if snapshots:
-            AUTO_STATE["last_manual_snapshot"] = {"at": paper_store._now(),
-                                                  "count": len(snapshots),
-                                                  "items": snapshots[:10]}
+            # 헬스 응답은 누구나 볼 수 있으므로 닉네임·계좌 id 없이 숫자만 남긴다.
+            AUTO_STATE["last_manual_snapshot"] = {
+                "at": paper_store._now(),
+                "count": len(snapshots),
+                "items": [{"market": item["market"], "date": item["date"],
+                           "total_value_krw": item["total_value_krw"],
+                           "positions_count": item["positions_count"]}
+                          for item in snapshots[:5]]}
             logger.info("수동 계좌 자산 스냅샷 %d건 기록", len(snapshots))
     except Exception:  # 스냅샷 실패가 자동 매매 루프를 막지 않는다
         logger.exception("수동 계좌 자산 스냅샷 실패")

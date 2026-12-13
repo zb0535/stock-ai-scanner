@@ -312,6 +312,9 @@ class AutoTickTests(SnapshotCase):
         self.assertAlmostEqual(history[0]["total_value_krw"], 10_100_000.0)
         state = paper_trading.auto_status().get("last_manual_snapshot") or {}
         self.assertEqual(state.get("count"), 2)   # 한국·미국 수동 계좌 각각 한 건
+        # 공개 헬스 응답이므로 닉네임·계좌 id는 남기지 않는다.
+        self.assertEqual(set(state["items"][0]), {"market", "date", "total_value_krw",
+                                                  "positions_count"})
 
     def test_friend_manual_account_is_snapshotted(self):
         user, _ = paper_auth.authenticate("민수", "1234", self.db_path)
