@@ -3343,9 +3343,10 @@ def status(db_path: str | None = None, price_fn=None, fx_fn=None,
     # v2.30 — 실계좌 대비 안전장치: 실행 모드·하루 손실 한도 발동 여부·승인 대기 수.
     # 총자산은 방금 평가한 값(캐시 포함)을 써서 시세를 다시 부르지 않는다.
     try:
-        loss_state = paper_store.daily_loss_state(account, summary["total_value_krw"], today,
-                                                 db_path)
-        approval_count = paper_store.pending_approval_count(account_id, db_path)
+        safety_state = paper_store.safety_snapshot(account, summary["total_value_krw"], today,
+                                                   account_id, db_path)
+        loss_state = safety_state["daily_loss"]
+        approval_count = safety_state["pending_approvals"]
     except Exception as exc:  # 안전장치 조회 실패가 상태 화면을 막지 않는다
         logger.warning("안전장치 상태 조회 실패: %s: %s", type(exc).__name__, str(exc)[:160])
         loss_state = {"enabled": False, "limit_pct": 0.0, "triggered": False,

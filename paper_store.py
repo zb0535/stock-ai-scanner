@@ -2032,6 +2032,49 @@ def daily_loss_state(account: dict, current_value_krw: float, day: str | None = 
     }
 
 
+def safety_snapshot(account: dict, current_value_krw: float, day: str | None = None,
+                    account_id: Any = None, db_path: str | None = None) -> dict:
+    """`/api/paper/status`용 안전장치 한 번에 — 하루 손실 한도 + 승인 대기 수를 연결 1회로 읽는다.
+
+    상태 화면은 25초마다(캐시 만료 시) 불리므로, 두 표를 따로 열면 원격 DB 왕복이 늘어난다.
+    반환은 `{"daily_loss": daily_loss_state() 모양, "pending_approvals": n}`.
+    """
+    aid = normalize_account_id(account_id if account_id is not None else account.get("id"))
+    today = str(day or kst_today_str())
+    with _connection(db_path) as (conn, backend):
+        row = _row(conn.execute(_sql(
+            f"SELECT date, total_value_krw FROM {TABLE_EQUITY}"
+            " WHERE account_id = ? AND date < ? ORDER BY date DESC LIMIT 1", backend),
+            (aid, today)))
+        count_row = _row(conn.execute(_sql(
+            f"SELECT COUNT(*) AS n FROM {TABLE_APPROVALS}"
+            " WHERE account_id = ? AND status = 'pending'", backend), (aid,)))
+    if row and float(row.get("total_value_krw") or 0.0) > 0:
+        baseline = round(float(row["total_value_krw"]), 2)
+        start_date = str(row.get("date") or "") or None
+    else:
+        baseline = round(float(account.get("initial_cash_krw") or 0.0), 2)
+        start_date = None
+    limit = normalize_daily_loss_limit(account.get("daily_loss_limit_pct"))
+    current = float(current_value_krw or 0.0)
+    change_pct = (round((current - baseline) / baseline * 100, 2) if baseline > 0 else None)
+    triggered = bool(limit > 0 and change_pct is not None and change_pct <= -limit)
+    return {
+        "daily_loss": {
+            "enabled": bool(limit > 0),
+            "limit_pct": limit,
+            "start_value_krw": round(baseline, 2),
+            "start_date": start_date,
+            "current_value_krw": round(current, 2),
+            "change_pct": change_pct,
+            "loss_limit_pct": (-limit if limit > 0 else 0.0),
+            "triggered": triggered,
+            "reason": "daily_loss_triggered" if triggered else None,
+        },
+        "pending_approvals": int((count_row or {}).get("n") or 0),
+    }
+
+
 # --- 오늘 AI 추천 체크리스트 ----------------------------------------------------
 
 
