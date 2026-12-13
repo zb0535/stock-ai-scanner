@@ -893,21 +893,23 @@ export default function App() {
                   <div className="chart-wrap">
                     <ResponsiveContainer width="100%" height={190}>
                       <LineChart data={pick.chart} margin={{ top: 8, right: 8, left: -20, bottom: 0 }}>
-                        <CartesianGrid strokeDasharray="3 3" stroke="#ffffff10" />
-                        <XAxis dataKey="date" tick={{ fill: "#6e7681", fontSize: 10 }} minTickGap={20} />
-                        <YAxis domain={["auto", "auto"]} tick={{ fill: "#6e7681", fontSize: 10 }} />
+                        <CartesianGrid strokeDasharray="3 3" stroke="#e3e9f2" />
+                        <XAxis dataKey="date" tick={{ fill: "#94a3b8", fontSize: 11 }} minTickGap={20} />
+                        <YAxis domain={["auto", "auto"]} tick={{ fill: "#94a3b8", fontSize: 11 }} />
                         <Tooltip
                           contentStyle={{
-                            background: "#0f172a",
-                            border: "1px solid #334155",
-                            borderRadius: "10px",
+                            background: "#ffffff",
+                            border: "1px solid #e3e9f2",
+                            borderRadius: "12px",
+                            color: "#0f172a",
+                            boxShadow: "0 10px 26px -14px rgba(15, 23, 42, 0.3)",
                             fontSize: "12px",
                           }}
                         />
-                        <Legend wrapperStyle={{ fontSize: "11px" }} />
-                        <Line type="monotone" dataKey="price" name="종가" stroke="#38bdf8" dot={false} strokeWidth={2.2} />
-                        <Line type="monotone" dataKey="ma20" name="20일선" stroke="#fbbf24" dot={false} strokeWidth={1.5} />
-                        <Line type="monotone" dataKey="ma60" name="60일선" stroke="#a78bfa" dot={false} strokeWidth={1.5} />
+                        <Legend wrapperStyle={{ fontSize: "11px", color: "#475569" }} />
+                        <Line type="monotone" dataKey="price" name="종가" stroke="#4f46e5" dot={false} strokeWidth={2.2} />
+                        <Line type="monotone" dataKey="ma20" name="20일선" stroke="#f59e0b" dot={false} strokeWidth={1.5} />
+                        <Line type="monotone" dataKey="ma60" name="60일선" stroke="#8b5cf6" dot={false} strokeWidth={1.5} />
                       </LineChart>
                     </ResponsiveContainer>
                   </div>
@@ -1130,18 +1132,18 @@ export default function App() {
               <div className="chart-wrap">
                 <ResponsiveContainer width="100%" height={220}>
                   <LineChart data={detail.chart} margin={{ top: 10, right: 10, left: -15, bottom: 0 }}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#ffffff10" />
-                    <XAxis dataKey="date" tick={{ fill: "#6e7681", fontSize: 10 }} minTickGap={15} />
-                    <YAxis domain={["auto", "auto"]} tick={{ fill: "#6e7681", fontSize: 10 }} />
-                    <Tooltip contentStyle={{ background: "#0f172a", border: "1px solid #334155", borderRadius: "10px" }} />
+                    <CartesianGrid strokeDasharray="3 3" stroke="#e3e9f2" />
+                    <XAxis dataKey="date" tick={{ fill: "#94a3b8", fontSize: 11 }} minTickGap={15} />
+                    <YAxis domain={["auto", "auto"]} tick={{ fill: "#94a3b8", fontSize: 11 }} />
+                    <Tooltip contentStyle={{ background: "#ffffff", border: "1px solid #e3e9f2", borderRadius: "12px", color: "#0f172a", boxShadow: "0 10px 26px -14px rgba(15, 23, 42, 0.3)" }} />
                     {detail.levels?.resistance_60d && (
-                      <ReferenceLine y={detail.levels.resistance_60d} stroke="#f87171" strokeDasharray="4 4" />
+                      <ReferenceLine y={detail.levels.resistance_60d} stroke="#ef4444" strokeDasharray="4 4" />
                     )}
                     {detail.levels?.support_60d && (
-                      <ReferenceLine y={detail.levels.support_60d} stroke="#34d399" strokeDasharray="4 4" />
+                      <ReferenceLine y={detail.levels.support_60d} stroke="#059669" strokeDasharray="4 4" />
                     )}
-                    <Line type="monotone" dataKey="price" name="종가" stroke="#38bdf8" dot={false} strokeWidth={2.2} />
-                    <Line type="monotone" dataKey="ma20" name="20일선" stroke="#fbbf24" dot={false} strokeWidth={1.5} />
+                    <Line type="monotone" dataKey="price" name="종가" stroke="#4f46e5" dot={false} strokeWidth={2.2} />
+                    <Line type="monotone" dataKey="ma20" name="20일선" stroke="#f59e0b" dot={false} strokeWidth={1.5} />
                   </LineChart>
                 </ResponsiveContainer>
               </div>

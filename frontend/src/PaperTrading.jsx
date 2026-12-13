@@ -96,7 +96,7 @@ function MiniPriceChart({ history, avgPrice, currency }) {
   const high = Math.max(...closes);
   const low = Math.min(...closes);
   const up = last >= closes[0];
-  const stroke = up ? "#34d399" : "#f87171";
+  const stroke = up ? "#059669" : "#dc2626";
   return (
     <div className="price-chart-wrap">
       <svg className="price-chart" viewBox={`0 0 ${W} ${H}`} role="img"
@@ -105,7 +105,7 @@ function MiniPriceChart({ history, avgPrice, currency }) {
         <path d={line} fill="none" stroke={stroke} strokeWidth="2" strokeLinejoin="round" />
         {avg !== null && (
           <line x1={PAD} x2={W - PAD} y1={py(avg)} y2={py(avg)}
-            stroke="#fbbf24" strokeWidth="1.4" strokeDasharray="5 4" />
+            stroke="#d97706" strokeWidth="1.4" strokeDasharray="5 4" />
         )}
         <circle cx={px(closes.length - 1)} cy={py(last)} r="3.4" fill={stroke} />
       </svg>
@@ -2169,19 +2169,19 @@ export default function PaperTradingView({ session, onUnauthorized }) {
           <div className="chart-wrap">
             <ResponsiveContainer width="100%" height={240}>
               <LineChart data={chart} margin={{ top: 10, right: 12, left: 0, bottom: 0 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#ffffff10" />
-                <XAxis dataKey="date" tick={{ fill: "#6e7681", fontSize: 10 }} minTickGap={20} />
+                <CartesianGrid strokeDasharray="3 3" stroke="#e3e9f2" />
+                <XAxis dataKey="date" tick={{ fill: "#94a3b8", fontSize: 11 }} minTickGap={20} />
                 <YAxis
                   domain={["auto", "auto"]}
-                  tick={{ fill: "#6e7681", fontSize: 10 }}
+                  tick={{ fill: "#94a3b8", fontSize: 11 }}
                   tickFormatter={(value) => `${Math.round(value / 10000).toLocaleString()}만`}
                 />
                 <Tooltip
-                  contentStyle={{ background: "#0f172a", border: "1px solid #334155", borderRadius: "10px" }}
+                  contentStyle={{ background: "#ffffff", border: "1px solid #e3e9f2", borderRadius: "12px", color: "#0f172a", boxShadow: "0 10px 26px -14px rgba(15, 23, 42, 0.3)" }}
                   formatter={(value) => [won(value), "총 자산"]}
                 />
-                <ReferenceLine y={account?.initial_cash_krw} stroke="#94a3b8" strokeDasharray="4 4" />
-                <Line type="monotone" dataKey="total" stroke="#38bdf8" dot={false} strokeWidth={2.2} />
+                <ReferenceLine y={account?.initial_cash_krw} stroke="#cbd5e1" strokeDasharray="4 4" />
+                <Line type="monotone" dataKey="total" stroke="#4f46e5" dot={false} strokeWidth={2.2} />
               </LineChart>
             </ResponsiveContainer>
           </div>
