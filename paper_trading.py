@@ -71,10 +71,12 @@ import fcm
 import history_store
 import kospi200_scanner
 import market_calendar
+import market_regime
 import memory_guard
 import naver_finance
 import paper_auth
 import paper_dividends
+import paper_review
 import paper_store
 import prob_stats
 import realtime_quotes
@@ -119,6 +121,21 @@ MAX_POSITIONS = int(os.environ.get("PAPER_MAX_POSITIONS", "8"))
 # 한 종목이 총자산에서 차지할 수 있는 비중 상한(AI가 몰빵하는 것을 막는 안전장치).
 MAX_POSITION_WEIGHT = float(os.environ.get("PAPER_MAX_POSITION_WEIGHT", "0.30"))
 MIN_ORDER_KRW = float(os.environ.get("PAPER_MIN_ORDER_KRW", "10000"))
+
+# --- 섹터 분산(v2.28) --------------------------------------------------------
+# 같은 업종에 몰리면 한 업종 악재에 계좌가 통째로 흔들린다. AI가 고른 종목이 이미 2종목 있는
+# 섹터면 건너뛰고, 그 섹터의 평가금액이 총자산의 40%를 넘지 않게 매수 금액을 줄인다.
+# 섹터를 모르는 종목(`Unknown`)은 이 제한에서 뺀다 — 정보가 없다고 매수를 막으면 화면에서
+# 이유를 설명할 수 없고, 스크리너가 섹터를 못 채운 날 매매가 통째로 멈춘다.
+SECTOR_LIMIT_ENABLED = (os.environ.get("PAPER_SECTOR_LIMIT") or "1").strip() not in (
+    "0", "false", "False")
+SECTOR_MAX_POSITIONS = max(1, int(os.environ.get("PAPER_SECTOR_MAX_POSITIONS", "2")))
+SECTOR_MAX_WEIGHT = float(os.environ.get("PAPER_SECTOR_MAX_WEIGHT", "0.40"))
+UNKNOWN_SECTOR = "Unknown"
+# 이 프로세스가 본 종목의 섹터를 기억한다(스크리너 후보 행에서 채운다). 보유 종목은 후보에
+# 없을 수 있어서, 직전 실행에서 본 섹터를 재사용하면 네이버·S&P 표를 다시 부르지 않는다.
+_SECTOR_MEMORY: dict[str, str] = {}
+_SECTOR_MEMORY_MAX = 2000
 # 계정별 소액 1주 보정(`allow_min_one_share`) — 배정액이 1주 값보다 작아도 1주는 살 수 있는 상한 비중.
 # 기본 50%: 총자산 20만 원이면 10만 원 이하의 1주는 살 수 있다(그보다 큰 종목은 그대로 건너뛴다).
 MIN_ONE_SHARE_WEIGHT = float(os.environ.get("PAPER_MIN_ONE_SHARE_WEIGHT", "0.50"))
@@ -209,6 +226,67 @@ STRATEGY_CRITERIA = {
     "balanced": "재무가 안정적이고 과열되지 않은 균형 잡힌 종목",
 }
 
+def _remember_sector(ticker, sector) -> str | None:
+    """종목 섹터를 정규화해 기억한다 — 빈 값·플레이스홀더는 None."""
+    name = sector_pe.normalize_sector(sector)
+    symbol = str(ticker or "").strip().upper()
+    if name and symbol:
+        if len(_SECTOR_MEMORY) >= _SECTOR_MEMORY_MAX and symbol not in _SECTOR_MEMORY:
+            _SECTOR_MEMORY.clear()   # 무한히 쌓이지 않게(값은 다음 실행이 다시 채운다)
+        _SECTOR_MEMORY[symbol] = name
+    return name
+
+
+def _sector_of(ticker, row: dict | None = None, lookup: bool = True) -> str:
+    """종목 → 섹터명(GICS·KRX 업종 정규화). 모르면 `Unknown`.
+
+    순서: 후보 행의 `sector` → 이 프로세스가 기억한 섹터 → (허용 시) 시장별 출처.
+    미국은 S&P 500 표(이미 스크리닝이 받아 둔 캐시)에서, 한국은 네이버 업종(6시간 캐시)에서
+    읽는다. `lookup=False`(테스트·주입 경로)면 외부 조회를 하지 않는다.
+    """
+    symbol = str(ticker or "").strip().upper()
+    if not symbol:
+        return UNKNOWN_SECTOR
+    if isinstance(row, dict):
+        name = _remember_sector(symbol, row.get("sector"))
+        if name:
+            return name
+    name = _SECTOR_MEMORY.get(symbol)
+    if name:
+        return name
+    if not lookup:
+        return UNKNOWN_SECTOR
+    try:
+        if market_of(symbol) == "KR":
+            data = naver_finance.get_fundamentals(symbol) or {}
+            name = _remember_sector(symbol, data.get("sector"))
+        else:
+            name = _remember_sector(symbol, sector_pe.us_sector(symbol))
+    except Exception as exc:   # 섹터 조회 실패가 매매를 막지 않는다
+        logger.debug("%s 섹터 조회 실패: %s: %s", symbol, type(exc).__name__, str(exc)[:120])
+        return UNKNOWN_SECTOR
+    return name or UNKNOWN_SECTOR
+
+
+def _sector_usage(positions: list[dict], views: dict | None, lookup: bool = True) -> dict:
+    """보유 포지션의 섹터별 (종목 수, 평가금액 원화) — `views`가 없으면 금액 0."""
+    rows = (views or {}).get("positions") or []
+    value_by_ticker = {str(row.get("ticker") or "").upper(): _num(row.get("market_value_krw")) or 0.0
+                       for row in rows if isinstance(row, dict)}
+    usage: dict[str, dict] = {}
+    for position in positions or []:
+        symbol = str(position.get("ticker") or "").strip().upper()
+        if not symbol:
+            continue
+        sector = _sector_of(symbol, lookup=lookup)
+        if sector == UNKNOWN_SECTOR:
+            continue     # 모르는 섹터는 제한에서 뺀다
+        bucket = usage.setdefault(sector, {"count": 0, "value_krw": 0.0})
+        bucket["count"] += 1
+        bucket["value_krw"] = round(bucket["value_krw"] + value_by_ticker.get(symbol, 0.0), 2)
+    return usage
+
+
 AUTO_STATE: dict = {"started": False, "last_check": None, "last_run": None, "last_error": None}
 # 같은 순간에 자동 실행과 수동 실행이 겹치면 두 실행이 같은 현금을 보고 각자 매수해
 # 시드머니를 넘겨 살 수 있다(실서버에서 확인). 실행은 프로세스 안에서 하나만 돈다.
@@ -285,6 +363,14 @@ def normalize_markets(value) -> list[str]:
 
 def criteria_for(strategy: str | None) -> str:
     return STRATEGY_CRITERIA.get(str(strategy or ""), STRATEGY_CRITERIA["balanced"])
+
+
+def _fmt_signed(value) -> str:
+    """프롬프트·안내용 부호 있는 백분율 — 값이 없으면 '모름'."""
+    number = _num(value)
+    if number is None:
+        return "모름"
+    return f"{number:+.1f}"
 
 
 def _num(value):
@@ -616,7 +702,8 @@ def build_prompt(account: dict, markets: list[str], cash_krw: float, total_value
                  positions: list[dict], candidates: dict[str, list[dict]], fx: dict,
                  recent_sells: dict | None = None,
                  candles: dict[str, dict] | None = None,
-                 allow_buys: bool = True, allow_sells: bool = True) -> str:
+                 allow_buys: bool = True, allow_sells: bool = True,
+                 regime: dict | None = None) -> str:
     """매매 판단 프롬프트 — 그 계좌에 있는 돈과 그 시장 후보만 주고 JSON 하나만 받는다.
 
     `allow_buys`/`allow_sells`는 그 계좌의 AI 모드(v2.18)에서 온다. 매수만 하는 계좌에는 매도
@@ -665,6 +752,25 @@ def build_prompt(account: dict, markets: list[str], cash_krw: float, total_value
             "- 후보 목록에 없는 종목은 절대 사지 마라. 보유 목록에 없는 종목은 팔지 마라.",
             f"- 매수는 최대 {AI_MAX_BUYS}종목, 한 종목은 총자산의 {int(MAX_POSITION_WEIGHT * 100)}% 이하.",
             f"- 종목당 최소 주문 금액은 {int(MIN_ORDER_KRW):,}원이다(그보다 작게 쓰지 마라).",
+            (f"- 섹터 분산(서버가 자동으로 막는다): 같은 섹터 최대 {SECTOR_MAX_POSITIONS}종목, "
+             f"섹터 비중은 총자산의 {int(SECTOR_MAX_WEIGHT * 100)}% 이하. 후보의 `sector`가 겹치면 "
+             "다른 섹터 후보를 골라라."),
+        ]
+        if isinstance(regime, dict) and regime.get("regime"):
+            tag = regime.get("emoji") or ""
+            lines.append(
+                f"- 시장 상태({regime.get('index') or '지수'}): {tag} {regime.get('label')} — "
+                f"{regime.get('note') or ''} "
+                f"(20일선 대비 {_fmt_signed(regime.get('above_ma20_pct'))}%, 최근 5일 "
+                f"{_fmt_signed(regime.get('ret5_pct'))}%)")
+            if market_regime.is_bear(regime):
+                limits = market_regime.buy_limits(regime)
+                lines.append(
+                    f"- **하락장 방어 중**: 이번 실행 매수는 최대 {limits['max_buys']}종목, 금액은 "
+                    f"네가 정한 금액의 {int(limits['scale'] * 100)}%만 집행되고, 총자산의 "
+                    f"{int(limits['cash_floor_ratio'] * 100)}%는 현금으로 남긴다(서버가 자동으로 "
+                    "자른다). 사겠다면 가장 확실한 한 종목만 골라라.")
+        lines += [
             "- **매수는 근거가 보이면 적극적으로 한다.** 현금을 들고만 있는 것도 손실이다 — "
             "왕복 수수료·증권거래세·환전 스프레드(0.15~0.25%)는 조금만 오르면 만회되는 비용이니, "
             "그 비용을 아끼려고 매수를 미루는 쪽을 기본으로 삼지 마라.",
@@ -1731,7 +1837,7 @@ def _position_views(positions: list[dict], price_fn, fx_rate: float) -> dict:
 def run(market=None, force: bool = False, trigger: str = "manual", db_path: str | None = None,
         ai_call=None, price_fn=None, candidate_fn=None, fx_fn=None,
         now: datetime | None = None, push_fn=None, user_id: int | None = None,
-        history_fn=None) -> dict:
+        history_fn=None, regime_fn=None) -> dict:
     """지정한 시장 계좌에서 AI 모의투자 1회 실행(매도 → 매수 → 스냅샷). 동시에 두 번 돌지 않는다.
 
     `market`: "US"(미국 계좌) 또는 "KR"(한국 계좌). 비우면 미국 계좌.
@@ -1752,7 +1858,7 @@ def run(market=None, force: bool = False, trigger: str = "manual", db_path: str 
         return _run_locked(market=scope, force=force, trigger=trigger, db_path=db_path,
                            ai_call=ai_call, price_fn=price_fn, candidate_fn=candidate_fn,
                            fx_fn=fx_fn, now=now, push_fn=push_fn, user_id=uid,
-                           history_fn=history_fn)
+                           history_fn=history_fn, regime_fn=regime_fn)
     finally:
         # 매매가 끝나면 상태 스냅샷은 반드시 새로 만든다(체결 직후 탭은 최신 값이어야 한다).
         invalidate_status_cache(db_path)
@@ -1762,7 +1868,7 @@ def run(market=None, force: bool = False, trigger: str = "manual", db_path: str 
 def _run_locked(market=None, force: bool = False, trigger: str = "manual",
                 db_path: str | None = None, ai_call=None, price_fn=None, candidate_fn=None,
                 fx_fn=None, now: datetime | None = None, push_fn=None,
-                user_id: int | None = None, history_fn=None) -> dict:
+                user_id: int | None = None, history_fn=None, regime_fn=None) -> dict:
     """실제 실행 본체(`run`이 락을 잡고 부른다) — 한 시장 계좌만 건드린다.
 
     `market`: "US"/"KR". 그 계좌의 현금·보유·설정만 보고, 그 계좌에만 기록한다.
@@ -1770,7 +1876,10 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
     `ai_call(prompt) -> str|dict|None`, `price_fn(tickers) -> (prices, sources)`,
     `candidate_fn(market, criteria) -> list[dict]`, `fx_fn() -> {"rate","source"}`,
     `push_fn(sells, buys, db_path) -> dict`는 테스트·대체 경로용 주입점이다.
+    `regime_fn(market) -> dict`는 지수 추세 조회 주입점 — 없으면 `market_regime.detect`.
+    시세·후보 함수를 주입한 테스트 경로에서는 지수·섹터 외부 조회를 하지 않는다.
     """
+    injected = price_fn is not None or candidate_fn is not None
     price_fn = price_fn or default_prices
     candidate_fn = candidate_fn or default_candidates
     fx_fn = fx_fn or get_usd_krw
@@ -1839,6 +1948,26 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
     skipped: list[dict] = []
     notes: list[str] = []
 
+    # --- 0) 시장 상태(레짐) — 지수가 하락장이면 매수 금액·건수를 줄이고 현금 바닥을 만든다. ---
+    # 지수를 못 받으면 `market_regime`이 중립으로 돌려주므로 매매는 멈추지 않는다.
+    if regime_fn is not None:
+        regime = regime_fn(scope)
+    elif injected:
+        regime = market_regime.neutral(scope, reason="injected_path")
+    else:
+        regime = market_regime.detect(scope)
+    if not isinstance(regime, dict):
+        regime = market_regime.neutral(scope, reason="invalid")
+    buy_limit = market_regime.buy_limits(regime)
+    bear_mode = market_regime.is_bear(regime)
+    # 하락장에서 지켜야 할 최소 현금(원) — 이 선을 넘는 매수는 금액을 깎거나 건너뛴다.
+    cash_floor = round(total_value * float(buy_limit["cash_floor_ratio"]), 2)
+    if bear_mode:
+        notes.append(
+            f"🛡️ {regime.get('label') or '하락장'} — {regime.get('note') or ''}"
+            f" (매수 최대 {buy_limit['max_buys']}종목 · 금액 {int(buy_limit['scale'] * 100)}% "
+            f"· 현금 {int(float(buy_limit['cash_floor_ratio']) * 100)}% 유지)")
+
     # --- 1) 후보 수집(그 계좌의 시장만) — 매도를 하지 않는 계좌(sell_only)는 후보가 필요 없다 ---
     candidates: dict[str, list[dict]] = {}
     for market in (targets if allow_buys else []):
@@ -1853,6 +1982,11 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
     # 이 요약은 참고 재료일 뿐이다: 실패하거나 일봉이 부족하면 그냥 빠지고 기존 전략대로 돈다.
     history_fn = history_fn or stock_tools.get_history
     candles: dict[str, dict] = {}
+    # 후보 행이 이미 알고 있는 섹터는 기억해 둔다(보유 종목의 섹터 분산 판단이 네트워크를 다시
+    # 부르지 않게 — v2.28).
+    for market_rows in candidates.values():
+        for row in market_rows or []:
+            _remember_sector(row.get("ticker"), row.get("sector"))
     watch = [row.get("ticker") for market_rows in candidates.values() for row in market_rows]
     watch += [row.get("ticker") for row in views["positions"]]
     for ticker in dict.fromkeys(symbol for symbol in watch if symbol):
@@ -1927,7 +2061,8 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
         prompt = build_prompt(account, targets if allow_buys else [], cash, total_value,
                               list(view_by_ticker.values()), candidates, fx,
                               recent_sells=recent_sells, candles=candles,
-                              allow_buys=allow_buys, allow_sells=allow_sells)
+                              allow_buys=allow_buys, allow_sells=allow_sells,
+                              regime=regime)
         decision, ai_source = _ai_decide(prompt, ai_call)
         if decision:
             notes.append(str(decision.get("market_note") or "")[:300])
@@ -2073,6 +2208,24 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
         total_now = cash_now + views_now["stock_value_krw"]
         cap_remaining = total_now * MAX_POSITION_WEIGHT - 0.0
         amount = min(float(item["amount_krw"]), cash_now, cap_remaining)
+        # v2.28 — 하락장 방어: 이번 실행 매수 건수 상한을 먼저 보고, 금액을 줄이고,
+        # 현금 바닥(기본 총자산의 35%)을 넘는 매수는 하지 않는다.
+        if buy_limit["max_buys"] is not None and len(buys) >= int(buy_limit["max_buys"]):
+            skipped.append({"ticker": symbol,
+                            "reason": ("하락장 방어 — 이번 실행은 최대 "
+                                       f"{int(buy_limit['max_buys'])}종목만 매수")})
+            continue
+        if float(buy_limit["scale"]) < 1.0:
+            amount = round(amount * float(buy_limit["scale"]), 2)
+        if cash_floor > 0:
+            room_cash = round(cash_now - cash_floor, 2)
+            if room_cash <= 0:
+                skipped.append({"ticker": symbol,
+                                "reason": ("하락장 방어 — 현금 "
+                                           f"{int(float(buy_limit['cash_floor_ratio']) * 100)}% "
+                                           "유지(남은 여유 없음)")})
+                continue
+            amount = min(amount, room_cash)
         # v2.23 — 계정별 소액 1주 보정: 배정액이 1주 값보다 작아도 1주는 살 수 있게 예산을 올린다.
         # 현금이 1주 값 이상이고 1주 매수 후 비중이 총자산의 50% 이하일 때만이다(그 종목 하나에
         # 계좌 절반을 넘기지는 않는다). 한국 주식만 1주 단위라 이 보정도 한국 계좌에만 적용된다.
@@ -2083,6 +2236,26 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
                     and one_cost <= total_now * MIN_ONE_SHARE_WEIGHT + 1e-6):
                 amount = round(one_cost + 0.01, 2)
                 one_share_fill = True
+        # v2.28 — 섹터 분산: 같은 섹터 2종목·총자산 40% 상한. 섹터를 모르는 종목은 제한하지
+        # 않는다(정보가 없다고 매매를 막으면 이유도 설명할 수 없다).
+        if SECTOR_LIMIT_ENABLED:
+            sector = _sector_of(symbol, row, lookup=not injected)
+            if sector != UNKNOWN_SECTOR:
+                usage = _sector_usage(positions_now, views_now, lookup=not injected)
+                used = usage.get(sector) or {"count": 0, "value_krw": 0.0}
+                if used["count"] >= SECTOR_MAX_POSITIONS:
+                    skipped.append({"ticker": symbol,
+                                    "reason": (f"섹터 분산 — {sector} {used['count']}종목 보유 중"
+                                               f"(최대 {SECTOR_MAX_POSITIONS}종목)")})
+                    continue
+                room = round(total_now * SECTOR_MAX_WEIGHT - float(used["value_krw"]), 2)
+                if room <= 0:
+                    skipped.append({"ticker": symbol,
+                                    "reason": (f"섹터 분산 — {sector} 비중 상한"
+                                               f"(총자산의 {int(SECTOR_MAX_WEIGHT * 100)}%) 도달")})
+                    continue
+                if amount > room:
+                    amount = room
         if amount < MIN_ORDER_KRW and not one_share_fill:
             skipped.append({"ticker": symbol, "reason": "종목 비중 상한 때문에 금액이 너무 작음"})
             continue
@@ -2157,6 +2330,10 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
         "hold": hold,
         "hold_reason": hold_reason,
         "ai_source": ai_source,
+        # v2.28 — 이번 실행의 시장 상태(레짐)와 하락장 매수 제한값. 앱·웹이 "왜 현금을 쥐었는지"
+        # 이 응답 하나로 설명한다(상태 화면의 `market_regime`과 같은 모양).
+        "market_regime": regime,
+        "buy_limits": buy_limit,
         "fx": fx,
         "fee_policy": fee_policy(),
         "rules": paper_rules(),
@@ -2640,7 +2817,8 @@ def status(db_path: str | None = None, price_fn=None, fx_fn=None,
            use_cache: bool | None = None, user_id: int | None = None,
            include_broker: bool | None = None, include_custom_prompt: bool = True,
            refresh: bool = False, _snapshot_override: dict | None = None,
-           _account_id: int | None = None, _user: dict | None = None) -> dict:
+           _account_id: int | None = None, _user: dict | None = None,
+           regime_fn=None) -> dict:
     """한 계좌의 상세(보유·체결·수익률) + **그 유저의 두 계좌를 나란히 비교하는 요약**.
 
     반환: `market`이 지정한 계좌(기본 미국)의 `account`·`positions`·`trades`·`equity_history`와
@@ -2699,6 +2877,14 @@ def status(db_path: str | None = None, price_fn=None, fx_fn=None,
     ]
     is_admin = bool(user.get("is_admin"))
     show_broker = is_admin if include_broker is None else bool(include_broker and is_admin)
+    # v2.28 — 지금 시장 상태(레짐). 실제 경로에서는 30분 캐시된 지수 판정을 쓰고(없으면 이번에
+    # 조회), 시세·환율을 주입한 테스트 경로에서는 캐시만 읽는다(외부 조회 금지).
+    if regime_fn is not None:
+        regime = regime_fn(scope)
+    elif price_fn is None and fx_fn is None:
+        regime = market_regime.detect(scope)
+    else:
+        regime = market_regime.summary(scope)
     return {
         "market": scope,
         "user": paper_auth.public_user(user),
@@ -2738,6 +2924,9 @@ def status(db_path: str | None = None, price_fn=None, fx_fn=None,
         "equity_history": snapshot["equity"][account_id],
         "accounts": rows,
         "comparison": [rows["US"], rows["KR"]],
+        # v2.28 — 시장 상태(상승장·중립·하락장)와 하락장 매수 제한값. 웹·앱의 레짐 배지와
+        # "왜 현금을 쥐고 있는지" 설명이 이 값 하나로 그려진다.
+        "market_regime": regime,
         "auto_schedule": schedule,
         "next_auto": next_auto_info(account),
         "fee_policy": fee_policy(),
@@ -2782,6 +2971,31 @@ def cached_status(db_path: str | None = None, market: str | None = None,
     except Exception as exc:  # 캐시 모양이 깨졌으면 평소 조회로 돌아간다
         logger.warning("캐시 상태 응답 실패: %s: %s", type(exc).__name__, str(exc)[:120])
         return None
+
+
+def review(market=None, user_id: int | None = None, db_path: str | None = None,
+           limit: int = 500) -> dict:
+    """**AI 매매 복기** — 한 계좌의 끝난 거래로 승률·매도 유형·매수 신호별 성과를 센다.
+
+    체결 내역(`paper_trades`)을 최근 `limit`건(기본 500, 최대 2000) 읽어 오래된 것부터
+    `paper_review.build_review`에 넘긴다. 표본이 0건이어도 빈 상태를 정상 모양으로 돌려준다.
+    """
+    scope = account_scope(market)
+    uid = int(user_id or paper_store.DEFAULT_USER_ID)
+    account_id = paper_store.account_id_for(uid, scope, db_path)
+    count = max(1, min(int(limit or 500), 2000))
+    trades = paper_store.recent_trades(limit=count, db_path=db_path, account_id=account_id)
+    trades.reverse()   # recent_trades는 최신이 앞 — 복기는 시간순(오래된 것부터)으로 짝짓는다
+    stats = paper_review.build_review(trades)
+    return {
+        "ok": True,
+        "market": scope,
+        "label": account_label(scope),
+        "user_id": uid,
+        "account_id": account_id,
+        "review": stats,
+        "as_of": paper_store._now(),
+    }
 
 
 def next_auto_info(account: dict, now: datetime | None = None) -> dict:

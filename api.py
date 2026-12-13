@@ -37,6 +37,7 @@ import auction_store
 import auction
 import broker
 import broker_credentials
+import market_regime
 import paper_trading
 from finnhub_client import status as finnhub_status
 
@@ -128,6 +129,9 @@ async def lifespan(_app: FastAPI):
     # 첫 탭부터 빠르게: 20초 뒤 상태 스냅샷을 만들고, 이후 60초마다 새로 채워 둔다
     # (사용자가 앱을 열면 캐시를 바로 받는다 — 가장 오래된 값도 1분 안쪽).
     paper_trading.start_status_warm()
+    # 🌡️ 지수 추세(레짐)도 기동 45초 뒤 한 번 데우고, 30분마다 갱신한다 — 첫 탭이 지수
+    # 일봉 조회를 기다리지 않게(실패해도 데몬 스레드라 서버는 그대로 돈다).
+    market_regime.warm()
     try:
         yield
     finally:
@@ -2042,6 +2046,26 @@ def paper_status(request: Request, trades: int = 40, history: int = 180, market:
     except Exception as exc:
         logger.exception("모의투자 상태 조회 실패: %s", exc)
         raise HTTPException(status_code=503, detail="paper_storage_unavailable")
+
+
+@app.get("/api/paper/review")
+def paper_review_get(request: Request, market: str = "US", limit: int = 500,
+                    user_id: int | None = None):
+    """🧠 **AI 매매 복기** — 한 계좌의 승률·평균 손익·매도 유형·매수 신호별 성과(v2.28).
+
+    `paper_trades`의 **끝난 거래**(실현손익이 기록된 매도)만 세고, 각 매도는 그 종목의 직전
+    매수 사유와 이어 붙인다. 표본이 0건이면 `overall.closed: 0`과 `null` 비율로 정상 응답한다
+    (0%와 '표본 없음'을 화면이 구분할 수 있게). `X-Paper-User-Token`의 그 유저 계좌만 본다.
+    """
+    user = _paper_user(request)
+    target, _is_self = _paper_target(user, user_id=user_id)
+    try:
+        return paper_trading.review(market=market, user_id=target, limit=limit)
+    except ValueError as exc:
+        raise _paper_value_error(exc) from exc
+    except Exception as exc:
+        logger.exception("모의투자 복기 조회 실패: %s", exc)
+        raise HTTPException(status_code=503, detail="paper_storage_unavailable") from exc
 
 
 @app.post("/api/paper/configure")

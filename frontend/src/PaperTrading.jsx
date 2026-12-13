@@ -800,6 +800,169 @@ function FriendProfileModal({ profile, busy, error, onClose }) {
   );
 }
 
+// 🌡️ 시장 상태(레짐) 배너(v2.28) — 지금 지수가 상승장·중립·하락장인지와, 하락장이면 무엇을
+// 줄이고 있는지 한 줄로 보여 준다. 서버가 `/api/paper/status`의 `market_regime`으로 내려준다.
+function RegimeBanner({ regime, market }) {
+  if (!regime) return null;
+  const code = ["bull", "neutral", "bear"].includes(regime.regime) ? regime.regime : "neutral";
+  const index = regime.index || (market === "KR" ? "코스피" : "S&P 500");
+  const above = regime.above_ma20_pct;
+  const ret5 = regime.ret5_pct;
+  return (
+    <div className={`paper-regime ${code}`}>
+      <div className="paper-regime-head">
+        <span className="paper-regime-badge">
+          {regime.emoji || "⚖️"} {regime.label || "중립"}
+        </span>
+        <span className="paper-regime-index">{index}</span>
+        {above !== null && above !== undefined && (
+          <span className={`ret ${retClass(above)}`}>20일선 대비 {pct(above)}</span>
+        )}
+        {ret5 !== null && ret5 !== undefined && (
+          <span className={`ret ${retClass(ret5)}`}>최근 5일 {pct(ret5)}</span>
+        )}
+        {code === "bear" && (
+          <span className="paper-regime-guard">
+            현금 {regime.cash_target_pct ?? 35}% 유지 · 매수 금액 {regime.buy_scale_pct ?? 50}%
+            {regime.max_buys ? ` · 최대 ${regime.max_buys}종목` : ""}
+          </span>
+        )}
+        {regime.available === false && <span className="sub">지수 조회 실패 — 중립으로 진행</span>}
+      </div>
+      {regime.note && <p className="paper-regime-note">{regime.note}</p>}
+    </div>
+  );
+}
+
+// 🧠 AI 매매 복기(v2.28) — 끝난 거래의 승률·매도 유형·매수 신호별 성과.
+// 비율이 null이면 '표본 없음'이다(0%로 보이지 않게 —로 비운다).
+function ReviewSection({ review, loading, error, onRetry }) {
+  if (loading) return <div className="list-empty">복기 통계를 계산하는 중...</div>;
+  if (error) {
+    return (
+      <div className="list-empty">
+        {error}{" "}
+        <button type="button" className="ghost" onClick={onRetry}>다시 시도</button>
+      </div>
+    );
+  }
+  if (!review) return <div className="list-empty">복기 통계가 아직 없습니다.</div>;
+  const overall = review.overall || {};
+  const closed = Number(overall.closed || 0);
+  if (!closed) {
+    return (
+      <div className="list-empty">
+        아직 끝난 거래가 없습니다. 매도가 체결되면 승률·매도 유형·매수 신호별 성과가 여기에 쌓입니다.
+      </div>
+    );
+  }
+  const rate = (value) =>
+    value === null || value === undefined ? "표본 없음" : `${Number(value).toFixed(1)}%`;
+  const empty = (row) => !row || !row.count;
+  return (
+    <div className="paper-review">
+      <div className="score-metrics paper-review-metrics">
+        <div className="metric">
+          <span>끝난 거래</span>
+          <strong>{closed}건</strong>
+          <em>이긴 거래 {overall.wins ?? 0} · 진 거래 {overall.losses ?? 0}</em>
+        </div>
+        <div className="metric">
+          <span>승률</span>
+          <strong>{rate(overall.win_rate_pct)}</strong>
+          <em>수수료·세금·환차 뺀 순액 기준</em>
+        </div>
+        <div className="metric">
+          <span>평균 수익률</span>
+          <strong className={retClass(overall.avg_return_pct)}>{pct(overall.avg_return_pct)}</strong>
+          <em>거래 1건당 평균 {won(overall.avg_pnl_krw)}</em>
+        </div>
+        <div className="metric">
+          <span>총 실현 손익</span>
+          <strong className={retClass(overall.realized_pnl_krw)}>{won(overall.realized_pnl_krw)}</strong>
+          <em>세후 배당금은 제외</em>
+        </div>
+      </div>
+
+      <h4 className="paper-review-title">매도 유형별</h4>
+      <div className="table-scroll">
+        <table className="paper-table paper-review-table">
+          <thead>
+            <tr>
+              <th>유형</th>
+              <th>건수</th>
+              <th>승률</th>
+              <th>평균 수익률</th>
+              <th>실현 손익</th>
+            </tr>
+          </thead>
+          <tbody>
+            {(review.by_sell_reason || []).map((row) => (
+              <tr key={row.key} className={empty(row) ? "muted" : ""}>
+                <td>{row.label}</td>
+                <td>{row.count}건</td>
+                <td>{rate(row.win_rate_pct)}</td>
+                <td className={retClass(row.avg_return_pct)}>{pct(row.avg_return_pct)}</td>
+                <td className={retClass(row.realized_pnl_krw)}>{won(row.realized_pnl_krw)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      <h4 className="paper-review-title">매수 신호별</h4>
+      <p className="paper-caption">
+        매수 사유에 적힌 신호로 나눈 성과입니다. 한 거래에 신호가 여럿이면 각 신호에 모두 들어갑니다.
+      </p>
+      <div className="table-scroll">
+        <table className="paper-table paper-review-table">
+          <thead>
+            <tr>
+              <th>신호</th>
+              <th>표본</th>
+              <th>승률</th>
+              <th>평균 수익률</th>
+              <th>실현 손익</th>
+            </tr>
+          </thead>
+          <tbody>
+            {(review.by_signal || []).map((row) => (
+              <tr key={row.key} className={empty(row) ? "muted" : ""}>
+                <td>{row.label}</td>
+                <td>{row.count}건</td>
+                <td>{rate(row.win_rate_pct)}</td>
+                <td className={retClass(row.avg_return_pct)}>{pct(row.avg_return_pct)}</td>
+                <td className={retClass(row.realized_pnl_krw)}>{won(row.realized_pnl_krw)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {(review.recent || []).length > 0 && (
+        <>
+          <h4 className="paper-review-title">최근 끝난 거래</h4>
+          <ul className="paper-review-recent">
+            {review.recent.map((row, index) => (
+              <li key={`${row.ticker}-${row.sell_date}-${index}`}>
+                <b>{row.ticker}</b>
+                <span className="sub">{row.sell_date} · {row.sell_label}</span>
+                <span className={`ret ${retClass(row.return_pct)}`}>{pct(row.return_pct)}</span>
+                <span className={`ret ${retClass(row.pnl_krw)}`}>{won(row.pnl_krw)}</span>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      {(review.unmatched_sells || 0) > 0 && (
+        <p className="paper-caption">
+          매수 기록 없이 팔린 {review.unmatched_sells}건은 신호별 집계에서 빠졌습니다(직전 매수 사유가 없음).
+        </p>
+      )}
+    </div>
+  );
+}
+
 export default function PaperTradingView({ session, onUnauthorized }) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -818,6 +981,11 @@ export default function PaperTradingView({ session, onUnauthorized }) {
   const [tradesOpen, setTradesOpen] = useState(false);
   const [rankOpen, setRankOpen] = useState(false);
   const [chartOpen, setChartOpen] = useState(false);
+  // 🧠 AI 매매 복기(v2.28) — 펼 때 한 번 불러오고, 매매·계좌가 바뀌면 다시 부른다.
+  const [reviewOpen, setReviewOpen] = useState(false);
+  const [review, setReview] = useState(null);
+  const [reviewLoading, setReviewLoading] = useState(false);
+  const [reviewError, setReviewError] = useState("");
   const [orderOpen, setOrderOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   // 🏆 친구 계좌 관전 팝업 — 랭킹 행을 누르면 연다.
@@ -909,6 +1077,33 @@ export default function PaperTradingView({ session, onUnauthorized }) {
     });
   }, []);
 
+  const loadReview = useCallback(
+    async (scope = market, active = session) => {
+      if (!active?.token) return;
+      setReviewLoading(true);
+      try {
+        const res = await fetch(`${API_BASE}/api/paper/review?market=${scope}`, {
+          headers: authHeaders(active),
+        });
+        if (!res.ok) throw new Error(`복기 통계를 불러오지 못했습니다 (${res.status})`);
+        const body = await res.json();
+        setReview(body?.review || null);
+        setReviewError("");
+      } catch (err) {
+        setReviewError(err.message);
+      } finally {
+        setReviewLoading(false);
+      }
+    },
+    [market, session]
+  );
+
+  // 복기 아코디언을 펼 때만 부른다(계좌·시장이 바뀌면 새로).
+  useEffect(() => {
+    if (reviewOpen && session?.token) loadReview(market);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reviewOpen, market, session?.token]);
+
   const loadRanking = useCallback(async (active = session) => {
     try {
       const res = await fetch(`${API_BASE}/api/paper/leaderboard`, {
@@ -929,6 +1124,8 @@ export default function PaperTradingView({ session, onUnauthorized }) {
       setLoading(false);
     }
     setRunResult(null);
+    setReview(null);
+    setReviewError("");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [market, session]);
 
@@ -1140,6 +1337,7 @@ export default function PaperTradingView({ session, onUnauthorized }) {
       setRunResult(body.result);
       apply(body.status);
       loadRanking();
+      if (reviewOpen) loadReview(market);
     } catch (err) {
       setError(err.message);
     } finally {
@@ -1444,6 +1642,8 @@ export default function PaperTradingView({ session, onUnauthorized }) {
             <em>실현 손익 {won(account?.realized_pnl_krw)}</em>
           </div>
         </div>
+
+        <RegimeBanner regime={data?.market_regime} market={market} />
 
         <div className="paper-ai-mode">
           <div className="paper-ai-mode-head">
@@ -2072,6 +2272,26 @@ export default function PaperTradingView({ session, onUnauthorized }) {
             </table>
           </div>
         )}
+      </Accordion>
+
+      <Accordion
+        icon="🧠"
+        title="AI 매매 복기"
+        subtitle="끝난 거래의 승률·매도 유형·매수 신호별 성과"
+        badge={
+          review?.overall?.closed
+            ? `${review.overall.closed}건 · 승률 ${review.overall.win_rate_pct ?? "-"}%`
+            : "아직 없음"
+        }
+        open={reviewOpen}
+        onToggle={() => setReviewOpen(!reviewOpen)}
+      >
+        <ReviewSection
+          review={review}
+          loading={reviewLoading}
+          error={reviewError}
+          onRetry={() => loadReview(market)}
+        />
       </Accordion>
 
       <Accordion
