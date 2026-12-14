@@ -1735,6 +1735,31 @@ tbody tr:hover {
   color: var(--down);
 }
 
+/* v2.33 — 보유 종목의 동적 손절선(14일 ATR). 숫자가 배경에 묻히지 않게 살짝 띄운 알약으로. */
+.stop-line {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: #475569;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+
+.sub.stop-line,
+.position-sheet-head .stop-line {
+  display: inline-block;
+  margin-top: 5px;
+  font-style: normal;
+  font-weight: 600;
+  color: #475569;
+}
+
+.position-sheet-head .stop-line {
+  font-weight: 500;
+}
+
 .paper-disclaimer {
   font-size: 12px;
   color: var(--muted-2);

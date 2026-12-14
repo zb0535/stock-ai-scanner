@@ -226,7 +226,7 @@ yfinance 실시간 주가·재무 데이터와 Gemini AI를 결합한 종목 스
     응답에는 `fee_policy`와 각 체결의 `fee_krw`·`settle_krw`(매수 지출/매도 입금)가 실린다.
   - 시장: 계좌가 시장을 정한다(미국 계좌는 미국 종목만, 한국 계좌는 한국 종목만). 전략은 계좌별로
     `balanced`(기본)·`momentum`·`value`·`oversold` 중 고른다.
-  - 매도: 손절 **-5%** · 1차 분할 익절 **+7%**(절반) · **트레일링 스탑**(고점 -4%p) 규칙과 Gemini 판단(전량/부분 `fraction`)으로 현금을 만든다.
+  - 매도: 손절 **종목별 동적**(14일 ATR 기반 -8~-3%, ATR을 못 구하면 -5%) · 1차 분할 익절 **+7%**(절반) · **트레일링 스탑**(고점 -4%p) 규칙과 Gemini 판단(전량/부분 `fraction`)으로 현금을 만든다.
     판정 기준은 주가 등락률이 아니라 **지금 전량 매도할 때의 순수익률**(`net_pnl_pct`)이다 — 매수 수수료가
     든 원가, 매도 수수료·증권거래세, 미국 종목의 **매수 환율 대비 현재 환율(환차)**까지 반영한다
     (보유 행의 `net_pnl_krw`·`net_pnl_pct`·`sell_fee_krw`·`fx_change_pct`). Gemini 프롬프트에도 같은 값과
@@ -250,7 +250,7 @@ yfinance 실시간 주가·재무 데이터와 Gemini AI를 결합한 종목 스
   - 두 규칙의 현재 값은 `POST /api/paper/run` result와 `GET /api/paper/status`의 `rules`에 함께 실린다.
   - **체결 사유(v2.27)**: `paper_trades.reason`에 "무엇을 보고 샀/팔았는지"가 남는다.
     매수는 `[후보 10종목 중 2위 · quant 88] <AI 사유>`(정량 폴백은 `… 서버 정량 점수 88 기준 …`),
-    매도는 규칙이면 `손절 기준(-5%) …`·`1차 분할 익절 기준(+7%) …`·`트레일링 스탑 — 고점 …`,
+    매도는 규칙이면 `변동성 손절(-6.2%, ATR 3.1%) …`·`손절 기준(-5%) …`(ATR 폴백)·`1차 분할 익절 기준(+7%) …`·`트레일링 스탑 — 고점 …`,
     AI 판단이면 `AI 매도 판단: <사유>`다. `/api/paper/status`의 `trades`와 FCM 체결 알림 본문
     (`data.reason` 포함), 웹·안드로이드의 🔔 새 매매 내역 팝업·📜 거래 내역이 이 값을 그대로 보여 준다.
   - 매수: 그 계좌의 시장 스크리너 상위 후보(S&P 500 · 코스피 200, 정량 점수·`signals`·재무·뉴스)를 Gemini에
@@ -309,6 +309,22 @@ yfinance 실시간 주가·재무 데이터와 Gemini AI를 결합한 종목 스
     도 같은 판정에서 빠져 공휴일엔 자동 매매가 돌지 않는다. 수동 `POST /api/paper/run`은 주말·휴장일에도 돈다). 서버가 그 시각에
     꺼져 있었다면 다시 켜진 뒤 2시간 안에 1회 따라잡고, `PAPER_AUTO=0`으로 끌 수 있으며, `force` 없이 같은 날 다시
     부르면 `skipped: "already_ran_today"`로 건너뛴다. 자동 실행은 `auto_enabled`가 켜진 계좌만 돈다.
+  - **📉 14일 ATR 변동성 손절·비중(v2.33)**(`atr.py`): 손절선을 모든 종목 -5% 고정으로 두지 않고,
+    종목마다 평소 하루 변동 폭에 맞춘다. 일봉(OHLC)으로 `TR = max(고-저, |고-전일종|, |저-전일종|)`을
+    구하고 Wilder 평균으로 **ATR(14)**, 현재가 대비 `atr_pct = ATR / 현재가 x 100`을 낸다.
+    **동적 손절선**은 `clamp(-2 x atr_pct, -8.0, -3.0)`(소수 1자리) — ATR 1.5%면 -3.0%, 2.5%면 -5.0%
+    (예전 고정값과 같은 지점), 4% 이상이면 -8.0%다. 순수익률(`net_pnl_pct`)이 그 선에 닿으면 전량
+    매도하고 `paper_trades.reason`·FCM에 `변동성 손절(-6.2%, ATR 3.1%) 도달 — 수수료·세금 반영 순손익 …`
+    로 남긴다. **일봉이 14개 미만이거나 조회가 실패하면 예전 고정 -5%**로 폴백한다(`손절 기준(-5%)` 문구).
+    1차 분할 익절(+7%)·트레일링 스탑(고점 -4%p)은 그대로다. **변동성 역가중**은 신규 매수 배정 금액에
+    `clamp(2.5 / atr_pct, 0.55, 1.15)`를 곱한다(변동성이 큰 종목은 적게, 안정적인 종목은 조금 더) —
+    종목당 30%·최소 주문 10,000원·섹터 2종목/40%·하락장 방어·`민우` 계좌 소액 1주 보정은 같은 순서로
+    그대로 지켜진다. 일봉은 `stock_tools.get_history`(30분 캐시)를 그대로 쓰고 ATR도 종목별 30분 캐시
+    (`PAPER_ATR_CACHE_TTL`)며, 상태 화면은 **캐시된 값만** 쓰고 빈 종목은 백그라운드 스레드가 하나씩
+    채운다(0.1 vCPU에서 상태 조회가 yfinance를 기다리지 않는다). `PAPER_ATR_STOP=0`이면 예전 고정 -5%만.
+    `/api/paper/status`·`/api/paper/position/{ticker}`의 각 포지션에 `atr_pct`·`stop_loss_pct`(적용 손절선)가
+    실리고, `rules`에 `atr_period`·`atr_stop_mult`·`stop_loss_floor_pct`·`stop_loss_cap_pct`·
+    `vol_baseline_atr_pct`·`vol_scale_floor`가 함께 나간다(웹·앱은 `손절선 -6.2% (ATR 3.1%)`로 표시).
   - **📈 수동 계좌 일별 자산 스냅샷(v2.32)**: AI 모드를 끈(수동) 계좌는 `_run_locked`가 `ai_off`로 일찍
     끝나 그동안 일별 수익률 스냅샷이 남지 않았다(차트 선이 끊겼다). 이제 자동 실행 루프가 같은 틱에서
     `snapshot_manual_accounts`로 **그 계좌의 현재 평가액(현금 + 보유 평가액)만** `paper_equity_history`에
@@ -524,7 +540,11 @@ yfinance 실시간 주가·재무 데이터와 Gemini AI를 결합한 종목 스
 | `ADMIN_PIN` | 관리자 계정을 처음부터 잠글 4자리 PIN(없으면 로컬 로그인에서만 첫 PIN 설정 가능 — 외부 첫 로그인 선점 차단) |
 | `PAPER_AUTO_INTERVAL` | 자동 실행 확인 주기(초, 기본 300) |
 | `PAPER_AUTO_MAX_LATE_MIN` | 자동 실행 허용 지연(분, 기본 120). 예정 시각(한국 15:40·미국 06:20 KST)에서 이만큼 넘게 늦으면 그날 자동 매매는 건너뛴다 |
-| `PAPER_STOP_LOSS_PCT` | 모의투자 손절 기준 순수익률(기본 -5) |
+| `PAPER_STOP_LOSS_PCT` | 모의투자 손절 기준 순수익률(기본 -5). v2.33부터는 **ATR을 못 구한 종목의 폴백**이다 |
+| `PAPER_ATR_STOP` / `PAPER_ATR_PERIOD` / `PAPER_ATR_STOP_MULT` | ATR 동적 손절 스위치(기본 켜짐, `0`이면 고정 -5%만) · ATR 기간(기본 14) · 배수(기본 2.0) |
+| `PAPER_ATR_STOP_FLOOR` / `PAPER_ATR_STOP_CAP` | 동적 손절선 범위(기본 -3.0 = 가장 좁음, -8.0 = 가장 넓음) |
+| `PAPER_ATR_VOL_BASELINE` / `PAPER_ATR_VOL_SCALE_FLOOR` / `PAPER_ATR_VOL_SCALE_CAP` | 변동성 역가중 기준 ATR%(기본 2.5) · 금액 계수 하한·상한(기본 0.55·1.15) |
+| `PAPER_ATR_CACHE_TTL` / `PAPER_ATR_MISS_TTL` | 종목별 ATR 캐시(초, 기본 1800=30분) · 조회 실패를 기억하는 시간(기본 600=10분) |
 | `PAPER_PARTIAL_TAKE_PROFIT_PCT` / `PAPER_PARTIAL_TAKE_PROFIT_FRACTION` | 1차 분할 익절 기준 순수익률(기본 7) · 그때 파는 비중(기본 0.5 = 절반, 포지션당 1회) |
 | `PAPER_TRAILING_STOP_PCT` / `PAPER_TRAILING_START_PCT` | 트레일링 스탑 — 고점에서 내려오는 폭(기본 4%p) · 고점 기록을 시작하는 순수익률(기본 7, 분할 익절 기준) |
 | `PAPER_REENTRY_COOLDOWN_DAYS` / `PAPER_REENTRY_PULLBACK_PCT` | 매도 후 재진입 제한 기간(기본 5일) · 다시 사려면 직전 매도가에서 내려와야 하는 폭(기본 5%) |

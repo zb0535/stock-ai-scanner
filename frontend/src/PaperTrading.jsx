@@ -59,6 +59,17 @@ const sharesLabel = (row) =>
     ? `${Number(row.shares).toLocaleString("ko-KR")}주`
     : `${Number(row.shares).toLocaleString(undefined, { maximumFractionDigits: 4 })}주`;
 
+// v2.33 — 지금 이 포지션에 적용 중인 동적 손절선. 서버가 14일 ATR로 종목마다 정해 준다.
+// `손절선 -6.2% (ATR 3.1%)` / ATR을 못 구한 종목은 `손절선 -5.0% (고정)`.
+const stopLossLine = (row) => {
+  const stop = Number(row?.stop_loss_pct);
+  if (!Number.isFinite(stop)) return null;
+  const atrPct = Number(row?.atr_pct);
+  return Number.isFinite(atrPct)
+    ? `손절선 ${stop.toFixed(1)}% (ATR ${atrPct.toFixed(1)}%)`
+    : `손절선 ${stop.toFixed(1)}% (고정)`;
+};
+
 // 서버가 주는 수수료·세금 기준(`fee_policy`)을 사람이 읽는 문장으로.
 const feeRow = (policy, market, side) => {
   const row = policy?.[market]?.[side];
@@ -274,6 +285,11 @@ function PositionSheet({
             <em className="sub">
               {sharesLabel({ shares: held, currency })} · 평단 {nativePrice(avgPrice, currency)}
             </em>
+            {stopLossLine(row) && (
+              <em className="sub stop-line">
+                {stopLossLine(row)} · 순수익률이 이 선에 닿으면 전량 손절
+              </em>
+            )}
           </div>
           <button type="button" className="ghost" onClick={onClose}>닫기</button>
         </div>
@@ -2513,6 +2529,11 @@ export default function PaperTradingView({ session, onUnauthorized }) {
                       <span className={`ret ${retClass(row.net_pnl_pct)}`}>{pct(row.net_pnl_pct)}</span>
                       <em className={`sub ${retClass(row.net_pnl_krw)}`}>{won(row.net_pnl_krw)}</em>
                       <em className="sub">수수료 {won(row.sell_fee_krw)}</em>
+                      {stopLossLine(row) && (
+                        <em className="sub stop-line" title="14일 ATR로 정한 종목별 동적 손절선입니다">
+                          {stopLossLine(row)}
+                        </em>
+                      )}
                     </td>
                     <td className="reason" title={row.reason}>
                       {row.reason || "-"}
