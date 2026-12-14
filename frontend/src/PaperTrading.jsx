@@ -60,12 +60,14 @@ const sharesLabel = (row) =>
     : `${Number(row.shares).toLocaleString(undefined, { maximumFractionDigits: 4 })}주`;
 
 // v2.33 — 지금 이 포지션에 적용 중인 동적 손절선. 서버가 14일 ATR로 종목마다 정해 준다.
-// `손절선 -6.2% (ATR 3.1%)` / ATR을 못 구한 종목은 `손절선 -5.0% (고정)`.
+// `손절선 -6.2% (ATR 3.1%)` / ATR을 못 구한 종목(atr_pct: null)은 `손절선 -5.0% (고정)`.
+// null을 Number()로 감싸면 0이 되어 'ATR 0.0%'로 보이므로 타입을 먼저 확인한다.
 const stopLossLine = (row) => {
-  const stop = Number(row?.stop_loss_pct);
-  if (!Number.isFinite(stop)) return null;
-  const atrPct = Number(row?.atr_pct);
-  return Number.isFinite(atrPct)
+  const stop = row?.stop_loss_pct;
+  if (typeof stop !== "number" || !Number.isFinite(stop)) return null;
+  const atrPct = row?.atr_pct;
+  const hasAtr = typeof atrPct === "number" && Number.isFinite(atrPct) && atrPct > 0;
+  return hasAtr
     ? `손절선 ${stop.toFixed(1)}% (ATR ${atrPct.toFixed(1)}%)`
     : `손절선 ${stop.toFixed(1)}% (고정)`;
 };
