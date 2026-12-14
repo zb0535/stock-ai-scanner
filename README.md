@@ -319,8 +319,8 @@ yfinance 실시간 주가·재무 데이터와 Gemini AI를 결합한 종목 스
     1차 분할 익절(+7%)·트레일링 스탑(고점 -4%p)은 그대로다. **변동성 역가중**은 신규 매수 배정 금액에
     `clamp(2.5 / atr_pct, 0.55, 1.15)`를 곱한다(변동성이 큰 종목은 적게, 안정적인 종목은 조금 더) —
     종목당 30%·최소 주문 10,000원·섹터 2종목/40%·하락장 방어·`민우` 계좌 소액 1주 보정은 같은 순서로
-    그대로 지켜진다. 일봉은 `stock_tools.get_history`(30분 캐시)를 그대로 쓰고 ATR도 종목별 30분 캐시
-    (`PAPER_ATR_CACHE_TTL`)며, 상태 화면은 **캐시된 값만** 쓰고 빈 종목은 백그라운드 스레드가 하나씩
+    그대로 지켜진다. 일봉은 `stock_tools.get_history`(30분 캐시, 스크리너 예열과 같은 `6mo`)를 그대로 쓰고 ATR도
+    종목별 30분 캐시(`PAPER_ATR_CACHE_TTL`)며, 상태 화면은 **캐시된 값만** 쓰고 빈 종목은 백그라운드 스레드가 하나씩
     채운다(0.1 vCPU에서 상태 조회가 yfinance를 기다리지 않는다). `PAPER_ATR_STOP=0`이면 예전 고정 -5%만.
     `/api/paper/status`·`/api/paper/position/{ticker}`의 각 포지션에 `atr_pct`·`stop_loss_pct`(적용 손절선)가
     실리고, `rules`에 `atr_period`·`atr_stop_mult`·`stop_loss_floor_pct`·`stop_loss_cap_pct`·
@@ -544,7 +544,8 @@ yfinance 실시간 주가·재무 데이터와 Gemini AI를 결합한 종목 스
 | `PAPER_ATR_STOP` / `PAPER_ATR_PERIOD` / `PAPER_ATR_STOP_MULT` | ATR 동적 손절 스위치(기본 켜짐, `0`이면 고정 -5%만) · ATR 기간(기본 14) · 배수(기본 2.0) |
 | `PAPER_ATR_STOP_FLOOR` / `PAPER_ATR_STOP_CAP` | 동적 손절선 범위(기본 -3.0 = 가장 좁음, -8.0 = 가장 넓음) |
 | `PAPER_ATR_VOL_BASELINE` / `PAPER_ATR_VOL_SCALE_FLOOR` / `PAPER_ATR_VOL_SCALE_CAP` | 변동성 역가중 기준 ATR%(기본 2.5) · 금액 계수 하한·상한(기본 0.55·1.15) |
-| `PAPER_ATR_CACHE_TTL` / `PAPER_ATR_MISS_TTL` | 종목별 ATR 캐시(초, 기본 1800=30분) · 조회 실패를 기억하는 시간(기본 600=10분) |
+| `PAPER_ATR_CACHE_TTL` / `PAPER_ATR_MISS_TTL` | 종목별 ATR 캐시(초, 기본 1800=30분) · 조회 실패를 기억하는 시간(기본 180=3분) |
+| `PAPER_ATR_HISTORY_PERIOD` | ATR에 쓰는 일봉 구간(기본 `6mo` — 스크리너 예열 캐시를 그대로 재사용해 네트워크 0회) |
 | `PAPER_PARTIAL_TAKE_PROFIT_PCT` / `PAPER_PARTIAL_TAKE_PROFIT_FRACTION` | 1차 분할 익절 기준 순수익률(기본 7) · 그때 파는 비중(기본 0.5 = 절반, 포지션당 1회) |
 | `PAPER_TRAILING_STOP_PCT` / `PAPER_TRAILING_START_PCT` | 트레일링 스탑 — 고점에서 내려오는 폭(기본 4%p) · 고점 기록을 시작하는 순수익률(기본 7, 분할 익절 기준) |
 | `PAPER_REENTRY_COOLDOWN_DAYS` / `PAPER_REENTRY_PULLBACK_PCT` | 매도 후 재진입 제한 기간(기본 5일) · 다시 사려면 직전 매도가에서 내려와야 하는 폭(기본 5%) |

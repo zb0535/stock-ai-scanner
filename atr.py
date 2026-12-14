@@ -31,7 +31,8 @@
 ----
 ATR은 일봉 15개면 계산되고, 일봉은 `stock_tools.get_history`(30분 캐시)를 그대로 쓴다.
 여기서는 종목별 (ATR, 마지막 종가)만 30분 캐시하므로 Render 무료 티어에서 추가 부하는
-사실상 없다(캐시 적중 시 산수 몇 번). 조회 실패는 10분간 기억해 같은 실패를 반복하지 않는다.
+사실상 없다(캐시 적중 시 산수 몇 번). 일봉 구간은 스크리너 예열과 같은 `6mo`를 써서 이미 받아 둔
+프레임을 재사용하고, 조회 실패는 3분만 기억해 일시적인 야후 제한에서도 곧 다시 시도한다.
 """
 
 from __future__ import annotations
@@ -48,7 +49,10 @@ logger = logging.getLogger("atr")
 
 # --- 계산 기준 ---------------------------------------------------------------
 ATR_PERIOD = max(2, int(os.environ.get("PAPER_ATR_PERIOD", "14") or 14))
-ATR_HISTORY_PERIOD = (os.environ.get("PAPER_ATR_HISTORY_PERIOD") or "3mo").strip() or "3mo"
+# 일봉 구간 — 스크리너 예열(`prime_history`)이 6개월 프레임을 캐시에 넣어 두므로 같은 구간을 쓰면
+# 보유·후보 종목의 ATR 계산이 **네트워크 0회**로 끝난다(ATR(14)는 15개면 충분하고, Wilder 평균은
+# 씨앗이 멀어져도 최근 14개 무게로 수렴한다).
+ATR_HISTORY_PERIOD = (os.environ.get("PAPER_ATR_HISTORY_PERIOD") or "6mo").strip() or "6mo"
 
 # --- 동적 손절선 -------------------------------------------------------------
 # `-2 x atr_pct`를 이 범위로 자른다. 하한(floor)은 가장 좁은 손절선, 상한(cap)은 가장 넓은 손절선.
@@ -65,7 +69,9 @@ VOL_SCALE_CAP = float(os.environ.get("PAPER_ATR_VOL_SCALE_CAP", "1.15") or 1.15)
 
 # --- 캐시 -------------------------------------------------------------------
 ATR_CACHE_TTL = float(os.environ.get("PAPER_ATR_CACHE_TTL", "1800") or 1800)
-ATR_MISS_TTL = float(os.environ.get("PAPER_ATR_MISS_TTL", "600") or 600)
+# 조회 실패는 짧게만 기억한다 — 야후 일시 제한(429)으로 한 번 실패한 종목이 10분씩 고정 손절선으로
+# 남지 않도록 3분 뒤 다시 시도한다.
+ATR_MISS_TTL = float(os.environ.get("PAPER_ATR_MISS_TTL", "180") or 180)
 ATR_CACHE_MAX = 2000
 _CACHE: dict[str, dict] = {}
 _CACHE_LOCK = threading.Lock()
