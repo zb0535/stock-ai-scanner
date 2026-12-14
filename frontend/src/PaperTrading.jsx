@@ -287,7 +287,7 @@ function PositionSheet({
             </em>
             {stopLossLine(row) && (
               <em className="sub stop-line">
-                {stopLossLine(row)} · 순수익률이 이 선에 닿으면 전량 손절
+                {stopLossLine(row)} — 이 선에 닿으면 전량 손절
               </em>
             )}
           </div>

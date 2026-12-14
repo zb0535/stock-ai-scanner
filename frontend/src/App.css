@@ -1754,6 +1754,8 @@ tbody tr:hover {
   font-style: normal;
   font-weight: 600;
   color: #475569;
+  /* 시트에서는 390px 폭에서도 넘치지 않게 줄바꿈을 허용한다(표 안만 nowrap). */
+  white-space: normal;
 }
 
 .position-sheet-head .stop-line {
