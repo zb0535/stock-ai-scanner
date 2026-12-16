@@ -6706,6 +6706,50 @@ textarea:focus {
   color: var(--text-2);
 }
 
+/* 오늘 추천 주수 — 한눈에 크게(1주 매도 / 2.1주 매수 + 비율·금액) */
+.single-order {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.72);
+  border: 1px solid rgba(15, 23, 42, 0.08);
+}
+
+.single-order strong {
+  font-size: 20px;
+  font-weight: 900;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-1);
+}
+
+.single-order strong em {
+  font-style: normal;
+  font-size: 14px;
+  font-weight: 800;
+  color: var(--muted-2);
+}
+
+.single-order span {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--muted-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.notify-toggle {
+  font-size: 12.5px;
+  padding: 8px 12px;
+}
+
+.notify-toggle.off {
+  color: var(--muted-2);
+}
+
 .single-action em.sub {
   display: block;
   margin-top: 4px;

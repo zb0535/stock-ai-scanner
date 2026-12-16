@@ -2746,6 +2746,7 @@ class SingleStockSaveRequest(BaseModel):
     execution_mode: str | None = None
     webhook_url: str | None = None
     enabled: bool | None = None
+    notify_enabled: bool | None = None      # 종목별 푸시 알림 ON/OFF(자동 점검 자체와 별개)
 
 
 class SingleStockBacktestRequest(BaseModel):

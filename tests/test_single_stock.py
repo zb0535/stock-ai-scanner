@@ -232,17 +232,52 @@ class EvaluateTests(unittest.TestCase):
     def bars(self, closes):
         return make_bars(closes)
 
-    def test_buy_uses_the_remaining_cash_and_subtracts_fees(self):
+    def test_strong_dip_buys_half_of_the_remaining_cash(self):
         bars = self.bars([100.0] * 30 + [80.0] * 5)
         config = self.config()
         signal = single_stock.evaluate(
             config, price_fn=lambda t: 80.0, bars_fn=lambda t, p: bars,
             regime_fn=lambda m: {"regime": "bear", "label": "하락장"}, persist=False)
         self.assertEqual(signal["action"], "BUY")
-        # 1,000,000원 ÷ (80 x 1.00015) = 12,498.1 → 12,498주(한국은 정수 주)
-        self.assertEqual(signal["recommended_qty"], 12_498)
-        self.assertLessEqual(signal["recommended_amount_krw"], 1_000_000.0)
+        # 강한 저점(RSI≤30) → 남은 현금 50%: 500,000원 ÷ (80 × 1.00015) = 6,249주
+        self.assertEqual(signal["recommended_qty"], 6_249)
+        self.assertEqual(signal["recommended_pct"], 50.0)
+        self.assertEqual(signal["order_kind"], "fresh_strong")
+        self.assertLessEqual(signal["recommended_amount_krw"], 500_000.0)
         self.assertIn("과매도", signal["reason"])
+        self.assertIn("50%", signal["reason"])
+
+    def test_normal_buy_signal_uses_a_third_of_the_cash(self):
+        # ADR 프리미엄 +20% (매수 기준 +25% 이하지만 -10%p만큼 싸지는 않음) → 일반 신호 1/3
+        adr_bars = make_bars([100.0] * 60)
+        base_bars = make_bars([1_083_333.0] * 60)      # 0.1주 x 1,083,333 ÷ 1,300 = $83.3
+        config = single_stock.build_config({
+            "ticker": "SKHY", "market": "US", "strategy": "adr_premium",
+            "base_ticker": "000660.KS", "total_budget_krw": 1_000_000.0,
+        })
+        config["user_id"] = 1
+        config["id"] = None
+        signal = single_stock.evaluate(
+            config, price_fn=lambda t: 100.0, fx_fn=lambda: 1300.0,
+            bars_fn=loader_for(**{"SKHY": adr_bars, "000660.KS": base_bars}),
+            regime_fn=lambda m: {"regime": "neutral"}, persist=False)
+        self.assertEqual(signal["action"], "BUY")
+        self.assertEqual(signal["order_kind"], "normal")
+        self.assertLessEqual(signal["recommended_pct"], 34.0)
+        self.assertGreaterEqual(signal["recommended_pct"], 30.0)
+        self.assertLessEqual(signal["recommended_amount_krw"], 340_000.0)
+
+    def test_split_buy_qty_respects_market_lot_and_minimum(self):
+        # 한국 33%: 1,000,000 x 0.33 ÷ (10,000 x 1.00015) = 32.99 → 32주
+        qty, amount, pct = single_stock.split_buy_qty(1_000_000, 10_000, "KR", "normal")
+        self.assertEqual(qty, 32)
+        self.assertLessEqual(amount, 330_000)
+        self.assertAlmostEqual(pct, 32.0)
+        # 미국 소수점 4자리: 500,000 ÷ (130,000 x 1.0015) = 3.8404
+        qty, _, _ = single_stock.split_buy_qty(1_000_000, 130_000, "US", "strong")
+        self.assertEqual(qty, 3.8404)
+        # 현금이 최소 주문(1만 원)보다 적으면 0주
+        self.assertEqual(single_stock.split_buy_qty(5_000, 10_000, "KR", "normal")[0], 0.0)
 
     def test_too_little_cash_keeps_the_signal_at_hold(self):
         # 과매도 신호는 나지만 총 배정 자산 1만 원으로는 2만 원짜리 1주도 못 산다
@@ -254,15 +289,19 @@ class EvaluateTests(unittest.TestCase):
         self.assertEqual(signal["action"], "HOLD")
         self.assertIn("살 수 없", signal["reason"])
 
-    def test_dip_position_sells_at_five_percent_profit(self):
+    def test_dip_position_sells_a_third_at_five_percent_profit(self):
         bars = self.bars(flat_then(200, 40, -1.0))
         config = self.config(holding_qty=10, avg_price=100.0, total_budget_krw=2_000_000.0)
         signal = single_stock.evaluate(
             config, price_fn=lambda t: 105.0, bars_fn=lambda t, p: bars,
             regime_fn=lambda m: {"regime": "neutral"}, persist=False)
         self.assertEqual(signal["action"], "SELL")
-        self.assertEqual(signal["recommended_qty"], 10)
-        self.assertAlmostEqual(signal["recommended_amount_krw"], 1050.0)
+        # 4주 중 1주처럼 1/3(내림, 최소 1주)만 판다 — 10주면 3주
+        self.assertEqual(signal["recommended_qty"], 3)
+        self.assertEqual(signal["recommended_pct"], 30.0)
+        self.assertEqual(signal["order_kind"], "trim")
+        self.assertAlmostEqual(signal["recommended_amount_krw"], 315.0)
+        self.assertIn("분할 매도", signal["reason"])
 
     def test_atr_stop_loss_triggers_a_sell(self):
         bars = self.bars(flat_then(200, 40, -1.0))
@@ -302,6 +341,54 @@ class EvaluateTests(unittest.TestCase):
         self.assertEqual(signal["action"], "HOLD")
         self.assertIn("프리미엄", signal["reason"])
 
+    def test_strong_profit_sells_half(self):
+        bars = self.bars(flat_then(200, 40, -1.0))
+        config = self.config(holding_qty=10, avg_price=100.0, total_budget_krw=2_000_000.0)
+        signal = single_stock.evaluate(
+            config, price_fn=lambda t: 116.0, bars_fn=lambda t, p: bars,
+            regime_fn=lambda m: {"regime": "neutral"}, persist=False)
+        self.assertEqual(signal["action"], "SELL")
+        self.assertEqual(signal["order_kind"], "strong")
+        self.assertEqual(signal["recommended_qty"], 5)          # 절반
+        self.assertEqual(signal["recommended_pct"], 50.0)
+
+    def test_single_share_holding_is_sold_whole(self):
+        bars = self.bars(flat_then(200, 40, -1.0))
+        config = self.config(holding_qty=1, avg_price=100.0, total_budget_krw=2_000_000.0)
+        signal = single_stock.evaluate(
+            config, price_fn=lambda t: 105.0, bars_fn=lambda t, p: bars,
+            regime_fn=lambda m: {"regime": "neutral"}, persist=False)
+        self.assertEqual(signal["action"], "SELL")
+        self.assertEqual(signal["recommended_qty"], 1)
+        self.assertEqual(signal["recommended_pct"], 100.0)
+        self.assertIn("전량", signal["reason"])
+
+    def test_adr_premium_zones_size_the_trade(self):
+        adr_bars = make_bars([100.0] * 60)
+        frames = {"SKHY": adr_bars, "000660.KS": make_bars([1_000_000.0] * 60)}
+        config = single_stock.build_config({
+            "ticker": "SKHY", "market": "US", "strategy": "adr_premium",
+            "base_ticker": "000660.KS", "total_budget_krw": 2_000_000.0,
+            "holding_qty": 4, "avg_price": 90.0,
+        })
+        config["user_id"] = 1
+        config["id"] = None
+        # 프리미엄 +45% → 1/3 분할 매도(4주 → 1주)
+        trim = single_stock.evaluate(
+            config, price_fn=lambda t: 111.0, fx_fn=lambda: 1300.0,
+            bars_fn=loader_for(**frames), persist=False)
+        self.assertEqual(trim["adr"]["premium_pct"], 44.3)
+        self.assertEqual(trim["action"], "HOLD")     # +44.3%는 매도 기준(+45%) 아래
+        # 프리미엄 +62.5% (매도 기준 +45% + 15%p 이상) → 절반(2주)
+        base_low = make_bars([800_000.0] * 60)
+        strong = single_stock.evaluate(
+            config, price_fn=lambda t: 100.0, fx_fn=lambda: 1300.0,
+            bars_fn=loader_for(**{"SKHY": adr_bars, "000660.KS": base_low}), persist=False)
+        self.assertEqual(strong["adr"]["premium_pct"], 62.5)
+        self.assertEqual(strong["action"], "SELL")
+        self.assertEqual(strong["recommended_qty"], 2)
+        self.assertEqual(strong["order_kind"], "strong")
+
     def test_position_view_reports_weight_and_cash(self):
         config = self.config(holding_qty=50, avg_price=10_000.0, total_budget_krw=1_000_000.0)
         view = single_stock.position_view(config, 12_000.0, 1.0)
@@ -311,6 +398,212 @@ class EvaluateTests(unittest.TestCase):
         self.assertAlmostEqual(view["pnl_pct"], 20.0)
         self.assertEqual(view["cash_krw"], 500_000.0)
         self.assertAlmostEqual(view["weight_pct"], 60.0)
+
+
+# ---------------------------------------------------------------------------
+# 5-b. 자동 분할 주수(순수 함수) · 백테스트 동기화
+# ---------------------------------------------------------------------------
+
+
+class SplitSizingTests(unittest.TestCase):
+    def test_trim_sells_a_third_with_a_one_share_floor(self):
+        # 4주 보유 중 일반 매도 → 1주(25%), 10주 → 3주
+        self.assertEqual(single_stock.split_sell_qty(4, "trim", "KR"), (1.0, 25.0))
+        self.assertEqual(single_stock.split_sell_qty(10, "trim", "US"), (3.0, 30.0))
+        # 2주면 1/3이 0.66주 → 최소 1주
+        self.assertEqual(single_stock.split_sell_qty(2, "trim", "KR"), (1.0, 50.0))
+        # 1주 보유는 나눌 수 없다 — 그 1주가 전량
+        self.assertEqual(single_stock.split_sell_qty(1, "trim", "US"), (1.0, 100.0))
+        self.assertEqual(single_stock.split_sell_qty(0.4, "trim", "US"), (0.4, 100.0))
+        self.assertEqual(single_stock.split_sell_qty(0, "trim", "US"), (0.0, 0.0))
+
+    def test_strong_sells_half_and_stop_sells_everything(self):
+        self.assertEqual(single_stock.split_sell_qty(4, "strong", "KR"), (2.0, 50.0))
+        self.assertEqual(single_stock.split_sell_qty(3, "strong", "KR"), (1.0, 33.3))
+        self.assertEqual(single_stock.split_sell_qty(4, "stop", "KR"), (4.0, 100.0))
+        self.assertEqual(single_stock.split_sell_qty(4, "trailing", "US"), (4.0, 100.0))
+
+    def test_exit_kind_follows_the_four_sell_tiers(self):
+        # ① 손절·② 트레일링은 전량
+        self.assertEqual(single_stock.exit_kind("trend_trailing", ret_pct=-6.0,
+                                                peak_ret_pct=2.0, stop_pct=-5.0), "stop")
+        self.assertEqual(single_stock.exit_kind("trend_trailing", ret_pct=5.6,
+                                                peak_ret_pct=10.0, stop_pct=-5.0), "trailing")
+        # ③ 강한 과열(+15% 이상)은 절반, ④ 일반 익절은 1/3
+        self.assertEqual(single_stock.exit_kind("dip_swing", ret_pct=16.0, stop_pct=-5.0), "strong")
+        self.assertEqual(single_stock.exit_kind("dip_swing", ret_pct=5.5, stop_pct=-5.0), "trim")
+        self.assertEqual(single_stock.exit_kind("auto_regime", ret_pct=7.2,
+                                                peak_ret_pct=7.2, stop_pct=-5.0), "trim")
+        self.assertIsNone(single_stock.exit_kind("dip_swing", ret_pct=1.0, stop_pct=-5.0))
+        # ADR 프리미엄: 기준 +15%p 위면 절반, 기준 이상이면 1/3, 아래면 유지
+        self.assertEqual(single_stock.exit_kind("adr_premium", premium=61.0,
+                                                sell_premium=45.0), "strong")
+        self.assertEqual(single_stock.exit_kind("adr_premium", premium=46.0,
+                                                sell_premium=45.0), "trim")
+        self.assertIsNone(single_stock.exit_kind("adr_premium", premium=40.0, sell_premium=45.0))
+        self.assertIsNone(single_stock.exit_kind("buy_hold", ret_pct=50.0, stop_pct=-5.0))
+
+    def test_entry_kind_marks_deep_discounts_as_strong(self):
+        self.assertEqual(single_stock.entry_kind("dip_swing", dip=True, rsi=24.0,
+                                                 above_ma20_pct=-12.0), "strong")
+        self.assertEqual(single_stock.entry_kind("dip_swing", dip=True, rsi=34.0,
+                                                 above_ma20_pct=-6.0), "normal")
+        self.assertIsNone(single_stock.entry_kind("dip_swing", dip=False, rsi=50.0))
+        self.assertEqual(single_stock.entry_kind("auto_regime", aligned=True,
+                                                 regime="bull"), "normal")
+        self.assertIsNone(single_stock.entry_kind("auto_regime", aligned=True,
+                                                  regime="neutral"))
+        self.assertEqual(single_stock.entry_kind("adr_premium", premium=10.0,
+                                                 buy_premium=25.0), "strong")
+        self.assertEqual(single_stock.entry_kind("adr_premium", premium=20.0,
+                                                 buy_premium=25.0), "normal")
+
+    def test_buy_fraction_follows_the_signal_strength(self):
+        # 보유 0주 + 강한 신호의 비율은 1년·5년 실측 비교로 50%를 골랐다(아래 백테스트 참고)
+        self.assertEqual(single_stock.buy_fraction("fresh_strong"), 50.0)
+        self.assertEqual(single_stock.buy_fraction("strong"), 50.0)
+        self.assertEqual(single_stock.buy_fraction("normal"), 33.0)
+        self.assertEqual(single_stock.buy_fraction("all"), 100.0)
+
+
+class SplitBacktestTests(unittest.TestCase):
+    """백테스트가 판단과 같은 분할 규칙을 쓰는지 — 나눠 팔고 주수 배율을 낸다."""
+
+    def setUp(self):
+        single_stock.clear_cache()
+
+    def test_backtest_reports_shares_ratio_and_partial_sells(self):
+        closes = [100.0] * 30 + [80.0] * 5 + [84.0, 86.0, 88.0] + [88.0] * 10
+        stats = single_stock.simulate("dip_swing", make_bars(closes))
+        self.assertTrue(stats["available"])
+        self.assertGreaterEqual(stats["trades"], 2)          # +5%마다 1/3씩 나눠 판다
+        self.assertIsNotNone(stats["final_shares_ratio"])
+        self.assertGreater(stats["final_shares_ratio"], 0.0)
+        self.assertIsNotNone(stats["final_cash_pct"])
+
+    def test_shares_ratio_tracks_accumulated_shares(self):
+        # 오르는 동안 절반 매수 → 2번째 진입에서 주수가 늘어난다
+        closes = [100.0] * 25 + [80.0] * 3 + [84.0] * 3 + [78.0] * 3 + [95.0] * 10
+        stats = single_stock.simulate("dip_swing", make_bars(closes))
+        self.assertTrue(stats["available"])
+        self.assertGreater(stats["final_shares_ratio"], 0.0)
+
+    def test_buy_and_hold_ratio_is_one(self):
+        stats = single_stock.simulate("buy_hold", make_bars(flat_then(100, 40, 1.0)))
+        self.assertEqual(stats["final_shares_ratio"], 1.0)
+
+
+# ---------------------------------------------------------------------------
+# 5-c. 알림(푸시) — 주수·비율·사유, 알림 ON/OFF
+# ---------------------------------------------------------------------------
+
+
+class NotifyTests(unittest.TestCase):
+    signal = {"action": "SELL", "ticker": "SKHY", "market": "US", "price": 132.5,
+              "currency": "USD", "recommended_qty": 1, "recommended_pct": 25.0,
+              "recommended_amount_krw": 175_000.0, "order_kind": "trim",
+              "detail": {"return_pct": 6.1},
+              "adr": {"premium_pct": 46.2, "sell_premium": 45.0}, "id": 3}
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.db_path = os.path.join(self._tmp.name, "notify.db")
+        patcher = patch.dict(os.environ, {"HISTORY_DB_PATH": self.db_path, "SINGLE_AUTO": "0"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        single_stock.init_store(self.db_path)
+
+    def test_push_message_carries_qty_pct_amount_and_reason(self):
+        message = single_stock.build_push_message(self.signal)
+        self.assertIn("[단일종목] SKHY 1주 매도 추천 (25%)", message["title"])
+        self.assertIn("현재가 $132.50", message["body"])
+        self.assertIn("프리미엄 +46.2%", message["body"])
+        self.assertIn("1주 분할 매도 권장", message["body"])
+        self.assertIn("175,000", message["body"])
+        self.assertEqual(message["data"]["pct"], "25")
+        self.assertEqual(message["data"]["screen"], "single")
+
+    def test_push_message_names_the_buy_and_stop_sizes(self):
+        signal = dict(self.signal, action="BUY", recommended_qty=3, recommended_pct=50.0,
+                      order_kind="fresh_strong", recommended_amount_krw=396_000.0,
+                      adr=None)
+        message = single_stock.build_push_message(signal)
+        self.assertIn("3주 매수 추천 (50%)", message["title"])
+        self.assertIn("3주 분할 매수 권장", message["body"])
+        self.assertIn("396,000", message["body"])
+        stopped = single_stock.build_push_message(
+            dict(self.signal, recommended_qty=4, recommended_pct=100.0, order_kind="stop",
+                 adr=None))
+        self.assertIn("4주 전량 매도 권장", stopped["body"])
+
+    def test_check_config_pushes_buy_and_sell_but_not_hold(self):
+        sent = []
+
+        def fake_evaluate(config, **kwargs):
+            return dict(self.signal, action=config.get("__action", "SELL"))
+
+        def fake_dispatch(title, body, data, db_path, user_id=None):
+            sent.append((title, body))
+            return {"sent": 1, "configured": True}
+
+        with patch.object(single_stock, "evaluate", side_effect=fake_evaluate), \
+                patch("fcm._dispatch", side_effect=fake_dispatch):
+            single_stock.check_config({"id": 1, "user_id": 1, "notify_enabled": True,
+                                       "__action": "SELL"}, execute=False)
+            single_stock.check_config({"id": 1, "user_id": 1, "notify_enabled": True,
+                                       "__action": "BUY"}, execute=False)
+            single_stock.check_config({"id": 1, "user_id": 1, "notify_enabled": True,
+                                       "__action": "HOLD"}, execute=False)
+        self.assertEqual(len(sent), 2)
+        self.assertIn("매도", sent[0][0])
+        self.assertIn("매수", sent[1][0])
+
+    def test_notify_off_skips_the_push(self):
+        sent = []
+        with patch.object(single_stock, "evaluate",
+                          return_value=dict(self.signal, action="SELL")), \
+                patch("fcm._dispatch", side_effect=lambda *a, **k: sent.append(a) or {"sent": 1}):
+            signal = single_stock.check_config({"id": 1, "user_id": 1, "notify_enabled": False},
+                                               execute=False)
+        self.assertEqual(sent, [])
+        self.assertNotIn("push", signal)
+
+    def test_run_check_skips_push_when_notify_off(self):
+        item = single_stock.save_config(1, {"ticker": "SKHY", "notify_enabled": False,
+                                            "total_budget_krw": 2_000_000})
+        sent = []
+
+        def fake_dispatch(*args, **kwargs):
+            sent.append(args)
+            return {"sent": 1, "configured": True}
+
+        with patch.object(single_stock, "evaluate",
+                          return_value=dict(self.signal, action="SELL")), \
+                patch("fcm._dispatch", side_effect=fake_dispatch):
+            off = single_stock.run_check(execute=False, notify=True)
+        self.assertEqual(sent, [])                       # 푸시 꺼짐 — 점검은 그대로 한다
+        self.assertEqual(off["count"], 1)
+
+        single_stock.save_config(1, {"id": item["id"], "notify_enabled": True})
+        with patch.object(single_stock, "evaluate",
+                          return_value=dict(self.signal, action="SELL")), \
+                patch("fcm._dispatch", side_effect=fake_dispatch):
+            on = single_stock.run_check(execute=False, notify=True)
+        self.assertEqual(len(sent), 1)                   # 켜면 보낸다
+        self.assertTrue(on["checked"][0]["pushed"])
+
+    def test_notify_enabled_is_stored_and_listed(self):
+        item = single_stock.save_config(1, {"ticker": "SKHY", "notify_enabled": False})
+        self.assertFalse(item["notify_enabled"])
+        self.assertTrue(item["enabled"])            # 자동 점검 자체는 켜져 있다
+        listed = single_stock.list_payload(1)["items"][0]
+        self.assertFalse(listed["notify_enabled"])
+        # 지정하지 않으면 기본 ON
+        other = single_stock.save_config(1, {"ticker": "AAPL"})
+        self.assertTrue(other["notify_enabled"])
+        updated = single_stock.save_config(1, {"id": item["id"], "notify_enabled": True})
+        self.assertTrue(updated["notify_enabled"])
 
 
 # ---------------------------------------------------------------------------

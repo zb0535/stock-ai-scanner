@@ -1,4 +1,4 @@
-"""🎯 단일 종목 전용 — 1종목 백테스트 · 매수/매도 판단 · ADR 프리미엄 스윙 · 실행 어댑터 (v2.35).
+"""🎯 단일 종목 전용 — 1종목 백테스트 · 매수/매도 판단 · ADR 프리미엄 스윙 · 실행 어댑터 (v2.36).
 
 왜 필요한가
 -----------
@@ -28,6 +28,19 @@ AI(LLM)는 쓰지 않는다 — 전부 가격·이동평균·RSI·ATR·프리미
 - `adr_premium` — 본주가 있을 때만: `프리미엄% = ADR가 ÷ (본주가 × 비율 ÷ 환율) − 1`.
   저프리미엄(기본 +25% 이하) 매수 / 고프리미엄(기본 +45% 이상) 매도.
   (SKHY는 원주 1주를 DR 10주로 쪼갠 ADR이라 비율 `0.1`이다.)
+
+분할 주수 (v2.36 — 사람이 비율을 넣지 않아도 시스템이 정한다)
+------------------------------------------------------------
+- **매도**: 손절선·트레일링 이탈은 **전량**(리스크 방어), 강한 과열(수익 +15% 이상 또는 ADR
+  프리미엄이 매도 기준보다 +15%p 위)은 **절반**, 일반 익절(목표 +5%/+7%, ADR 프리미엄 ≥ 매도
+  기준)은 **1/3(최소 1주)** 만 팔아 현금을 남긴다. 4주 보유면 1주(25%), 1주 보유면 그 1주 전량.
+- **매수**: 강한 저점(RSI ≤ 30 또는 20일선 -10% 이하, ADR 프리미엄이 매수 기준보다 10%p 아래)은
+  남은 현금의 **절반**, 일반 신호는 **1/3**(최소 주문 1만 원). 보유 0주 + 강한 신호도 절반 —
+  1년·5년 실측 비교(000660.KS·SKHY·005930.KS·AAPL)에서 전액 매수보다 위험 대비 성과가 좋았다
+  (합산 점수 251.0 vs 164.2, 낙폭이 절반 안팎으로 줄었다). 보유 중에도 평단보다 0.5% 이상
+  빠진 강한 저점이면 현금의 절반을 더 산다(물타기).
+- 두 규칙 모두 `exit_kind`·`entry_kind`·`split_sell_qty`·`split_buy_qty` 하나를 판단과 백테스트가
+  함께 쓰므로, 화면에 보이는 "1주 분할 매도"와 백테스트 결과가 같은 규칙이다.
 
 메모리 (Render 512MB)
 ---------------------
@@ -114,6 +127,26 @@ FEE_RATE = {"KR": {"buy": 0.000_15, "sell": 0.001_95},
 MIN_BUDGET_KRW = 10_000.0
 MAX_BUDGET_KRW = 1_000_000_000.0
 MIN_ORDER_KRW = 10_000.0
+
+# --- 자동 분할 주수(2026-12-16 v2.36) -----------------------------------------
+# 사람이 비율을 넣지 않아도 시스템이 보유 수량·남은 현금·신호 강도로 몇 주를 사고팔지 정한다.
+# 매도: 손절·트레일링 이탈은 전량(리스크 방어), 강한 과열은 절반, 일반 익절은 1/3(최소 1주)만
+# 팔아 현금을 남긴다 — 그 현금으로 다음 눌림에 주수를 늘릴 수 있다.
+SELL_STRONG_PCT = float(os.environ.get("SINGLE_SELL_STRONG_PCT", "50"))
+SELL_TRIM_PCT = float(os.environ.get("SINGLE_SELL_TRIM_PCT", "33"))
+STRONG_PROFIT_PCT = float(os.environ.get("SINGLE_STRONG_PROFIT_PCT", "15"))
+ADR_STRONG_GAP_PP = float(os.environ.get("SINGLE_ADR_STRONG_GAP_PP", "15"))
+# 매수: 강한 저점은 남은 현금의 절반, 일반 신호는 1/3. 보유 0주 + 강한 신호도 절반이 낮다 —
+# 2026-12-16 1년·5년 실측(000660.KS·SKHY·005930.KS·AAPL, 규칙 3종) 위험 대비 합산은
+# 50% 251.0 vs 100% 164.2(000660 1년 장세자동 +36.9%/-20.7% vs +17.8%/-37.6%).
+BUY_STRONG_PCT = float(os.environ.get("SINGLE_BUY_STRONG_PCT", "50"))
+BUY_NORMAL_PCT = float(os.environ.get("SINGLE_BUY_NORMAL_PCT", "33"))
+BUY_FRESH_STRONG_PCT = float(os.environ.get("SINGLE_BUY_FRESH_STRONG_PCT", "50"))
+STRONG_DIP_RSI_MAX = float(os.environ.get("SINGLE_STRONG_DIP_RSI", "30"))
+STRONG_DIP_BELOW_MA20_PCT = float(os.environ.get("SINGLE_STRONG_DIP_BELOW_MA20", "10"))
+ADR_DIP_GAP_PP = float(os.environ.get("SINGLE_ADR_DIP_GAP_PP", "10"))
+# 추가 매수(물타기)는 평단보다 이만큼 아래일 때만 — 같은 값에 계속 사는 것을 막는다.
+ADD_BELOW_AVG_PCT = float(os.environ.get("SINGLE_ADD_BELOW_AVG_PCT", "0.5"))
 
 # 백테스트 기간 — 화면의 `1년`/`5년` 버튼과 1:1이다.
 PERIODS = {"1y": "1년", "5y": "5년"}
@@ -315,6 +348,159 @@ def is_oversold(price, ma20, rsi) -> bool:
     return r <= DIP_RSI_MAX and p <= m * (1.0 - DIP_BELOW_MA20_PCT / 100.0)
 
 
+# --- 자동 분할 주수(순수 함수) ------------------------------------------------
+def is_strong_dip(rsi, above_ma20_pct) -> bool:
+    """강한 저점 — RSI ≤ 30 이거나 20일선보다 10% 이상 아래(일반 과매도보다 깊은 자리)."""
+    r = _num(rsi)
+    below = _num(above_ma20_pct)
+    if r is not None and r <= STRONG_DIP_RSI_MAX:
+        return True
+    return below is not None and below <= -STRONG_DIP_BELOW_MA20_PCT
+
+
+def sell_fraction(kind: str) -> float:
+    """매도 종류 → 보유 대비 비율(%). stop·trailing은 전량, strong은 절반, trim은 1/3."""
+    if kind in ("stop", "trailing"):
+        return 100.0
+    if kind == "strong":
+        return SELL_STRONG_PCT
+    return SELL_TRIM_PCT
+
+
+def split_sell_qty(qty_held, kind: str, market: str = "US") -> tuple[float, float]:
+    """몇 주를 팔지 — `(주수, 보유 대비 %)`.
+
+    손절·트레일링 이탈은 전량. 강한 과열은 절반, 일반 익절은 1/3.**최소 1주**이고 1주만 들고
+    있으면 그 1주가 전량이다. 한국은 정수 주(내림), 미국도 실주문 단위인 정수 주로 내린다
+    (1주 미만 소수 보유면 가진 만큼).
+    """
+    qty = _num(qty_held) or 0.0
+    if qty <= 0:
+        return 0.0, 0.0
+    pct = sell_fraction(kind)
+    if pct >= 100.0:
+        return round(qty, 4), 100.0
+    if qty < 1.0:
+        # 1주 미만 소수 보유는 나눌 실주문 단위가 없다 — 가진 만큼 전량.
+        return round(qty, 4), 100.0
+    count = float(math.floor(qty * pct / 100.0))
+    if count < 1.0:
+        count = 1.0
+    count = min(count, float(math.floor(qty)))
+    if count <= 0:
+        return 0.0, 0.0
+    return count, round(count / qty * 100.0, 1)
+
+
+def buy_fraction(kind: str) -> float:
+    """매수 종류 → 남은 현금 대비 비율(%). 신규 진입의 강한 신호만 전액/절반 값을 따로 쓴다."""
+    if kind == "all":
+        return 100.0
+    if kind == "fresh_strong":
+        return BUY_FRESH_STRONG_PCT
+    if kind == "strong":
+        return BUY_STRONG_PCT
+    return BUY_NORMAL_PCT
+
+
+def split_buy_qty(cash_krw, price_krw, market: str = "US", kind: str = "normal"
+                  ) -> tuple[float, float, float]:
+    """몇 주를 살지 — `(주수, 금액(원), 현금 대비 %)`.
+
+    남은 현금의 `buy_fraction(kind)`%를 쓴다. 그 금액이 최소 주문(1만 원)보다 작으면 최소 주문
+    만큼만 쓴다(현금이 그보다 적으면 0주). 한국은 정수 주, 미국은 소수 4자리까지.
+    """
+    cash = _num(cash_krw) or 0.0
+    price = _num(price_krw) or 0.0
+    if cash < MIN_ORDER_KRW or price <= 0:
+        return 0.0, 0.0, 0.0
+    pct = buy_fraction(kind)
+    target = cash * pct / 100.0
+    if target < MIN_ORDER_KRW:
+        target = min(cash, MIN_ORDER_KRW)
+    fee = FEE_RATE.get(market, FEE_RATE["US"])["buy"]
+    affordable = target / (price * (1 + fee))
+    count = float(math.floor(affordable)) if market == "KR" else round(affordable, 4)
+    if count <= 0:
+        # 1주 값이 목표 금액을 넘어도 현금 안이면 1주는 산다.
+        if price * (1 + fee) <= cash:
+            count = 1.0 if market == "KR" else round(min(cash / (price * (1 + fee)), 1.0), 4)
+        else:
+            return 0.0, 0.0, 0.0
+    amount = count * price
+    if amount < MIN_ORDER_KRW or amount > cash + 1e-6:
+        return 0.0, 0.0, 0.0
+    return round(count, 4), round(amount, 2), round(count * price / cash * 100.0, 1)
+
+
+def exit_kind(strategy: str, *, ret_pct=None, peak_ret_pct=None, stop_pct=None,
+              premium=None, sell_premium=None) -> str | None:
+    """보유 중 매도 종류 — `stop`(전량) · `trailing`(전량) · `strong`(절반) · `trim`(1/3) · None.
+
+    판단(`_decide`)과 백테스트(`simulate`)가 **같은 함수**를 쓰므로 화면에 보이는 주수와
+    백테스트가 어긋나지 않는다.
+    """
+    if strategy == "buy_hold":
+        return None
+    ret = _num(ret_pct)
+    peak = _num(peak_ret_pct)
+    if strategy == "adr_premium":
+        p = _num(premium)
+        line = _num(sell_premium)
+        if p is None or line is None:
+            return None
+        if p >= line + ADR_STRONG_GAP_PP:
+            return "strong"
+        return "trim" if p >= line else None
+    stop = _num(stop_pct)
+    if strategy == "dip_swing":
+        if ret is None:
+            return None
+        if stop is not None and ret <= stop:
+            return "stop"
+        if ret >= STRONG_PROFIT_PCT:
+            return "strong"
+        return "trim" if ret >= DIP_TAKE_PROFIT_PCT else None
+    # auto_regime · trend_trailing — 손절 → 트레일링 → 강한 고수익 → (자동) +7% 1차 익절
+    if ret is not None and stop is not None and ret <= stop:
+        return "stop"
+    if peak is not None and peak >= TRAIL_TRIGGER_PCT and (peak - (ret or 0.0)) >= TRAIL_GAP_PCT:
+        return "trailing"
+    if ret is not None and ret >= STRONG_PROFIT_PCT:
+        return "strong"
+    if strategy == "auto_regime" and ret is not None and ret >= TREND_PARTIAL_TP_PCT:
+        return "trim"
+    return None
+
+
+def entry_kind(strategy: str, *, aligned=False, dip=False, rsi=None, above_ma20_pct=None,
+               premium=None, buy_premium=None, regime: str = "neutral") -> str | None:
+    """신규/추가 매수 종류 — `strong`(현금 절반) · `normal`(현금 1/3) · None."""
+    if strategy == "buy_hold":
+        return "normal"
+    if strategy == "adr_premium":
+        p = _num(premium)
+        line = _num(buy_premium)
+        if p is None or line is None:
+            return None
+        if p <= line - ADR_DIP_GAP_PP:
+            return "strong"
+        return "normal" if p <= line else None
+    if strategy == "auto_regime":
+        if regime == "bull" and aligned:
+            return "normal"
+        if regime == "bear" and dip:
+            return "strong" if is_strong_dip(rsi, above_ma20_pct) else "normal"
+        return None
+    if strategy == "trend_trailing":
+        return "normal" if aligned else None
+    if strategy == "dip_swing":
+        if not dip:
+            return None
+        return "strong" if is_strong_dip(rsi, above_ma20_pct) else "normal"
+    return None
+
+
 def adr_premium_pct(adr_price_usd, base_price_krw, fx_rate, ratio=DEFAULT_ADR_RATIO):
     """ADR 프리미엄(%) — `ADR ÷ (본주 × 비율 ÷ 환율) − 1`. 하나라도 없으면 None."""
     adr, base, fx, r = _num(adr_price_usd), _num(base_price_krw), _num(fx_rate), _num(ratio)
@@ -437,8 +623,11 @@ def simulate(strategy: str, bars: dict, regimes: list[str] | None = None,
              market: str = "US") -> dict:
     """규칙 하나를 일봉 위에서 굴린다 — 순수 함수(네트워크·DB 없음).
 
-    진입은 그날 종가, 청산도 그날 종가로 본다(장 마감 판단과 같은 시점). 수수료·세금은
-    시장별 `FEE_RATE`를 매수·매도마다 반영한다. 반환은 누적수익률·MDD·승률·거래 횟수.
+    진입은 그날 종가, 청산도 그날 종가로 본다(장 마감 판단과 같은 시점). **수량도 규칙이 정한다**
+    (v2.36): 매수는 남은 현금의 1/3(강한 저점 1/2), 매도는 손절·트레일링 전량 / 강한 과열 1/2 /
+    일반 익절 1/3 — 실시간 판단과 같은 `exit_kind`·`entry_kind`·`sell_fraction`·`buy_fraction`을
+    쓴다. 수수료·세금은 시장별 `FEE_RATE`를 매수·매도마다 반영한다. 자본은 1.0으로 정규화해
+    계산하므로 최소 주문(1만 원)·정수 주 반올림은 모델링하지 않는다(비율만 본다).
     """
     close = _num_list(bars.get("close") or [])
     high = _num_list(bars.get("high") or close)
@@ -455,98 +644,89 @@ def simulate(strategy: str, bars: dict, regimes: list[str] | None = None,
     atr = atr_pct_series(high, low, close, 14)
     regime_of = regimes if regimes and len(regimes) == count else None
     buy_fee, sell_fee = _fee_pairs(market)
+    valid = [c for c in close if c is not None]
 
     if strategy == "buy_hold":
-        valid = [c for c in close if c is not None]
-        return _curve_stats(strategy, [c / valid[0] for c in valid], trades=0, wins=0)
+        stats = _curve_stats(strategy, [c / valid[0] for c in valid], trades=0, wins=0)
+        stats["final_shares_ratio"] = 1.0
+        stats["final_cash_pct"] = 0.0
+        return stats
 
     cash = 1.0
     shares = 0.0
     entry = 0.0
     peak = 0.0
     atr_at_entry = 2.5
-    dip_position = False
-    partial_done = False
     trades = 0
     wins = 0
     curve: list[float] = []
+    last_price = 0.0
 
     for i in range(count):
         price = close[i]
+        if price is None:
+            curve.append(cash + shares * last_price)
+            continue
+        last_price = price
         m5, m20, r = ma5[i], ma20[i], rsi[i]
-        if price is None or m20 is None or r is None:
-            curve.append(cash + shares * (price or 0.0))
+        if m20 is None or r is None:
+            curve.append(cash + shares * price)
             continue
         regime = regime_of[i] if regime_of else "neutral"
+        above = (price / m20 - 1.0) * 100.0 if m20 else None
+        aligned = bool(m5 and price > m5 > m20)
+        dip = bool(r <= DIP_RSI_MAX and above is not None and above <= -DIP_BELOW_MA20_PCT)
 
-        # --- 청산 판단 -------------------------------------------------------
+        # --- 청산(분할) -------------------------------------------------------
         if shares > 0:
             peak = max(peak, price)
-            net_ret = (price * (1 - sell_fee)) / max(entry * (1 + buy_fee), 1e-9) - 1.0
-            peak_ret = (peak * (1 - sell_fee)) / max(entry * (1 + buy_fee), 1e-9) - 1.0
-            stop = stop_loss_pct(atr_at_entry) / 100.0
-            sell_all = False
-            sell_half = False
-            if net_ret <= stop:
-                sell_all = True
-            elif dip_position:
-                if net_ret >= DIP_TAKE_PROFIT_PCT / 100.0:
-                    sell_all = True
-            elif peak_ret >= TRAIL_TRIGGER_PCT / 100.0 and \
-                    (peak_ret - net_ret) >= TRAIL_GAP_PCT / 100.0:
-                sell_all = True
-            elif strategy == "auto_regime" and net_ret >= TREND_PARTIAL_TP_PCT / 100.0:
-                # 상승장 포지션은 +7%에서 절반 익절, 다음 날도 +7% 위면 나머지도 정리한다
-                # (모의투자 v2.33 규칙 그대로 — 반만 들고 현금을 놀리지 않는다).
-                if not partial_done:
-                    sell_half = True
-                else:
-                    sell_all = True
-            if sell_all or sell_half:
-                fraction = 0.5 if sell_half else 1.0
-                sold = shares * fraction
-                cash += sold * price * (1 - sell_fee)
-                trades += 1
-                if net_ret > 0:
-                    wins += 1
-                if sell_half:
-                    shares -= sold
-                    partial_done = True
-                else:
-                    shares = 0.0
-                    entry = peak = 0.0
-                    dip_position = False
-                    partial_done = False
+            net_ret = ((price * (1 - sell_fee)) / max(entry * (1 + buy_fee), 1e-9) - 1.0) * 100.0
+            peak_ret = (((peak * (1 - sell_fee)) / max(entry * (1 + buy_fee), 1e-9) - 1.0)
+                        * 100.0)
+            kind = exit_kind(strategy, ret_pct=net_ret, peak_ret_pct=peak_ret,
+                             stop_pct=stop_loss_pct(atr_at_entry))
+            if kind:
+                sold = shares * sell_fraction(kind) / 100.0
+                if sold > 0:
+                    cash += sold * price * (1 - sell_fee)
+                    shares = max(0.0, shares - sold)
+                    trades += 1
+                    if net_ret > 0:
+                        wins += 1
+                    if shares <= 1e-9:
+                        shares = 0.0
+                        entry = peak = 0.0
 
-        # --- 진입 판단 -------------------------------------------------------
+        # --- 매수(신규 · 평단 아래 추가) --------------------------------------
+        kind = entry_kind(strategy, aligned=aligned, dip=dip, rsi=r, above_ma20_pct=above,
+                          regime=regime)
         if shares <= 0:
-            m5_ok = m5 if m5 is not None else price
-            aligned = price > m5_ok > m20
-            dip = r <= DIP_RSI_MAX and price <= m20 * (1 - DIP_BELOW_MA20_PCT / 100.0)
-            take = False
-            is_dip = False
-            if strategy == "auto_regime":
-                if regime == "bull" and aligned:
-                    take = True
-                elif regime == "bear" and dip:
-                    take, is_dip = True, True
-            elif strategy == "trend_trailing":
-                take = aligned
-            elif strategy == "dip_swing":
-                take = dip
-                is_dip = dip
-            if take:
-                shares = (cash * (1 - buy_fee)) / price
-                cash = 0.0
-                entry = price
-                peak = price
-                atr_at_entry = atr[i] if atr[i] is not None else 2.5
-                dip_position = is_dip
-                partial_done = False
+            if kind:
+                amount = cash * buy_fraction("fresh_strong" if kind == "strong" else kind) / 100.0
+                if amount > 0:
+                    shares = (amount * (1 - buy_fee)) / price
+                    cash -= amount
+                    entry = peak = price
+                    atr_at_entry = atr[i] if atr[i] is not None else 2.5
+        elif kind == "strong" and entry > 0 and \
+                price < entry * (1.0 - ADD_BELOW_AVG_PCT / 100.0):
+            # 현금을 남겨 둔 이유 — 평단보다 더 빠진 강한 저점에서만 절반을 더 산다.
+            amount = cash * buy_fraction("strong") / 100.0
+            if amount > 0:
+                bought = (amount * (1 - buy_fee)) / price
+                total = shares + bought
+                entry = (entry * shares + price * bought) / total if total > 0 else price
+                shares = total
+                cash -= amount
 
         curve.append(cash + shares * price)
 
-    return _curve_stats(strategy, curve, trades=trades, wins=wins)
+    stats = _curve_stats(strategy, curve, trades=trades, wins=wins)
+    base_shares = (1.0 / valid[0]) if valid else None
+    stats["final_shares_ratio"] = (round(shares / base_shares, 3) if base_shares else None)
+    equity = cash + shares * last_price
+    stats["final_cash_pct"] = round(cash / equity * 100.0, 1) if equity > 0 else None
+    return stats
 
 
 def _curve_stats(strategy: str, curve: list[float], trades: int, wins: int) -> dict:
@@ -581,8 +761,10 @@ def simulate_adr(bars: dict, base_bars: dict, fx_closes: list[float | None],
                  ratio: float = DEFAULT_ADR_RATIO,
                  buy_premium: float = DEFAULT_ADR_BUY_PREMIUM,
                  sell_premium: float = DEFAULT_ADR_SELL_PREMIUM) -> dict:
-    """ADR 프리미엄 스윙 — 매일의 프리미엄이 `buy_premium` 이하면 사고 `sell_premium` 이상이면 판다.
+    """ADR 프리미엄 스윙 — 매일의 프리미엄으로 사고판다(수량도 규칙이 정한다).
 
+    `buy_premium` 이하면 매수(기준보다 10%p 더 싸면 현금 절반, 아니면 1/3),
+    `sell_premium` 이상이면 1/3 분할 매도, `sell_premium + 15%p` 이상이면 절반 매도.
     ADR 일봉 날짜에 맞춰 본주 종가·환율을 붙인다(없으면 직전 값). 프리미엄을 못 구한 날은
     아무것도 하지 않는다 — 근거 없이 사고팔지 않는다.
     """
@@ -606,28 +788,55 @@ def simulate_adr(bars: dict, base_bars: dict, fx_closes: list[float | None],
     wins = 0
     curve: list[float] = []
     premiums: list[float | None] = []
+    last_price = 0.0
     for i, price in enumerate(close):
         base = base_series[i]
         fx = fx_series[i]
         premium = adr_premium_pct(price, base, fx, ratio) if price else None
         premiums.append(premium)
         if price is None:
-            curve.append(cash + shares * (close[i - 1] if i else 0.0))
+            curve.append(cash + shares * last_price)
             continue
-        if shares > 0 and premium is not None and premium >= sell_premium:
-            net = (price * (1 - sell_fee)) / max(entry * (1 + buy_fee), 1e-9) - 1.0
-            cash += shares * price * (1 - sell_fee)
-            trades += 1
-            if net > 0:
-                wins += 1
-            shares = 0.0
-            entry = 0.0
-        if shares <= 0 and premium is not None and premium <= buy_premium:
-            shares = (cash * (1 - buy_fee)) / price
-            cash = 0.0
-            entry = price
+        last_price = price
+        if premium is not None and shares > 0:
+            net = ((price * (1 - sell_fee)) / max(entry * (1 + buy_fee), 1e-9) - 1.0) * 100.0
+            kind = exit_kind("adr_premium", premium=premium, sell_premium=sell_premium)
+            if kind:
+                sold = shares * sell_fraction(kind) / 100.0
+                if sold > 0:
+                    cash += sold * price * (1 - sell_fee)
+                    shares = max(0.0, shares - sold)
+                    trades += 1
+                    if net > 0:
+                        wins += 1
+                    if shares <= 1e-9:
+                        shares = 0.0
+                        entry = 0.0
+        if premium is not None:
+            kind = entry_kind("adr_premium", premium=premium, buy_premium=buy_premium)
+            if shares <= 0:
+                if kind:
+                    amount = cash * buy_fraction("fresh_strong" if kind == "strong" else kind) / 100.0
+                    if amount > 0:
+                        shares = (amount * (1 - buy_fee)) / price
+                        cash -= amount
+                        entry = price
+            elif kind == "strong" and entry > 0 and \
+                    price < entry * (1.0 - ADD_BELOW_AVG_PCT / 100.0):
+                amount = cash * buy_fraction("strong") / 100.0
+                if amount > 0:
+                    bought = (amount * (1 - buy_fee)) / price
+                    total = shares + bought
+                    entry = (entry * shares + price * bought) / total if total > 0 else price
+                    shares = total
+                    cash -= amount
         curve.append(cash + shares * price)
     stats = _curve_stats("adr_premium", curve, trades=trades, wins=wins)
+    valid_prices = [c for c in close if c]
+    base_shares = (1.0 / valid_prices[0]) if valid_prices else None
+    stats["final_shares_ratio"] = (round(shares / base_shares, 3) if base_shares else None)
+    equity = cash + shares * last_price
+    stats["final_cash_pct"] = round(cash / equity * 100.0, 1) if equity > 0 else None
     valid = [p for p in premiums if p is not None]
     stats.update({
         "premium_now_pct": premiums[-1] if premiums else None,
@@ -837,6 +1046,22 @@ def rules_payload() -> dict:
         "fee_pct": {scope: {"buy": FEE_RATE[scope]["buy"] * 100,
                             "sell": FEE_RATE[scope]["sell"] * 100} for scope in MARKETS},
         "min_order_krw": MIN_ORDER_KRW,
+        # 자동 분할 주수 — 화면이 "왜 1주만 파는지"를 그대로 보여 줄 수 있게 숫자를 같이 낸다.
+        "split": {
+            "sell_full_kinds": ["stop", "trailing"],
+            "sell_strong_pct": SELL_STRONG_PCT,
+            "sell_trim_pct": SELL_TRIM_PCT,
+            "strong_profit_pct": STRONG_PROFIT_PCT,
+            "adr_strong_gap_pp": ADR_STRONG_GAP_PP,
+            "buy_strong_pct": BUY_STRONG_PCT,
+            "buy_normal_pct": BUY_NORMAL_PCT,
+            "buy_fresh_strong_pct": BUY_FRESH_STRONG_PCT,
+            "strong_dip_rsi_max": STRONG_DIP_RSI_MAX,
+            "strong_dip_below_ma20_pct": STRONG_DIP_BELOW_MA20_PCT,
+            "adr_dip_gap_pp": ADR_DIP_GAP_PP,
+            "add_below_avg_pct": ADD_BELOW_AVG_PCT,
+            "min_qty": 1,
+        },
     }
 
 
@@ -858,6 +1083,7 @@ CREATE TABLE IF NOT EXISTS {TABLE} (
     execution_mode   TEXT    NOT NULL DEFAULT 'signal_only',
     webhook_url      TEXT    NOT NULL DEFAULT '',
     enabled          INTEGER NOT NULL DEFAULT 1,
+    notify_enabled   INTEGER NOT NULL DEFAULT 1,
     peak_price       REAL,
     last_action      TEXT    NOT NULL DEFAULT '',
     last_signal      TEXT,
@@ -886,6 +1112,7 @@ CREATE TABLE IF NOT EXISTS {TABLE} (
     execution_mode   TEXT    NOT NULL DEFAULT 'signal_only',
     webhook_url      TEXT    NOT NULL DEFAULT '',
     enabled          INTEGER NOT NULL DEFAULT 1,
+    notify_enabled   INTEGER NOT NULL DEFAULT 1,
     peak_price       DOUBLE PRECISION,
     last_action      TEXT    NOT NULL DEFAULT '',
     last_signal      TEXT,
@@ -922,6 +1149,7 @@ def _ensure_sqlite(conn, key: str) -> None:
         if key in _SQLITE_READY:
             return
         conn.executescript(_SQLITE_SCHEMA)
+        _migrate(conn, "sqlite")
         conn.commit()
         _SQLITE_READY.add(key)
 
@@ -933,8 +1161,27 @@ def _ensure_pg(conn, key: str) -> None:
         if key in _PG_READY:
             return
         conn.execute(_PG_SCHEMA)
+        _migrate(conn, "postgres")
         conn.commit()
         _PG_READY.add(key)
+
+
+def _migrate(conn, backend: str) -> None:
+    """이미 있는 테이블에 새 열을 붙인다(v2.36 `notify_enabled`) — 있으면 건너뛴다.
+
+    운영 DB는 v2.35 테이블을 그대로 들고 있으므로 `CREATE TABLE IF NOT EXISTS`만으로는 열이
+    생기지 않는다. 열 목록을 먼저 보고 없을 때만 ALTER한다(psycopg2는 실패한 문장 뒤 트랜잭션이
+    죽어서, 예외로 때우면 이후 commit이 연달아 터진다).
+    """
+    if backend == "postgres":
+        row = conn.execute("SELECT column_name FROM information_schema.columns"
+                           " WHERE table_name = %s", (TABLE,)).fetchall()
+        names = {str((_row_dict(item) or {}).get("column_name") or item[0]) for item in row}
+    else:
+        row = conn.execute(f"PRAGMA table_info({TABLE})").fetchall()
+        names = {str((_row_dict(item) or {}).get("name") or item[1]) for item in row}
+    if "notify_enabled" not in names:
+        conn.execute(f"ALTER TABLE {TABLE} ADD COLUMN notify_enabled INTEGER NOT NULL DEFAULT 1")
 
 
 @contextmanager
@@ -1029,6 +1276,7 @@ def _config_from_row(row) -> dict:
         "execution_mode": str(data.get("execution_mode") or "signal_only"),
         "webhook_url": str(data.get("webhook_url") or ""),
         "enabled": bool(data.get("enabled", 1)),
+        "notify_enabled": bool(data.get("notify_enabled", 1)),
         "peak_price": _round(data.get("peak_price"), 4),
         "last_action": str(data.get("last_action") or ""),
         "last_signal": signal,
@@ -1114,6 +1362,8 @@ def _validate(payload: dict, current: dict | None = None) -> dict:
         if len(webhook) > 500:
             raise ValueError("webhook_url_invalid")
     enabled = 1 if (payload.get("enabled", base.get("enabled", True)) in (1, True, "1", "true", "True")) else 0
+    notify_enabled = 1 if (payload.get("notify_enabled", base.get("notify_enabled", True))
+                           in (1, True, "1", "true", "True")) else 0
 
     return {
         "ticker": ticker,
@@ -1132,6 +1382,7 @@ def _validate(payload: dict, current: dict | None = None) -> dict:
         "execution_mode": mode,
         "webhook_url": webhook,
         "enabled": enabled,
+        "notify_enabled": notify_enabled,
         # 보유가 바뀌면 트레일링 기준 고점도 의미가 없다 — 수량이 달라졌을 때만 지운다.
         "peak_price": (None if float(base.get("holding_qty") or 0) != round(qty, 6)
                        else base.get("peak_price")),
@@ -1247,8 +1498,9 @@ def position_view(config: dict, price: float | None, fx_rate: float) -> dict:
     }
 
 
-def _buy_plan(config: dict, price: float, fx_rate: float) -> tuple[float, float, str]:
-    """매수 수량·금액 — 남은 현금 안에서 정수 주, 수수료 포함, 최소 주문 10,000원."""
+def _buy_plan(config: dict, price: float, fx_rate: float, kind: str = "normal"
+              ) -> tuple[float, float, float, str]:
+    """매수 수량·금액·현금 비율 — `split_buy_qty`로 남은 현금의 일부만 쓴다."""
     market = config.get("market") or "US"
     currency = CURRENCIES.get(market, "USD")
     rate = 1.0 if currency == "KRW" else float(fx_rate or 1.0)
@@ -1256,20 +1508,13 @@ def _buy_plan(config: dict, price: float, fx_rate: float) -> tuple[float, float,
     cash = float(view.get("cash_krw") or 0.0)
     price_krw = float(price) * rate
     if price_krw <= 0:
-        return 0.0, 0.0, "현재가를 확인하지 못했어요."
+        return 0.0, 0.0, 0.0, "현재가를 확인하지 못했어요."
     if cash < MIN_ORDER_KRW:
-        return 0.0, 0.0, "남은 현금이 최소 주문 금액(1만 원)보다 적어요."
-    buy_fee = FEE_RATE[market]["buy"]
-    affordable = cash / (price_krw * (1 + buy_fee))
-    qty = math.floor(affordable * 10000) / 10000     # 소수 4자리(미국 소수점 매수 대비)
-    if market == "KR":
-        qty = float(math.floor(affordable))          # 한국은 정수 주
+        return 0.0, 0.0, 0.0, "남은 현금이 최소 주문 금액(1만 원)보다 적어요."
+    qty, amount, pct = split_buy_qty(cash, price_krw, market, kind)
     if qty <= 0:
-        return 0.0, 0.0, "남은 현금으로 1주도 살 수 없어요."
-    amount = qty * price_krw
-    if amount < MIN_ORDER_KRW:
-        return 0.0, 0.0, "남은 현금이 최소 주문 금액(1만 원)보다 적어요."
-    return round(qty, 4), round(amount, 2), ""
+        return 0.0, 0.0, 0.0, "남은 현금으로 1주도 살 수 없어요."
+    return qty, amount, pct, ""
 
 
 def evaluate(config: dict, price_fn=None, fx_fn=None, regime_fn=None,
@@ -1362,8 +1607,13 @@ def evaluate(config: dict, price_fn=None, fx_fn=None, regime_fn=None,
     else:
         peak_price = None
 
-    action, reason, qty, amount, detail = _decide(
+    decision = _decide(
         strategy, config, metrics, price, regime, adr, view, peak_price, fx_rate)
+    action = decision.get("action") or "HOLD"
+    reason = decision.get("reason") or ""
+    qty = decision.get("qty") or 0.0
+    amount = decision.get("amount") or 0.0
+    detail = decision.get("detail") or {}
 
     checked_at = _now_iso()
     signal = {
@@ -1382,6 +1632,9 @@ def evaluate(config: dict, price_fn=None, fx_fn=None, regime_fn=None,
         "action_emoji": _ACTION_EMOJI.get(action, ""),
         "recommended_qty": qty,
         "recommended_amount_krw": amount,
+        "recommended_pct": decision.get("pct") or 0.0,
+        "order_kind": decision.get("order_kind"),
+        "qty_basis": decision.get("qty_basis"),
         "reason": reason,
         "detail": detail,
         "metrics": metrics,
@@ -1398,6 +1651,7 @@ def evaluate(config: dict, price_fn=None, fx_fn=None, regime_fn=None,
         "peak_price": _round(peak_price, 4),
         "checked_at": checked_at,
         "execution_mode": config.get("execution_mode") or "signal_only",
+        "notify_enabled": config.get("notify_enabled", True) is not False,
     }
     if persist and config.get("id"):
         try:
@@ -1414,108 +1668,162 @@ def evaluate(config: dict, price_fn=None, fx_fn=None, regime_fn=None,
 
 def _decide(strategy: str, config: dict, metrics: dict, price: float, regime: dict,
             adr: dict | None, view: dict, peak_price: float | None, fx_rate: float = 1.0
-            ) -> tuple[str, str, float, float, dict]:
-    """규칙 → `(action, reason, qty, amount, detail)`.
+            ) -> dict:
+    """규칙 → `{action, reason, qty, amount, pct, order_kind, qty_basis, detail}`.
 
-    청산 판단이 먼저다(보유 중이면 손절·익절·트레일링), 그다음 신규 진입을 본다.
+    청산 판단이 먼저다(보유 중이면 손절·트레일링·분할 익절), 그다음 신규 진입·평단 아래 추가
+    매수를 본다. **주수는 시스템이 정한다** — `exit_kind`·`entry_kind`와 `split_sell_qty`·
+    `split_buy_qty`가 백테스트와 같은 규칙으로 계산한다.
     """
     qty_held = float(config.get("holding_qty") or 0.0)
     avg = float(config.get("avg_price") or 0.0)
+    market = config.get("market") or "US"
     rate = 1.0 if view.get("currency") == "KRW" else float(fx_rate or 1.0)
     detail = {"stop_loss_pct": metrics.get("stop_loss_pct")}
+    empty = {"action": "HOLD", "qty": 0.0, "amount": 0.0, "pct": 0.0,
+             "order_kind": None, "qty_basis": None, "detail": detail}
 
-    def plan_buy(note: str) -> tuple[str, str, float, float, dict]:
-        qty, amount, why = _buy_plan(config, price, rate)
+    def plan_buy(note: str, kind: str) -> dict:
+        qty, amount, pct, why = _buy_plan(config, price, rate, kind)
         if qty <= 0:
-            return "HOLD", f"{note} · 다만 {why}", 0.0, 0.0, detail
-        return "BUY", note, qty, amount, detail
+            return {**empty, "reason": f"{note} · 다만 {why}"}
+        label = ("보유 0주 · 강한 신호라 남은 현금의" if kind == "fresh_strong"
+                 else "남은 현금의")
+        reason = f"{note} · {label} {pct:g}%로 {_qty_text(qty)}주 분할 매수"
+        return {"action": "BUY", "reason": reason, "qty": qty, "amount": amount,
+                "pct": pct, "order_kind": kind, "qty_basis": "cash", "detail": detail}
 
-    def plan_sell(note: str) -> tuple[str, str, float, float, dict]:
+    def plan_sell(note: str, kind: str) -> dict:
         if qty_held <= 0:
-            return "HOLD", "팔 보유 수량이 없어요(보유 수량을 등록해 주세요).", 0.0, 0.0, detail
-        amount = qty_held * price * rate
-        return "SELL", note, round(qty_held, 4), round(amount, 2), detail
+            return {**empty, "reason": "팔 보유 수량이 없어요(보유 수량을 등록해 주세요)."}
+        qty, pct = split_sell_qty(qty_held, kind, market)
+        if qty <= 0:
+            return {**empty, "reason": f"{note} · 다만 팔 수 있는 주수가 없어요."}
+        amount = qty * price * rate
+        whole = qty >= qty_held
+        reason = (f"{note} · 보유 {_qty_text(qty_held)}주 전량({_qty_text(qty)}주) 매도" if whole
+                  else f"{note} · 보유 {_qty_text(qty_held)}주 중 {_qty_text(qty)}주"
+                       f"({pct:g}%) 분할 매도")
+        return {"action": "SELL", "reason": reason, "qty": qty, "amount": round(amount, 2),
+                "pct": pct, "order_kind": kind, "qty_basis": "holding", "detail": detail}
 
     ret_pct = ((price / avg - 1.0) * 100.0) if (qty_held > 0 and avg > 0) else None
     peak_ret = (((peak_price or price) / avg - 1.0) * 100.0) if (qty_held > 0 and avg > 0) else None
     stop_pct = float(metrics.get("stop_loss_pct") or FALLBACK_STOP_PCT)
     detail.update({"return_pct": _round(ret_pct, 2), "peak_return_pct": _round(peak_ret, 2)})
+    premium = (adr or {}).get("premium_pct")
+    sell_line = float((adr or {}).get("sell_premium") or DEFAULT_ADR_SELL_PREMIUM)
+    buy_line = float((adr or {}).get("buy_premium") or DEFAULT_ADR_BUY_PREMIUM)
 
     # --- 청산(보유 중) --------------------------------------------------------
     if qty_held > 0:
+        kind = exit_kind(strategy, ret_pct=ret_pct, peak_ret_pct=peak_ret, stop_pct=stop_pct,
+                         premium=premium, sell_premium=sell_line if adr else None)
+        if kind == "stop":
+            return plan_sell(f"ATR 손절선 {stop_pct:.1f}% 이탈 (지금 {ret_pct:+.1f}%) — 리스크 방어",
+                             kind)
+        if kind == "trailing":
+            gap = (peak_ret or 0.0) - (ret_pct or 0.0)
+            return plan_sell(f"고점 +{peak_ret:.1f}% 뒤 {gap:.1f}%p 밀림 — 트레일링", kind)
+        if kind == "strong" and strategy == "adr_premium":
+            return plan_sell(f"ADR 프리미엄 +{premium:.1f}% (기준 +{sell_line:.0f}%보다 "
+                             f"{ADR_STRONG_GAP_PP:.0f}%p 위) — 강한 과열", kind)
+        if kind == "trim" and strategy == "adr_premium":
+            return plan_sell(f"ADR 프리미엄 +{premium:.1f}% (기준 +{sell_line:.0f}% 이상) — "
+                             f"비쌀 때", kind)
+        if kind == "strong":
+            return plan_sell(f"+{ret_pct:.1f}% — 강한 고수익 구간", kind)
+        if kind == "trim":
+            target = (f"저점 스윙 목표 +{DIP_TAKE_PROFIT_PCT:.0f}%" if strategy == "dip_swing"
+                      else f"+{TREND_PARTIAL_TP_PCT:.0f}% 1차 익절")
+            return plan_sell(f"+{ret_pct:.1f}% ({target})", kind)
+
+        # 팔 신호가 없으면 평단보다 더 빠진 강한 저점에서만 추가 매수한다.
+        entry = entry_kind(
+            strategy, dip=bool(metrics.get("oversold")), rsi=metrics.get("rsi14"),
+            above_ma20_pct=metrics.get("above_ma20_pct"), premium=premium,
+            buy_premium=buy_line if adr else None,
+            regime=(regime or {}).get("regime") or "neutral")
+        if entry == "strong" and avg > 0 and price < avg * (1.0 - ADD_BELOW_AVG_PCT / 100.0):
+            return plan_buy(f"평단 {avg:,.2f}보다 {abs(price / avg - 1) * 100:.1f}% 아래 — 강한 저점",
+                            "strong")
+
         if strategy == "buy_hold":
-            return "HOLD", "단순 보유 규칙 — 매도하지 않고 계속 들고 갑니다.", 0.0, 0.0, detail
-        if strategy == "adr_premium" and adr:
-            premium = adr.get("premium_pct")
-            sell_line = float(adr.get("sell_premium") or DEFAULT_ADR_SELL_PREMIUM)
-            if premium is not None and premium >= sell_line:
-                return plan_sell(f"ADR 프리미엄 +{premium:.1f}% (기준 +{sell_line:.0f}% 이상) — 비쌀 때 매도")
-            return "HOLD", (f"ADR 프리미엄 {premium:+.1f}% — 매도 기준(+{sell_line:.0f}%) 아래"
-                            if premium is not None else "ADR 프리미엄을 계산하지 못했어요(본주·환율 확인)"),\
-                0.0, 0.0, detail
+            return {**empty, "reason": "단순 보유 규칙 — 매도하지 않고 계속 들고 갑니다."}
+        if strategy == "adr_premium" and premium is not None:
+            return {**empty, "reason": f"ADR 프리미엄 {premium:+.1f}% — 매도 기준"
+                                       f"(+{sell_line:.0f}%) 아래, 보유 유지"}
+        if strategy == "adr_premium":
+            return {**empty, "reason": "ADR 프리미엄을 계산하지 못했어요(본주·환율 확인)"}
+        hold_note = (f"보유 중 — 매도 신호 없음 (지금 {ret_pct:+.1f}%)" if ret_pct is not None
+                     else "보유 중 — 매도 신호 없음")
         if strategy == "dip_swing":
-            if ret_pct is not None and ret_pct >= DIP_TAKE_PROFIT_PCT:
-                return plan_sell(f"+{ret_pct:.1f}% 익절 (저점 스윙 목표 +{DIP_TAKE_PROFIT_PCT:.0f}%)")
-            if ret_pct is not None and ret_pct <= stop_pct:
-                return plan_sell(f"ATR 손절선 {stop_pct:.1f}% 이탈 (지금 {ret_pct:+.1f}%)")
-            return "HOLD", (f"보유 중 — 익절 +{DIP_TAKE_PROFIT_PCT:.0f}%·손절 {stop_pct:.1f}% 대기"
-                            f" (지금 {ret_pct:+.1f}%)" if ret_pct is not None else "보유 중"), 0.0, 0.0, detail
-        # auto_regime · trend_trailing 공통 — ATR 손절 → 트레일링 → (자동) +7% 절반 익절
-        if ret_pct is not None and ret_pct <= stop_pct:
-            return plan_sell(f"ATR 손절선 {stop_pct:.1f}% 이탈 (지금 {ret_pct:+.1f}%)")
-        if peak_ret is not None and peak_ret >= TRAIL_TRIGGER_PCT and \
-                (peak_ret - (ret_pct or 0.0)) >= TRAIL_GAP_PCT:
-            return plan_sell(f"고점 +{peak_ret:.1f}% 뒤 {peak_ret - (ret_pct or 0.0):.1f}%p 밀림 — 트레일링 매도")
-        if strategy == "auto_regime" and ret_pct is not None and ret_pct >= TREND_PARTIAL_TP_PCT:
-            return plan_sell(f"+{ret_pct:.1f}% — +{TREND_PARTIAL_TP_PCT:.0f}% 익절 구간"
-                             f" (백테스트는 절반 익절 뒤 나머지를 트레일링으로 정리)")
-        state = (regime or {}).get("regime")
-        hold_note = f"보유 중 — 매도 신호 없음 (지금 {ret_pct:+.1f}%)" if ret_pct is not None else "보유 중 — 매도 신호 없음"
-        if state == "bear":
+            hold_note = (f"보유 중 — 익절 +{DIP_TAKE_PROFIT_PCT:.0f}%·손절 {stop_pct:.1f}% 대기"
+                         f" (지금 {ret_pct:+.1f}%)" if ret_pct is not None else "보유 중")
+        elif (regime or {}).get("regime") == "bear":
             hold_note += " · 하락장이라 손절선을 가까이 봅니다"
-        return "HOLD", hold_note, 0.0, 0.0, detail
+        return {**empty, "reason": hold_note}
 
     # --- 신규 진입(미보유) ----------------------------------------------------
     if strategy == "buy_hold":
-        return plan_buy("단순 보유 규칙 — 처음 한 번 사고 계속 들고 갑니다")
+        return plan_buy("단순 보유 규칙 — 처음 한 번 사고 계속 들고 갑니다", "all")
 
     if strategy == "adr_premium":
         if not adr:
-            return "HOLD", "ADR 프리미엄을 보려면 본주 티커(예: 000660.KS)를 등록해 주세요.", 0.0, 0.0, detail
-        premium = adr.get("premium_pct")
-        buy_line = float(adr.get("buy_premium") or DEFAULT_ADR_BUY_PREMIUM)
+            return {**empty, "reason": "ADR 프리미엄을 보려면 본주 티커(예: 000660.KS)를 등록해 주세요."}
         if premium is None:
-            return "HOLD", "ADR 프리미엄을 계산하지 못했어요(본주·환율 조회 실패).", 0.0, 0.0, detail
-        if premium <= buy_line:
-            return plan_buy(f"ADR 프리미엄 {premium:+.1f}% (기준 +{buy_line:.0f}% 이하) — 쌀 때 매수")
-        return "HOLD", f"ADR 프리미엄 {premium:+.1f}% — 매수 기준(+{buy_line:.0f}% 이하)까지 기다립니다", 0.0, 0.0, detail
+            return {**empty, "reason": "ADR 프리미엄을 계산하지 못했어요(본주·환율 조회 실패)."}
+        kind = entry_kind("adr_premium", premium=premium, buy_premium=buy_line)
+        if kind:
+            if kind == "strong":
+                return plan_buy(f"ADR 프리미엄 {premium:+.1f}% (기준 +{buy_line:.0f}%보다 "
+                                f"{ADR_DIP_GAP_PP:.0f}%p 더 쌈) — 강한 저평가", "fresh_strong")
+            return plan_buy(f"ADR 프리미엄 {premium:+.1f}% (기준 +{buy_line:.0f}% 이하) — 쌀 때",
+                            "normal")
+        return {**empty, "reason": f"ADR 프리미엄 {premium:+.1f}% — 매수 기준"
+                                   f"(+{buy_line:.0f}% 이하)까지 기다립니다"}
 
-    if strategy == "dip_swing":
-        if metrics.get("oversold"):
-            return plan_buy(f"과매도 저점 — RSI {metrics.get('rsi14')}, 20일선 "
-                            f"{metrics.get('above_ma20_pct'):+.1f}% (목표 +{DIP_TAKE_PROFIT_PCT:.0f}% 익절)")
-        return "HOLD", (f"과매도 조건 대기 — RSI {metrics.get('rsi14')}, 20일선 "
-                        f"{metrics.get('above_ma20_pct'):+.1f}% (기준 RSI≤{DIP_RSI_MAX:.0f} & "
-                        f"20일선 -{DIP_BELOW_MA20_PCT:.0f}% 이하)"), 0.0, 0.0, detail
-
-    if strategy == "trend_trailing":
-        if metrics.get("aligned"):
-            return plan_buy(f"정배열 진입 — 현재가 {price:,.2f} > 5일선 {metrics.get('ma5')} > 20일선 "
-                            f"{metrics.get('ma20')} (익절 상한 없이 트레일링)")
-        return "HOLD", f"정배열 아니어서 대기 — 5일선 {metrics.get('ma5')} · 20일선 {metrics.get('ma20')}", 0.0, 0.0, detail
-
-    # auto_regime
+    if strategy == "dip_swing" and not metrics.get("oversold"):
+        return {**empty, "reason": (f"과매도 조건 대기 — RSI {metrics.get('rsi14')}, 20일선 "
+                                    f"{metrics.get('above_ma20_pct'):+.1f}% (기준 RSI≤{DIP_RSI_MAX:.0f} & "
+                                    f"20일선 -{DIP_BELOW_MA20_PCT:.0f}% 이하)")}
+    if strategy == "trend_trailing" and not metrics.get("aligned"):
+        return {**empty, "reason": f"정배열 아니어서 대기 — 5일선 {metrics.get('ma5')} · "
+                                   f"20일선 {metrics.get('ma20')}"}
     state = (regime or {}).get("regime") or "neutral"
-    if state == "bull":
-        if metrics.get("aligned"):
-            return plan_buy("상승장 + 정배열 — 추세 모멘텀 매수(+7% 절반 익절, 나머지 트레일링)")
-        return "HOLD", "상승장이지만 정배열이 아니어서 대기", 0.0, 0.0, detail
-    if state == "bear":
-        if metrics.get("oversold"):
-            return plan_buy(f"하락장 과매도 저점 — RSI {metrics.get('rsi14')}, 20일선 "
-                            f"{metrics.get('above_ma20_pct'):+.1f}% (목표 +{DIP_TAKE_PROFIT_PCT:.0f}% 익절)")
-        return "HOLD", "하락장 — 과매도 저점이 나올 때까지 신규 매수를 쉼", 0.0, 0.0, detail
-    return "HOLD", "장세 중립 — 신규 매수 쉼(현금 대기)", 0.0, 0.0, detail
+    if strategy == "auto_regime":
+        if state == "bull" and not metrics.get("aligned"):
+            return {**empty, "reason": "상승장이지만 정배열이 아니어서 대기"}
+        if state == "bear" and not metrics.get("oversold"):
+            return {**empty, "reason": "하락장 — 과매도 저점이 나올 때까지 신규 매수를 쉼"}
+        if state == "neutral":
+            return {**empty, "reason": "장세 중립 — 신규 매수 쉼(현금 대기)"}
+
+    kind = entry_kind(
+        strategy, aligned=bool(metrics.get("aligned")), dip=bool(metrics.get("oversold")),
+        rsi=metrics.get("rsi14"), above_ma20_pct=metrics.get("above_ma20_pct"),
+        premium=premium, buy_premium=buy_line if adr else None, regime=state)
+    if not kind:
+        return {**empty, "reason": "매수 조건 아님 — 대기"}
+    if strategy == "dip_swing":
+        note = (f"과매도 저점 — RSI {metrics.get('rsi14')}, 20일선 "
+                f"{metrics.get('above_ma20_pct'):+.1f}% (목표 +{DIP_TAKE_PROFIT_PCT:.0f}% 익절)")
+    elif strategy == "trend_trailing":
+        note = (f"정배열 진입 — 현재가 {price:,.2f} > 5일선 {metrics.get('ma5')} > 20일선 "
+                f"{metrics.get('ma20')} (익절 상한 없이 트레일링)")
+    elif state == "bull":
+        note = "상승장 + 정배열 — 추세 모멘텀 매수(+7% 1차 익절, 나머지 트레일링)"
+    else:
+        note = (f"하락장 과매도 저점 — RSI {metrics.get('rsi14')}, 20일선 "
+                f"{metrics.get('above_ma20_pct'):+.1f}% (목표 +{DIP_TAKE_PROFIT_PCT:.0f}% 익절)")
+    strong = kind == "strong"
+    return plan_buy(note, "fresh_strong" if strong else "normal")
+
+
+def _qty_text(qty) -> str:
+    """주수 표기 — 4.0은 `4`, 1.32는 `1.32`(소수 2자리까지만)."""
+    number = float(qty or 0.0)
+    return f"{number:.2f}".rstrip("0").rstrip(".") if number % 1 else f"{int(number)}"
 
 
 def _default_fx() -> float:
@@ -1573,7 +1881,7 @@ def list_payload(user_id: int, db_path: str | None = None) -> dict:
             ("id", "ticker", "market", "currency", "total_budget_krw", "holding_qty",
              "avg_price", "strategy", "strategy_label", "base_ticker", "adr_ratio",
              "adr_buy_premium", "adr_sell_premium", "execution_mode", "webhook_url", "enabled",
-             "last_signal_day", "last_checked_at")
+             "notify_enabled", "last_signal_day", "last_checked_at")
         } | {
             "price": _round(price, 4),
             "price_source": quote.get("source") or ("saved_signal" if price else None),
@@ -1582,6 +1890,11 @@ def list_payload(user_id: int, db_path: str | None = None) -> dict:
             "last_reason": last.get("reason") or "",
             "last_signal": ({"action": last.get("action"), "reason": last.get("reason"),
                              "checked_at": last.get("checked_at"),
+                             "recommended_qty": last.get("recommended_qty"),
+                             "recommended_amount_krw": last.get("recommended_amount_krw"),
+                             "recommended_pct": last.get("recommended_pct"),
+                             "order_kind": last.get("order_kind"),
+                             "detail": last.get("detail"),
                              "adr": last.get("adr"), "regime": last.get("regime")}
                             if last else None),
         })
@@ -1697,29 +2010,59 @@ def check_config(config: dict, db_path: str | None = None, execute: bool = True,
     signal = evaluate(config, persist=True, db_path=db_path)
     if execute:
         signal["execution"] = execute_signal(config, signal, db_path=db_path)
+    notify = notify and config.get("notify_enabled", True) is not False
     if notify and signal.get("action") in ("BUY", "SELL"):
         signal["push"] = notify_signal(config, signal, db_path=db_path)
     return signal
 
 
+def _core_reason(signal: dict, limit: int = 60) -> str:
+    """푸시 본문에 넣을 한 줄 사유 — 숫자(프리미엄·수익률)를 먼저, 없으면 reason 첫 구절."""
+    adr = signal.get("adr") or {}
+    premium = _num(adr.get("premium_pct"))
+    if premium is not None:
+        return f"프리미엄 {premium:+.1f}%"
+    ret = _num((signal.get("detail") or {}).get("return_pct"))
+    if ret is not None:
+        return f"수익 {ret:+.1f}%"
+    reason = str(signal.get("reason") or "").strip()
+    head = reason.split(" · ")[0].split(" — ")[0].strip()
+    return head[:limit]
+
+
 def build_push_message(signal: dict) -> dict:
-    """푸시 제목·본문 — 매수/매도 신호를 한 줄에(이유 + 수량·금액)."""
+    """푸시 제목·본문 — **몇 주·몇 %·얼마·왜**를 한눈에(`[단일종목] SKHY 1주 매도 추천 (25%)`)."""
     action = signal.get("action")
     label = _ACTION_LABELS.get(action, action)
-    emoji = _ACTION_EMOJI.get(action, "🎯")
     ticker = signal.get("ticker")
     currency = signal.get("currency") or "USD"
     price = signal.get("price") or 0
     price_text = (f"₩{price:,.0f}" if currency == "KRW" else f"${price:,.2f}")
     qty = signal.get("recommended_qty") or 0
     amount = signal.get("recommended_amount_krw") or 0
-    reason = str(signal.get("reason") or "")[:140]
-    body = f"{reason} · {qty:g}주 ≈ ₩{amount:,.0f} (현재가 {price_text})"
+    pct = _num(signal.get("recommended_pct")) or 0.0
+    kind = signal.get("order_kind")
+    qty_text = _qty_text(qty)
+    title = f"[단일종목] {ticker} {qty_text}주 {label} 추천"
+    if pct and pct < 100:
+        title += f" ({pct:g}%)"
+    if action == "SELL":
+        verb = "전량 매도" if kind in ("stop", "trailing") or pct >= 100 else "분할 매도"
+    else:
+        verb = "매수" if kind == "all" or pct >= 100 else "분할 매수"
+    core = _core_reason(signal)
+    body = f"현재가 {price_text}"
+    if core:
+        body += f" · {core}"
+    body += f" → {qty_text}주 {verb} 권장"
+    if amount:
+        body += f" (≈₩{amount:,.0f})"
     return {
-        "title": f"{emoji} {ticker} {label} 신호",
+        "title": title,
         "body": body,
         "data": {"screen": "single", "id": str(signal.get("id") or ""),
-                 "ticker": str(ticker or ""), "action": str(action or "")},
+                 "ticker": str(ticker or ""), "action": str(action or ""),
+                 "qty": qty_text, "pct": f"{pct:g}", "kind": str(kind or "")},
     }
 
 
@@ -1759,7 +2102,8 @@ def run_check(db_path: str | None = None, market: str | None = None,
             signal = evaluate(cfg, persist=True, db_path=db_path)
             if execute:
                 signal["execution"] = execute_signal(cfg, signal, db_path=db_path)
-            should_push = (notify and signal.get("action") in ("BUY", "SELL")
+            should_push = (notify and cfg.get("notify_enabled", True) is not False
+                           and signal.get("action") in ("BUY", "SELL")
                            and (force or signal.get("action") != previous
                                 or previous_day != today))
             if should_push:

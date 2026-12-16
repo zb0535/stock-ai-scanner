@@ -27,6 +27,13 @@ const priceText = (value, currency = "USD") => {
   return `$${Number(value).toLocaleString(undefined, { maximumFractionDigits: 2 })}`;
 };
 
+// 주수 표기 — 4는 "4", 1.32는 "1.32"(소수 2자리까지만).
+const qtyText = (value) => {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return "0";
+  return Number.isInteger(num) ? String(num) : num.toFixed(2).replace(/0+$/, "").replace(/\.$/, "");
+};
+
 const ACTION_STYLE = {
   BUY: { emoji: "🟢", label: "매수", className: "single-action buy" },
   SELL: { emoji: "🔴", label: "매도", className: "single-action sell" },
@@ -47,6 +54,7 @@ const EMPTY_FORM = {
   execution_mode: "signal_only",
   webhook_url: "",
   enabled: true,
+  notify_enabled: true,
 };
 
 const toNumber = (value, fallback = null) => {
@@ -69,6 +77,7 @@ const formOf = (item) => ({
   execution_mode: item.execution_mode || "signal_only",
   webhook_url: item.webhook_url || "",
   enabled: item.enabled !== false,
+  notify_enabled: item.notify_enabled !== false,
 });
 
 export default function SingleStockView({ session, onUnauthorized }) {
@@ -168,6 +177,7 @@ export default function SingleStockView({ session, onUnauthorized }) {
       execution_mode: form.execution_mode,
       webhook_url: form.webhook_url.trim(),
       enabled: Boolean(form.enabled),
+      notify_enabled: Boolean(form.notify_enabled),
     };
     if (needsAdr) {
       payload.adr_ratio = toNumber(form.adr_ratio, 0.1);
@@ -265,6 +275,28 @@ export default function SingleStockView({ session, onUnauthorized }) {
     }
   };
 
+  // 카드의 알림 스위치 — 종목 단위로 푸시만 끄고 켠다(자동 점검 자체와 별개).
+  const toggleNotify = async (item) => {
+    setBusy(true);
+    setError("");
+    try {
+      await call("/api/single-stock/save", {
+        method: "POST",
+        body: JSON.stringify({
+          id: item.id,
+          ticker: item.ticker,
+          notify_enabled: !item.notify_enabled,
+        }),
+      });
+      setNotice(`${item.ticker} 푸시 알림을 ${item.notify_enabled ? "껐어요" : "켰어요"}.`);
+      await load();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const checkNow = async (item) => {
     setCheckingId(item.id);
     setError("");
@@ -306,6 +338,10 @@ export default function SingleStockView({ session, onUnauthorized }) {
           AI를 쓰지 않고 가격·이동평균·RSI·ATR·ADR 프리미엄만으로 계산해요. 등록해 두면 장 마감(한국
           15:40 · 미국 06:20 KST)에 서버가 하루 한 번 평가해서 매수/매도 신호를 푸시로 보내 줍니다.
           {data?.fx_rate ? ` (지금 환율 ${data.fx_rate.toLocaleString("ko-KR")}원/$)` : ""}
+          <br />
+          <b>몇 주를 사고팔지도 시스템이 정해요.</b> 손절·트레일링 이탈은 전량, 강한 과열(수익 +15%
+          이상·ADR 프리미엄이 매도 기준 +15%p 위)은 절반, 일반 익절은 1/3(최소 1주)만 팔고 —
+          매수는 강한 저점에 남은 현금의 절반, 일반 신호에 1/3을 씁니다.
         </div>
 
         {items.length > 0 && (
@@ -346,6 +382,11 @@ export default function SingleStockView({ session, onUnauthorized }) {
               const reason = live?.reason || item.last_reason || "아직 판단 기록이 없어요.";
               const adr = live?.adr || item.last_signal?.adr;
               const position = item.position || {};
+              const last = live || item.last_signal || null;
+              const orderQty = Number(last?.recommended_qty || 0);
+              const orderPct = Number(last?.recommended_pct || 0);
+              const orderKind = last?.order_kind;
+              const whole = orderPct >= 100 || orderKind === "stop" || orderKind === "trailing";
               return (
                 <article key={item.id} className="single-card">
                   <div className="single-card-head">
@@ -353,7 +394,8 @@ export default function SingleStockView({ session, onUnauthorized }) {
                       <strong className="ticker">{item.ticker}</strong>
                       <span className="single-market">{item.market === "KR" ? "🇰🇷 한국" : "🇺🇸 미국"}</span>
                       <span className="single-strategy">{item.strategy_label}</span>
-                      {!item.enabled && <span className="single-off">알림 꺼짐</span>}
+                      {!item.enabled && <span className="single-off">자동 점검 꺼짐</span>}
+                      {!item.notify_enabled && <span className="single-off">🔕 푸시 꺼짐</span>}
                     </div>
                     <div className="single-card-actions">
                       <button
@@ -409,18 +451,17 @@ export default function SingleStockView({ session, onUnauthorized }) {
                       {style.emoji} 오늘 판단: {style.label}
                     </span>
                     <p>{reason}</p>
-                    {action === "BUY" && live?.recommended_qty ? (
-                      <em className="sub">
-                        추천 {live.recommended_qty.toLocaleString("ko-KR")}주 ≈{" "}
-                        {won(live.recommended_amount_krw)}
-                      </em>
-                    ) : null}
-                    {action === "SELL" && live?.recommended_qty ? (
-                      <em className="sub">
-                        매도 {live.recommended_qty.toLocaleString("ko-KR")}주 ≈{" "}
-                        {won(live.recommended_amount_krw)}
-                      </em>
-                    ) : null}
+                    {(action === "BUY" || action === "SELL") && orderQty > 0 && (
+                      <div className="single-order">
+                        <strong>
+                          {qtyText(orderQty)}주 {action === "BUY" ? "매수" : "매도"}
+                          {orderPct ? <em> {orderPct}%</em> : null}
+                        </strong>
+                        <span>
+                          {whole ? "전량" : "분할"} · ≈{won(last?.recommended_amount_krw)}
+                        </span>
+                      </div>
+                    )}
                     {adr?.premium_pct !== null && adr?.premium_pct !== undefined && (
                       <em className="sub">
                         ADR 프리미엄 {pct(adr.premium_pct, 1)} (본주 {adr.base_ticker} · 적정가 $
@@ -449,6 +490,15 @@ export default function SingleStockView({ session, onUnauthorized }) {
                       disabled={checkingId === item.id}
                     >
                       {checkingId === item.id ? "계산 중…" : "지금 판단 확인"}
+                    </button>
+                    <button
+                      type="button"
+                      className={`ghost notify-toggle ${item.notify_enabled ? "on" : "off"}`}
+                      onClick={() => toggleNotify(item)}
+                      disabled={busy}
+                      aria-pressed={Boolean(item.notify_enabled)}
+                    >
+                      {item.notify_enabled ? "🔔 푸시 알림 ON" : "🔕 푸시 알림 OFF"}
                     </button>
                     <em className="sub">
                       {item.last_checked_at
@@ -606,7 +656,16 @@ export default function SingleStockView({ session, onUnauthorized }) {
                 onChange={setField("enabled")}
                 aria-label="자동 점검 켜기"
               />
-              장 마감 자동 점검·푸시 받기
+              장 마감 자동 점검 받기
+            </label>
+            <label className="inline">
+              <input
+                type="checkbox"
+                checked={form.notify_enabled}
+                onChange={setField("notify_enabled")}
+                aria-label="푸시 알림 받기"
+              />
+              🔔 이 종목 푸시 알림 받기 (매수·매도 신호만)
             </label>
           </form>
 
@@ -658,6 +717,7 @@ export default function SingleStockView({ session, onUnauthorized }) {
                         <th>MDD</th>
                         <th>승률</th>
                         <th>거래</th>
+                        <th>주수 배율</th>
                         <th>적용</th>
                       </tr>
                     </thead>
@@ -686,6 +746,11 @@ export default function SingleStockView({ session, onUnauthorized }) {
                               : `${row.win_rate_pct}%`}
                           </td>
                           <td>{row.trades ?? "-"}</td>
+                          <td>
+                            {row.final_shares_ratio === null || row.final_shares_ratio === undefined
+                              ? "-"
+                              : `${Number(row.final_shares_ratio).toFixed(2)}배`}
+                          </td>
                           <td>
                             <button
                               type="button"
