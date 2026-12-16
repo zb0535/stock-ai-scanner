@@ -6724,7 +6724,7 @@ textarea:focus {
   font-weight: 900;
   letter-spacing: -0.02em;
   font-variant-numeric: tabular-nums;
-  color: var(--text-1);
+  color: var(--text);
 }
 
 .single-order strong em {
