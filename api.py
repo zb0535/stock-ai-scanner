@@ -2941,7 +2941,8 @@ def single_stock_evaluate(req: SingleStockEvaluateRequest, request: Request):
         if req.execute or req.notify:
             if req.execute:
                 signal["execution"] = single_stock.execute_signal(config, signal)
-            if req.notify and signal.get("action") in ("BUY", "SELL"):
+            if req.notify and signal.get("action") in ("BUY", "SELL") and \
+                    config.get("notify_enabled", True) is not False:
                 signal["push"] = single_stock.notify_signal(config, signal)
     except ValueError as exc:
         raise _single_error(exc) from exc
