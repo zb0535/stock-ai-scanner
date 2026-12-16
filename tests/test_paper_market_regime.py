@@ -56,6 +56,11 @@ BULL = {"market": "US", "index": "S&P 500", "symbol": "^GSPC", "regime": "bull",
         "ret20_pct": 4.0}
 
 
+def trade_settle(result: dict) -> float:
+    """첫 매수 체결의 총지출(수수료 포함, 원) — 하락장 금액 축소 검증용."""
+    return float(result["buys"][0].get("settle_krw") or 0.0)
+
+
 class ClassifyTests(unittest.TestCase):
     def setUp(self):
         market_regime.clear_cache()
@@ -163,7 +168,7 @@ class RunWithRegimeTests(unittest.TestCase):
         self.addCleanup(paper_trading.clear_caches)
 
     def candidates(self, rows_by_market):
-        def _fn(market, criteria, top_n=paper_trading.CANDIDATES_PER_MARKET):
+        def _fn(market, criteria, top_n=-1, **kwargs):
             return list(rows_by_market.get(market) or [])
         return _fn
 
@@ -183,17 +188,20 @@ class RunWithRegimeTests(unittest.TestCase):
         ]})
 
     def test_bear_limits_to_one_buy_and_halves_amount(self):
+        # 하락장에서는 후보 풀이 저점매수(`dip_fn`)로 바뀌므로 그 자리에도 같은 후보를 준다.
+        rows = [us("AAPL", 100), us("MSFT", 200)]
         result = paper_trading.run(
             market="US", force=True, ai_call=self.two_buys(),
-            candidate_fn=self.candidates({"US": [us("AAPL", 100), us("MSFT", 200)]}),
+            candidate_fn=self.candidates({"US": rows}),
+            dip_fn=self.candidates({"US": rows}),
             price_fn=self.prices({"AAPL": 100, "MSFT": 200}),
             fx_fn=lambda: {"rate": 1300.0, "source": "test"},
             regime_fn=lambda scope: dict(BEAR))
         self.assertEqual(len(result["buys"]), 1, result["skipped"])
-        trade = result["buys"][0]
+        self.assertTrue(result["dip_mode"])
         # 30만 원의 50% = 15만 원(수수료 포함). 주수 내림이라 조금 작다.
-        self.assertLessEqual(trade["settle_krw"], 150_000.0 + 1)
-        self.assertGreater(trade["settle_krw"], 140_000.0)
+        self.assertLessEqual(trade_settle(result), 150_000.0 + 1)
+        self.assertGreater(trade_settle(result), 140_000.0)
         reasons = [row["reason"] for row in result["skipped"]]
         self.assertTrue(any("하락장 방어" in reason for reason in reasons), reasons)
         self.assertEqual(result["market_regime"]["regime"], "bear")
@@ -206,9 +214,11 @@ class RunWithRegimeTests(unittest.TestCase):
         paper_store.add_position("TSLA", "US", "USD", 5.0, 100.0, 1300.0, 650_000.0,
                                  account_id=1)
         paper_store.update_account({"cash_krw": 300_000}, account_id=1)
+        rows = [us("AAPL", 100), us("MSFT", 200)]
         result = paper_trading.run(
             market="US", force=True, ai_call=self.two_buys(),
-            candidate_fn=self.candidates({"US": [us("AAPL", 100), us("MSFT", 200)]}),
+            candidate_fn=self.candidates({"US": rows}),
+            dip_fn=self.candidates({"US": rows}),
             price_fn=self.prices({"AAPL": 100, "MSFT": 200, "TSLA": 100}),
             fx_fn=lambda: {"rate": 1300.0, "source": "test"},
             regime_fn=lambda scope: dict(BEAR))
@@ -246,15 +256,18 @@ class RunWithRegimeTests(unittest.TestCase):
             captured["prompt"] = prompt
             return json.dumps({"sells": [], "buys": []}, ensure_ascii=False)
 
+        rows = [us("AAPL", 100, sector="Information Technology")]
         paper_trading.run(
             market="US", force=True, ai_call=ai_call,
-            candidate_fn=self.candidates({"US": [us("AAPL", 100, sector="Information Technology")]}),
+            candidate_fn=self.candidates({"US": rows}),
+            dip_fn=self.candidates({"US": rows}),
             price_fn=self.prices({"AAPL": 100}),
             fx_fn=lambda: {"rate": 1300.0, "source": "test"},
             regime_fn=lambda scope: dict(BEAR))
         prompt = captured["prompt"]
         self.assertIn("시장 상태(S&P 500)", prompt)
         self.assertIn("하락장 방어 중", prompt)
+        self.assertIn("하락장 저점매수 모드", prompt)
         self.assertIn("섹터 분산", prompt)
 
     def test_status_includes_market_regime(self):

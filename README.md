@@ -325,6 +325,20 @@ yfinance 실시간 주가·재무 데이터와 Gemini AI를 결합한 종목 스
     `/api/paper/status`·`/api/paper/position/{ticker}`의 각 포지션에 `atr_pct`·`stop_loss_pct`(적용 손절선)가
     실리고, `rules`에 `atr_period`·`atr_stop_mult`·`stop_loss_floor_pct`·`stop_loss_cap_pct`·
     `vol_baseline_atr_pct`·`vol_scale_floor`가 함께 나간다(웹·앱은 `손절선 -6.2% (ATR 3.1%)`로 표시).
+  - **🛡️ 하락장 과매도 저점매수 + 빠른 익절(v2.34)**(`dip_entry.py`): 지수가 하락장(`regime == "bear"`)이면
+    추세 추종 후보를 **아예 쓰지 않고**, 그 시장 유니버스(S&P 500·코스피 200)의 스크리너 스냅샷에서
+    **RSI(14) 35 이하이면서 현재가가 20일선보다 5% 이상 아래**인 종목만 골라 **RSI 낮은 순**으로 넘긴다
+    (`PAPER_DIP_RSI_MAX`·`PAPER_DIP_BELOW_MA20_PCT`·`PAPER_DIP_CANDIDATES`). 스크리너가 이미 계산한
+    RSI·20일선을 그대로 쓰므로 500종목 재무지표를 다시 받지 않고, 거른 종목만 지표·섹터·정량 점수를 채운다.
+    하락장 안전장치는 그대로다(현금 35% 바닥·매수 금액 50%·최대 1종목·5일 재진입 제한). 이런 매수는
+    `paper_positions.dip_entry`(1)로 표식되고 사유에 `[하락장 저점반등] 저점 후보 10종목 중 2위 · RSI 26.4 ·
+    20일선 -7.2% — …`가 남아 UI·FCM에 그대로 보인다. **저점매수 포지션은 순수익률 +5%에서 전량 익절**한다
+    (`PAPER_DIP_TAKE_PROFIT_PCT`, 사유 `빠른 익절 기준(+5.0%) 도달 …` — 복기에서 `저점반등 익절` 유형으로
+    따로 센다). ATR 손절선은 그대로 적용되고, +5%가 +7% 분할 익절보다 먼저 걸리므로 분할·트레일링까지
+    가지 않는다. **과매도 후보가 하나도 없으면 매수 없이 현금을 보유**하고(`hold: true`, 사유 한 줄)
+    실행 `notes`·관망 알림에 이유를 남긴다. `PAPER_DIP_BUY=0`이면 예전처럼 추세 추종 후보를 쓴다.
+    자동 실행도 지수 추세를 실제로 본다(`regime_fn=market_regime.detect`) — 후보 함수를 주입했다고
+    레짐을 중립으로 두면 하락장 방어·저점매수가 자동 매매에서 통째로 빠졌다.
   - **📈 수동 계좌 일별 자산 스냅샷(v2.32)**: AI 모드를 끈(수동) 계좌는 `_run_locked`가 `ai_off`로 일찍
     끝나 그동안 일별 수익률 스냅샷이 남지 않았다(차트 선이 끊겼다). 이제 자동 실행 루프가 같은 틱에서
     `snapshot_manual_accounts`로 **그 계좌의 현재 평가액(현금 + 보유 평가액)만** `paper_equity_history`에
@@ -544,6 +558,9 @@ yfinance 실시간 주가·재무 데이터와 Gemini AI를 결합한 종목 스
 | `PAPER_ATR_STOP` / `PAPER_ATR_PERIOD` / `PAPER_ATR_STOP_MULT` | ATR 동적 손절 스위치(기본 켜짐, `0`이면 고정 -5%만) · ATR 기간(기본 14) · 배수(기본 2.0) |
 | `PAPER_ATR_STOP_FLOOR` / `PAPER_ATR_STOP_CAP` | 동적 손절선 범위(기본 -3.0 = 가장 좁음, -8.0 = 가장 넓음) |
 | `PAPER_ATR_VOL_BASELINE` / `PAPER_ATR_VOL_SCALE_FLOOR` / `PAPER_ATR_VOL_SCALE_CAP` | 변동성 역가중 기준 ATR%(기본 2.5) · 금액 계수 하한·상한(기본 0.55·1.15) |
+| `PAPER_DIP_BUY` | 하락장 과매도 저점매수 스위치(기본 켜짐). `0`이면 하락장에서도 추세 추종 후보를 쓴다 |
+| `PAPER_DIP_RSI_MAX` / `PAPER_DIP_BELOW_MA20_PCT` / `PAPER_DIP_CANDIDATES` | 저점 후보 조건 — RSI(14) 상한(기본 35) · 20일선 대비 하락 폭(기본 5%) · 한 번에 넘길 후보 수(기본 10) |
+| `PAPER_DIP_TAKE_PROFIT_PCT` | 저점매수 포지션의 빠른 익절 기준 순수익률(기본 5, 전량) |
 | `PAPER_ATR_CACHE_TTL` / `PAPER_ATR_MISS_TTL` | 종목별 ATR 캐시(초, 기본 1800=30분) · 조회 실패를 기억하는 시간(기본 180=3분) |
 | `PAPER_ATR_HISTORY_PERIOD` | ATR에 쓰는 일봉 구간(기본 `6mo` — 스크리너 예열 캐시를 그대로 재사용해 네트워크 0회) |
 | `PAPER_PARTIAL_TAKE_PROFIT_PCT` / `PAPER_PARTIAL_TAKE_PROFIT_FRACTION` | 1차 분할 익절 기준 순수익률(기본 7) · 그때 파는 비중(기본 0.5 = 절반, 포지션당 1회) |

@@ -9,10 +9,14 @@
 무엇을 하나
 -----------
 1. **매도 판단**: 그 계좌의 보유 포지션 현재가(미국은 시간외 포함 실시간, 한국은 네이버)를 받아
-   손절(-5%)·1차 분할 익절(+7%, 절반)·트레일링 스탑(고점 -4%) 규칙과 AI 판단으로 매도해 현금을 만든다.
+   손절(종목별 ATR, 폴백 -5%)·1차 분할 익절(+7%, 절반)·트레일링 스탑(고점 -4%) 규칙과 AI 판단으로
+   매도해 현금을 만든다. 하락장 저점매수 포지션(`dip_entry`)은 **+5%에서 전량 익절**한다(v2.34).
 2. **매수 판단**: 그 시장의 스크리너 상위 후보(S&P 500 · 코스피 200 + 정량 점수 + Gemini)를
    보고 **남은 현금 한도 안에서만** 종목·금액을 정해 현재가로 체결한다. Gemini가 죽거나
    429면 정량 점수 상위 종목을 균등 배분하는 폴백으로 내려간다(AI 없이도 매매는 돈다).
+   **하락장(`regime == "bear"`)이면** 추세 추종 후보 대신 과매도 저점반등 후보(RSI(14) 35 이하·
+   현재가가 20일선보다 5% 이상 아래, RSI 낮은 순)만 보고, 그 포지션은 +5%에서 전량 익절한다
+   (`dip_entry.py`). 과매도 후보가 없으면 사지 않고 현금을 들고 있는다.
 3. **기록**: 체결·포지션·일별 총자산 스냅샷을 `paper_store`에 남긴다(계좌별).
 
 통화·수량 규칙
@@ -67,6 +71,7 @@ from datetime import datetime, timedelta, timezone
 import atr
 import broker
 import broker_credentials
+import dip_entry
 import extended_quotes
 import fcm
 import history_store
@@ -435,6 +440,8 @@ def paper_rules() -> dict:
         "trailing_stop_pct": TRAILING_STOP_PCT,
         "reentry_cooldown_days": REENTRY_COOLDOWN_DAYS,
         "reentry_pullback_pct": REENTRY_PULLBACK_PCT,
+        # v2.34 — 하락장 과매도 저점매수(RSI 35 이하·20일선 -5% 이하)와 그 포지션의 빠른 익절(+5%).
+        **dip_entry.rules(),
     }
 
 
@@ -550,41 +557,102 @@ def default_candidates(market: str, criteria: str, top_n: int = CANDIDATES_PER_M
     scanner = sp500_scanner if market == "US" else kospi200_scanner
     discovery = scanner.select_candidates(criteria, top_n=top_n)
     tickers = [str(t).strip().upper() for t in (discovery.get("tickers") or []) if t]
+    return _enrich_candidates(tickers, criteria)
+
+
+def _enrich_candidates(tickers, criteria: str, metrics_fn=None, quotes_fn=None) -> list[dict]:
+    """티커 목록 → 매수 후보 행(지표·섹터·정량 점수·실측 확률·ATR).
+
+    추세 추종(`default_candidates`)과 하락장 저점매수(`dip_candidates`)가 같은 재료를 쓰도록
+    뽑아 냈다. `metrics_fn`/`quotes_fn`은 테스트 주입점이고, 지표를 주입한 경로에서는 확률·ATR
+    조회(네트워크)를 하지 않는다.
+    """
+    tickers = [str(t).strip().upper() for t in (tickers or []) if t]
     if not tickers:
         return []
-    rows = [_metrics_row(ticker) for ticker in tickers]
+    rows = [(metrics_fn or _metrics_row)(ticker) for ticker in tickers]
     try:
-        quotes = realtime_quotes.get_prices(tickers)
+        quotes = (quotes_fn or realtime_quotes.get_prices)(tickers)
     except Exception as exc:  # 시세 계층 장애 → 일봉 종가 유지
         logger.warning("모의투자 시세 오버레이 실패: %s: %s", type(exc).__name__, str(exc)[:160])
         quotes = {}
     rows = stock_tools.apply_realtime_prices(rows, quotes=quotes)
     rows = sector_pe.fill_sector_pe(rows)
     ranked, _ = scoring.rank_stocks(rows, criteria=criteria)
+    enriched = metrics_fn is None   # 지표를 주입한 테스트 경로는 확률·ATR을 부르지 않는다
     out: list[dict] = []
     for row in ranked:
         if not isinstance(row, dict) or row.get("error") or not _num(row.get("price")):
             continue
         row = dict(row)
-        # 최근 6개월 실측 확률·기대값 — 지표 조회가 이미 받아 둔 일봉 캐시를 쓰므로 추가 네트워크가 없다.
-        # 이 값은 프롬프트(compact_candidate)와 매수 필터(_prob_block_reason)에 함께 쓰인다.
-        row["probability"] = prob_stats.analyze_ticker(
-            str(row.get("ticker") or ""), price=_num(row.get("price")))
-        # 14일 ATR% — 지표 조회가 이미 받아 둔 일봉을 쓰므로 추가 네트워크가 없다(v2.33).
-        # 프롬프트가 변동성을 보고 비중을 정하고, 실행 단계가 같은 값으로 금액을 스케일링한다.
-        if ATR_STOP_LOSS_ENABLED:
-            row["atr_pct"] = atr.pct(str(row.get("ticker") or ""), close=_num(row.get("price")))
+        if enriched:
+            # 최근 6개월 실측 확률·기대값 — 지표 조회가 이미 받아 둔 일봉 캐시를 쓰므로 추가 네트워크가 없다.
+            # 이 값은 프롬프트(compact_candidate)와 매수 필터(_prob_block_reason)에 함께 쓰인다.
+            row["probability"] = prob_stats.analyze_ticker(
+                str(row.get("ticker") or ""), price=_num(row.get("price")))
+            # 14일 ATR% — 지표 조회가 이미 받아 둔 일봉을 쓰므로 추가 네트워크가 없다(v2.33).
+            # 프롬프트가 변동성을 보고 비중을 정하고, 실행 단계가 같은 값으로 금액을 스케일링한다.
+            if ATR_STOP_LOSS_ENABLED:
+                row["atr_pct"] = atr.pct(str(row.get("ticker") or ""), close=_num(row.get("price")))
         out.append(row)
     return out
 
 
 def compact_candidate(row: dict) -> dict:
     """프롬프트·응답용 후보 요약(지어낼 수 없는 서버 계산 값만)."""
-    keys = ("ticker", "name", "currency", "price", "price_source", "rsi14", "trend",
+    keys = ("ticker", "name", "currency", "price", "price_source", "rsi14", "ma20", "trend",
             "trailing_pe", "forward_pe", "revenue_growth", "operating_margins",
             "debt_to_equity", "sector", "industry_pe", "quant_score", "signals",
-            "drawdown_from_high_pct", "volume_ratio", "probability", "atr_pct", "candles")
+            "drawdown_from_high_pct", "volume_ratio", "probability", "atr_pct", "candles",
+            "dip_entry", "dip_rank", "dip_total", "dip_below_ma20_pct")
     return {key: row[key] for key in keys if key in row}
+
+
+def dip_candidates(market: str, criteria: str | None = None,
+                   top_n: int | None = None, prescan_fn=None,
+                   metrics_fn=None, quotes_fn=None) -> list[dict]:
+    """하락장 과매도 저점매수 후보 — RSI(14) 35 이하·현재가가 20일선보다 5% 이상 아래(RSI 낮은 순).
+
+    평소(추세 추종)의 `default_candidates` 자리를 하락장에서 대신한다. 유니버스는 그 시장의
+    스크리너 스냅샷(S&P 500·코스피 200)이고, 여기서 거른 종목만 지표·섹터·정량 점수를 채운다
+    — 500종목의 재무 지표를 다시 받지 않고 스크리너가 이미 계산한 RSI·20일선을 그대로 쓴다.
+
+    반환 행에는 `dip_entry`·`dip_rank`·`dip_total`·`dip_below_ma20_pct`가 붙어 매수 사유와
+    포지션 표식(`[하락장 저점반등]`)에 쓰인다. `prescan_fn`·`metrics_fn`·`quotes_fn`은 테스트
+    주입점이다(지표를 주입하면 확률·ATR 네트워크 조회를 하지 않는다).
+    """
+    scanner = sp500_scanner if market == "US" else kospi200_scanner
+    try:
+        snapshot = (prescan_fn or scanner.prescan)()
+    except Exception as exc:   # 스냅샷 조회 실패 → 저점 후보 없음(현금 보유)
+        logger.warning("%s 저점매수 스크리닝 실패: %s: %s", market, type(exc).__name__, str(exc)[:160])
+        return []
+    picks = dip_entry.screen((snapshot or {}).get("rows") or [],
+                             limit=top_n or dip_entry.MAX_CANDIDATES)
+    if not picks:
+        return []
+    rows = _enrich_candidates([pick["ticker"] for pick in picks], criteria or "",
+                              metrics_fn=metrics_fn, quotes_fn=quotes_fn)
+    by_ticker = {str(row.get("ticker") or "").upper(): row for row in rows}
+    out: list[dict] = []
+    for pick in picks:
+        row = by_ticker.get(pick["ticker"])
+        if not row:
+            continue          # 지표를 못 받은 종목은 빠진다(근거 없이 사지 않는다)
+        row = dict(row)
+        if _num(row.get("rsi14")) is None:
+            row["rsi14"] = pick.get("dip_rsi14")
+        if _num(row.get("ma20")) is None:
+            row["ma20"] = _num(pick.get("ma20"))
+        row["dip_entry"] = True
+        row["dip_below_ma20_pct"] = pick.get("dip_below_ma20_pct")
+        out.append(row)
+    total = len(out)
+    for index, row in enumerate(out, 1):
+        # 스크리너의 RSI 순서를 지킨다(지표를 못 받은 종목이 빠진 뒤 순위를 다시 매긴다).
+        row["dip_rank"] = index
+        row["dip_total"] = total
+    return out
 
 
 # --- 최근 일봉 요약(친구의 차트 전략을 AI가 판단할 수 있게) ---------------------
@@ -732,7 +800,8 @@ def build_prompt(account: dict, markets: list[str], cash_krw: float, total_value
                  recent_sells: dict | None = None,
                  candles: dict[str, dict] | None = None,
                  allow_buys: bool = True, allow_sells: bool = True,
-                 regime: dict | None = None) -> str:
+                 regime: dict | None = None,
+                 dip_mode: bool = False) -> str:
     """매매 판단 프롬프트 — 그 계좌에 있는 돈과 그 시장 후보만 주고 JSON 하나만 받는다.
 
     `allow_buys`/`allow_sells`는 그 계좌의 AI 모드(v2.18)에서 온다. 매수만 하는 계좌에는 매도
@@ -763,6 +832,8 @@ def build_prompt(account: dict, markets: list[str], cash_krw: float, total_value
             # 마이너스). atr_pct가 null이면 손절선은 고정 폴백값이다.
             "atr_pct": item.get("atr_pct"),
             "stop_loss_pct": item.get("stop_loss_pct"),
+            # v2.34 — 하락장 저점매수 포지션(True면 +5%에서 전량 익절한다).
+            "dip_entry": bool(item.get("dip_entry")),
             "reason": item.get("reason") or "",
             # 최근 일봉 요약(5일선·갭·캔들·거래량) — 없으면 None(지어내지 않는다).
             "candles": (candles or {}).get(item["ticker"]),
@@ -803,6 +874,18 @@ def build_prompt(account: dict, markets: list[str], cash_krw: float, total_value
                     f"네가 정한 금액의 {int(limits['scale'] * 100)}%만 집행되고, 총자산의 "
                     f"{int(limits['cash_floor_ratio'] * 100)}%는 현금으로 남긴다(서버가 자동으로 "
                     "자른다). 사겠다면 가장 확실한 한 종목만 골라라.")
+        if dip_mode:
+            lines += [
+                f"- **하락장 저점매수 모드**: 이번 후보는 추세 추종 종목이 아니라 **과매도 눌림**이다 "
+                f"(RSI(14) {dip_entry.RSI_MAX:.0f} 이하, 현재가가 20일선보다 "
+                f"{dip_entry.BELOW_MA20_PCT:.0f}% 이상 아래) — RSI가 낮은 순서(`dip_rank`)로 넘긴다. "
+                "후보의 `dip_below_ma20_pct`(20일선 대비 %)·`rsi14`·`candles`(반등 양봉·갭·거래량)를 "
+                "보고 **되돌림이 나올 만한 한 종목**을 골라라. 하락장에서 후보가 미끄러지는 중이면 "
+                "사지 말고 관망해도 된다 — 지금은 현금도 포지션이다.",
+                f"- 저점매수로 진입한 포지션(`dip_entry: true`)은 서버가 순수익률 "
+                f"+{dip_entry.TAKE_PROFIT_PCT:.1f}%에서 **전량 익절**한다(기존 +{PARTIAL_TAKE_PROFIT_PCT:.0f}% "
+                "분할 익절보다 이르다). 손절(ATR 기반)·트레일링 스탑은 그대로 적용된다.",
+            ]
         lines += [
             "- **매수는 근거가 보이면 적극적으로 한다.** 현금을 들고만 있는 것도 손실이다 — "
             "왕복 수수료·증권거래세·환전 스프레드(0.15~0.25%)는 조금만 오르면 만회되는 비용이니, "
@@ -842,6 +925,9 @@ def build_prompt(account: dict, markets: list[str], cash_krw: float, total_value
             "- 보유의 `atr_pct`는 그 종목의 14일 평균 변동성(%)이고, `stop_loss_pct`가 지금 적용 중인 "
             "손절선이다. 변동성이 큰 종목은 손절선이 넓으니 작은 흔들림에 팔지 말고, 변동성이 작은 "
             "종목은 손절선이 좁다는 점을 감안해 비중을 정하라.",
+            f"- `dip_entry: true`인 보유는 하락장 과매도 저점매수로 들어간 포지션이다 — 서버가 순수익률 "
+            f"+{dip_entry.TAKE_PROFIT_PCT:.1f}%에서 전량 익절한다. 그보다 먼저 팔 이유(추세 이반·"
+            "기대 훼손)가 뚜렷하지 않다면 굳이 규칙보다 먼저 팔지 마라.",
         ]
     if allow_buys:
         lines += [
@@ -1017,10 +1103,13 @@ def buy_reason_with_rank(reason: str, rank: int | None, total: int,
 
 
 def _quant_plan(candidates: list[dict], cash_krw: float, held: set[str],
-                total_value_krw: float, blocked: set[str] | None = None) -> list[dict]:
+                total_value_krw: float, blocked: set[str] | None = None,
+                dip: bool = False) -> list[dict]:
     """AI가 없을 때: 정량 점수 상위 종목을 균등 배분(최대 3종목, 종목 상한 준수).
 
     `blocked`는 매도 후 재진입 제한 중인 종목이다 — 빈 자리를 다른 후보로 채운다.
+    `dip`이면 하락장 저점매수 후보이므로 사유에 RSI·20일선 위치와 `[하락장 저점반등]`을 붙인다
+    (후보 순서가 RSI 순서라 quant 순위를 붙이면 오히려 헷갈린다).
     """
     blocked = {str(sym).upper() for sym in (blocked or set())}
     picks = [row for row in candidates
@@ -1033,15 +1122,22 @@ def _quant_plan(candidates: list[dict], cash_krw: float, held: set[str],
     amount = min(per_name, cap)
     if amount < MIN_ORDER_KRW:
         return []
+
+    def reason_of(row: dict) -> str:
+        base = (f"AI 판단 없이 서버 정량 점수 {row.get('quant_score')} 기준 "
+                f"({', '.join(str(s) for s in (row.get('signals') or [])[:4]) or '지표 기준'})")
+        if dip:
+            return dip_entry.buy_reason(base, row, rank=row.get("dip_rank"),
+                                        total=row.get("dip_total"))
+        return buy_reason_with_rank(base, *candidate_rank(candidates, str(row.get("ticker") or "")),
+                                    score=row.get("quant_score"))
+
     return [
         {
             "ticker": str(row.get("ticker") or "").upper(),
             "amount_krw": round(amount, 2),
-            "reason": buy_reason_with_rank(
-                f"AI 판단 없이 서버 정량 점수 {row.get('quant_score')} 기준 "
-                f"({', '.join(str(s) for s in (row.get('signals') or [])[:4]) or '지표 기준'})",
-                *candidate_rank(candidates, str(row.get("ticker") or "")),
-                score=row.get("quant_score")),
+            "reason": reason_of(row),
+            "dip_entry": bool(dip),
         }
         for row in picks
     ]
@@ -1223,16 +1319,19 @@ def _execute_buy(symbol: str, market: str, name: str, currency: str, price: floa
                  amount_krw: float, fx_rate: float, reason: str, run_id: str, source: str,
                  db_path: str | None,
                  account_id: int = paper_store.ACCOUNT_US,
-                 total_value_krw: float | None = None) -> "broker.OrderResult":
+                 total_value_krw: float | None = None,
+                 dip_entry: bool = False) -> "broker.OrderResult":
     """매수 **주문 경로** — 브로커 어댑터에 맡긴다(모의투자는 `_fill_buy`).
 
     실계좌 어댑터가 붙으면 이 함수만 바뀌지 않고 어댑터가 주문을 내보낸다(안전장치 포함).
     `total_value_krw`는 계좌 총자산 — 소액 1주 보정(`allow_min_one_share`)의 비중 상한(50%)을
-    판단하는 값이다(모르면 None).
+    판단하는 값이다(모르면 None). `dip_entry`는 하락장 과매도 저점매수 주문인지(포지션 표식).
     """
     extra = {"source": source}
     if total_value_krw is not None:
         extra["total_value_krw"] = float(total_value_krw)
+    if dip_entry:
+        extra["dip_entry"] = True
     order = broker.OrderRequest(
         side="BUY", ticker=symbol, market=market, shares=0.0, price=float(price),
         currency=currency, amount_krw=float(amount_krw), fx_rate=float(fx_rate),
@@ -1250,7 +1349,8 @@ def _execute_buy(symbol: str, market: str, name: str, currency: str, price: floa
 def _fill_buy(symbol: str, market: str, name: str, currency: str, price: float,
               amount_krw: float, fx_rate: float, reason: str, run_id: str, source: str,
               db_path: str | None, account_id: int = paper_store.ACCOUNT_US,
-              total_value_krw: float | None = None) -> dict | None:
+              total_value_krw: float | None = None,
+              dip_entry: bool = False) -> dict | None:
     """모의투자 매수 체결 — 현금 한도·최소 주문·수량 단위를 지키고, 불가능하면 None.
 
     **수수료까지 예산 안에서 계산한다**: `amount_krw`는 이 종목에 쓸 수 있는 총액(수수료 포함)이고,
@@ -1332,6 +1432,7 @@ def _fill_buy(symbol: str, market: str, name: str, currency: str, price: float,
         },
         db_path,
         account_id,
+        dip_entry=dip_entry,
     )
 
 
@@ -1816,7 +1917,9 @@ def approve_pending(approval_id, user_id: int | None = None, market=None,
                                  f"최대 보유 종목 수({MAX_POSITIONS})에 닿아 매수하지 않았어요.", 400)
             result = _execute_buy(symbol, market_of(symbol), item.get("name") or "", currency,
                                   price, min(amount, cash_now), rate, reason, run_id, "approval",
-                                  db_path, account_id, total_value_krw=total_now)
+                                  db_path, account_id, total_value_krw=total_now,
+                                  # 저점매수 후보를 승인으로 살아도 표식을 남겨야 +5% 빠른 익절 대상이 된다.
+                                  dip_entry=(dip_entry.DIP_TAG in str(reason or "")))
             trade = result.trade
             if not trade:
                 paper_store.decide_pending_approval(approval_id, "skipped", account_id,
@@ -2161,6 +2264,7 @@ def _valuation(positions: list[dict], prices: dict, sources: dict, fx_rate: floa
             "net_proceeds_krw": net_proceeds,
             "net_pnl_krw": net_pnl,
             "net_pnl_pct": net_pnl_pct,
+            "dip_entry": bool(position.get("dip_entry")),
             "peak_pnl_pct": position.get("peak_pnl_pct"),
             "reason": position.get("reason") or "",
             "opened_at": position.get("opened_at"),
@@ -2282,7 +2386,7 @@ def _position_views(positions: list[dict], price_fn, fx_rate: float) -> dict:
 def run(market=None, force: bool = False, trigger: str = "manual", db_path: str | None = None,
         ai_call=None, price_fn=None, candidate_fn=None, fx_fn=None,
         now: datetime | None = None, push_fn=None, user_id: int | None = None,
-        history_fn=None, regime_fn=None, atr_fn=None) -> dict:
+        history_fn=None, regime_fn=None, atr_fn=None, dip_fn=None) -> dict:
     """지정한 시장 계좌에서 AI 모의투자 1회 실행(매도 → 매수 → 스냅샷). 동시에 두 번 돌지 않는다.
 
     `market`: "US"(미국 계좌) 또는 "KR"(한국 계좌). 비우면 미국 계좌.
@@ -2303,7 +2407,8 @@ def run(market=None, force: bool = False, trigger: str = "manual", db_path: str 
         return _run_locked(market=scope, force=force, trigger=trigger, db_path=db_path,
                            ai_call=ai_call, price_fn=price_fn, candidate_fn=candidate_fn,
                            fx_fn=fx_fn, now=now, push_fn=push_fn, user_id=uid,
-                           history_fn=history_fn, regime_fn=regime_fn, atr_fn=atr_fn)
+                           history_fn=history_fn, regime_fn=regime_fn, atr_fn=atr_fn,
+                           dip_fn=dip_fn)
     finally:
         # 매매가 끝나면 상태 스냅샷은 반드시 새로 만든다(체결 직후 탭은 최신 값이어야 한다).
         invalidate_status_cache(db_path)
@@ -2314,7 +2419,7 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
                 db_path: str | None = None, ai_call=None, price_fn=None, candidate_fn=None,
                 fx_fn=None, now: datetime | None = None, push_fn=None,
                 user_id: int | None = None, history_fn=None, regime_fn=None,
-                atr_fn=None) -> dict:
+                atr_fn=None, dip_fn=None) -> dict:
     """실제 실행 본체(`run`이 락을 잡고 부른다) — 한 시장 계좌만 건드린다.
 
     `market`: "US"/"KR". 그 계좌의 현금·보유·설정만 보고, 그 계좌에만 기록한다.
@@ -2323,11 +2428,14 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
     `candidate_fn(market, criteria) -> list[dict]`, `fx_fn() -> {"rate","source"}`,
     `push_fn(sells, buys, db_path) -> dict`는 테스트·대체 경로용 주입점이다.
     `regime_fn(market) -> dict`는 지수 추세 조회 주입점 — 없으면 `market_regime.detect`.
+    `dip_fn(market, criteria) -> list[dict]`는 하락장 저점매수 후보 주입점 — 없으면
+    `dip_candidates`.
     시세·후보 함수를 주입한 테스트 경로에서는 지수·섹터 외부 조회를 하지 않는다.
     """
     injected = price_fn is not None or candidate_fn is not None
     price_fn = price_fn or default_prices
     candidate_fn = candidate_fn or default_candidates
+    dip_fn = dip_fn or dip_candidates
     fx_fn = fx_fn or get_usd_krw
 
     scope = account_scope(market)
@@ -2427,15 +2535,34 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
             f" (매수 최대 {buy_limit['max_buys']}종목 · 금액 {int(buy_limit['scale'] * 100)}% "
             f"· 현금 {int(float(buy_limit['cash_floor_ratio']) * 100)}% 유지)")
 
+    # --- 0-1) 하락장 저점매수 모드(v2.34) — 추세 추종 후보 대신 과매도 눌림 후보만 본다. ---
+    # 하락장에서 20일선 위로 올라선 종목을 기다리는 건 기회를 거의 다 놓치는 일이다. 대신 RSI가
+    # 바닥권이고 20일선에서 충분히 밀린 종목으로 바꾸고(RSI 낮은 순), 그 포지션은 +5%에서 전량 익절한다.
+    # 기존 하락장 안전장치(현금 35% 바닥·금액 50%·매수 1종목·5일 재진입 제한)는 그대로 적용된다.
+    dip_mode = bool(bear_mode and allow_buys and dip_entry.enabled())
+    if dip_mode:
+        notes.append(
+            f"🛡️ 하락장 저점매수 모드 — 추세 추종 매수 대신 과매도 눌림만 봅니다 "
+            f"(RSI(14) {dip_entry.RSI_MAX:.0f} 이하 · 현재가가 20일선보다 "
+            f"{dip_entry.BELOW_MA20_PCT:.0f}% 이상 아래 · RSI 낮은 순). "
+            f"이렇게 산 포지션은 순수익률 +{dip_entry.TAKE_PROFIT_PCT:.1f}%에서 전량 익절합니다.")
+
     # --- 1) 후보 수집(그 계좌의 시장만) — 매도를 하지 않는 계좌(sell_only)는 후보가 필요 없다 ---
     candidates: dict[str, list[dict]] = {}
+    candidate_source = dip_fn if dip_mode else candidate_fn
     for market in (targets if allow_buys else []):
         try:
-            candidates[market] = candidate_fn(market, criteria) or []
+            candidates[market] = candidate_source(market, criteria) or []
         except Exception as exc:
             logger.warning("모의투자 후보 수집 실패(%s): %s: %s", market, type(exc).__name__, str(exc)[:200])
             candidates[market] = []
             notes.append(f"{market} 후보 수집 실패 — 이번 실행에서는 매수 판단을 건너뜁니다.")
+    # 하락장 저점매수인데 후보가 하나도 없다 → 매수 없이 현금 보유(관망)라고 분명하게 적어 둔다.
+    dip_empty = bool(dip_mode and not any(candidates.get(market) for market in targets))
+    if dip_empty:
+        notes.append(
+            "하락장 저점매수 — RSI·20일선 조건을 만족하는 과매도 종목이 없어 이번 실행은 "
+            "매수 없이 현금을 보유합니다.")
 
     # --- 1-0) 최근 일봉 요약 — 친구의 차트 전략(5일선·거래량·갭·캔들)을 AI가 숫자로 보게 한다 ---
     # 이 요약은 참고 재료일 뿐이다: 실패하거나 일봉이 부족하면 그냥 빠지고 기존 전략대로 돈다.
@@ -2501,6 +2628,8 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
         # 동적 손절선(v2.33) — 14일 ATR로 종목마다 다르다. ATR이 없으면 고정 폴백값.
         atr_pct = _num(view.get("atr_pct"))
         stop_pct = atr.stop_loss_pct(atr_pct, fallback=STOP_LOSS_PCT)
+        # 하락장 저점매수 포지션은 되돌림이 짧으므로 +5%에서 전량 익절한다(v2.34).
+        dip_position = bool(position.get("dip_entry"))
 
         # 트레일링 스탑 — 1차 분할 기준(+7%)에 닿았거나 1차 반익절을 마친 포지션부터 고점을 기록한다.
         # (고점은 낮아지지 않게 `update_peak_pnl`이 큰 값만 남긴다.)
@@ -2524,6 +2653,11 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
                 reason = (f"손절 기준({stop_pct:.0f}%) 도달 — 수수료·세금 반영 "
                           f"순손익 {pnl_pct:.1f}%{gross_note}")
             rule_sells.append({"ticker": symbol, "fraction": 1.0, "reason": reason})
+        elif dip_position and pnl_pct >= dip_entry.TAKE_PROFIT_PCT:
+            # 저점매수 포지션의 빠른 익절 — 하락장 되돌림은 오래가지 않는다. 절반만 챙기지 않고
+            # 순수익률 +5%에서 전량 정리한다(주가 등락이 아니라 수수료·세금을 빼는 순수익률 기준).
+            rule_sells.append({"ticker": symbol, "fraction": 1.0, "dip_tp": True,
+                               "reason": dip_entry.take_profit_reason(pnl_pct, gross_pct)})
         elif armed and peak >= TRAILING_START_PCT and pnl_pct <= peak - TRAILING_STOP_PCT:
             # 고점에서 -4%p 내려왔다 — 이익을 지키며 남은 물량을 전량 정리한다.
             rule_sells.append({"ticker": symbol, "fraction": 1.0, "trailing_stop": True,
@@ -2549,7 +2683,7 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
                               list(view_by_ticker.values()), candidates, fx,
                               recent_sells=recent_sells, candles=candles,
                               allow_buys=allow_buys, allow_sells=allow_sells,
-                              regime=regime)
+                              regime=regime, dip_mode=dip_mode)
         decision, ai_source = _ai_decide(prompt, ai_call)
         if decision:
             notes.append(str(decision.get("market_note") or "")[:300])
@@ -2644,13 +2778,21 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
                 skipped.append({"ticker": symbol, "reason": "매수 금액이 최소 주문 금액보다 작음"})
                 continue
             row = pool[symbol]
+            if dip_mode:
+                # 하락장 저점매수 — 사유에 RSI·20일선 위치와 표식을 붙인다(UI·FCM에 그대로 보인다).
+                reason = dip_entry.buy_reason(item.get("reason") or "AI 판단 매수", row,
+                                              rank=row.get("dip_rank"), total=row.get("dip_total"))
+            else:
+                # v2.27 — AI가 고른 종목이 후보 몇 위였는지까지 사유에 남긴다.
+                reason = buy_reason_with_rank(
+                    item.get("reason") or "AI 판단 매수",
+                    *candidate_rank(pool_rows, symbol),
+                    score=row.get("quant_score"))[:300]
             buy_plan.append({"ticker": symbol, "amount_krw": amount,
-                             # v2.27 — AI가 고른 종목이 후보 몇 위였는지까지 사유에 남긴다.
-                             "reason": buy_reason_with_rank(
-                                 item.get("reason") or "AI 판단 매수",
-                                 *candidate_rank(pool_rows, symbol),
-                                 score=row.get("quant_score"))[:300],
-                             "row": row, "source": ai_source})
+                             "reason": reason,
+                             "row": row, "source": ai_source,
+                             # v2.34 — 이 포지션은 +5% 빠른 익절 대상(저점매수 표식).
+                             "dip_entry": bool(dip_mode)})
     elif allow_buys and decision is None:
         combined = [row for market in targets for row in candidates.get(market) or []]
         held_now = {p["ticker"] for p in paper_store.list_positions(db_path, account_id)}
@@ -2659,7 +2801,8 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
             symbol = str(row.get("ticker") or "").strip().upper()
             if symbol in reentry_blocks:
                 skipped.append({"ticker": symbol, "reason": reentry_blocks[symbol]})
-        for item in _quant_plan(combined, cash, held_now, total_value, blocked=set(reentry_blocks)):
+        for item in _quant_plan(combined, cash, held_now, total_value,
+                                blocked=set(reentry_blocks), dip=dip_mode):
             pool = {row["ticker"]: row for market in targets for row in candidates.get(market) or []}
             row = pool.get(item["ticker"])
             if row:
@@ -2759,7 +2902,8 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
         result = _execute_buy(symbol, market_of(symbol), str(row.get("name") or ""), currency,
                               price, amount, fx_rate, item.get("reason") or "", run_id,
                               item.get("source") or ai_source, db_path, account_id,
-                              total_value_krw=total_now)
+                              total_value_krw=total_now,
+                              dip_entry=bool(item.get("dip_entry")))
         if result.trade:
             buys.append(result.trade)
         else:
@@ -2902,6 +3046,13 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
     hold = bool(decision is not None and not sells and not buys and not approvals)
     hold_reason = (ai_note or " ".join(next((note for note in notes if str(note).strip()), "").split())
                    ).strip()
+    # 하락장 저점매수인데 살 만한 과매도 후보가 없었다면 판단 자체가 없었어도 관망으로 기록한다
+    # (자동 실행이 "왜 안 샀는지"를 같은 경로로 알린다).
+    if dip_empty and not sells and not buys and not approvals:
+        hold = True
+        hold_reason = (f"하락장 저점매수 — RSI {dip_entry.RSI_MAX:.0f} 이하·20일선 대비 "
+                       f"{dip_entry.BELOW_MA20_PCT:.0f}% 이상 하락한 과매도 종목이 없어 "
+                       "현금을 보유합니다.")
 
     # --- 7) 스냅샷·실행 기록(그 계좌만) ---
     final_positions = paper_store.list_positions(db_path, account_id)
@@ -2946,6 +3097,9 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
         # 이 응답 하나로 설명한다(상태 화면의 `market_regime`과 같은 모양).
         "market_regime": regime,
         "buy_limits": buy_limit,
+        "dip_mode": dip_mode,
+        "dip_candidates": ({market: len(candidates.get(market) or []) for market in targets}
+                           if dip_mode else {}),
         "fx": fx,
         "fee_policy": fee_policy(),
         "rules": paper_rules(),
@@ -4426,6 +4580,13 @@ def _auto_tick(ai_call=None, now: datetime | None = None, hold_fn=None) -> dict 
             candidate_cache[key] = default_candidates(market, criteria) or []
         return candidate_cache[key]
 
+    def memo_dip_candidates(market: str, criteria: str) -> list[dict]:
+        """하락장 저점매수 후보도 한 주기 안에서 한 번만 거른다(스크리너 스냅샷 공유)."""
+        key = ("dip", str(market))
+        if key not in candidate_cache:
+            candidate_cache[key] = dip_candidates(market, criteria) or []
+        return candidate_cache[key]
+
     results: list[dict] = []
     for index, (uid, market) in enumerate(due):
         if index and not memory_guard.headroom(need_mb=32, wait=5.0):
@@ -4437,7 +4598,11 @@ def _auto_tick(ai_call=None, now: datetime | None = None, hold_fn=None) -> dict 
             break
         try:
             result = run(market=market, force=False, trigger="auto", ai_call=ai_call,
-                         candidate_fn=memo_candidates, user_id=uid)
+                         candidate_fn=memo_candidates, dip_fn=memo_dip_candidates,
+                         user_id=uid,
+                         # 자동 실행도 지수 추세를 실제로 본다 — 후보 함수를 주입했다고 레짐을
+                         # 중립으로 두면 하락장 방어·저점매수가 자동 매매에서 통째로 빠진다.
+                         regime_fn=market_regime.detect)
             results.append(result)
             # 🤖 관망 알림 — AI가 시장을 보고도 사고팔지 않았을 때만, 짧은 사유와 함께 1건 보낸다.
             if _is_hold_run(result):

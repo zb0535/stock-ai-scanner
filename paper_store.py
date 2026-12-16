@@ -175,6 +175,7 @@ CREATE TABLE IF NOT EXISTS {TABLE_POSITIONS} (
     opened_at  TEXT,
     partial_tp_at TEXT,
     peak_pnl_pct REAL,
+    dip_entry  INTEGER NOT NULL DEFAULT 0,
     UNIQUE(account_id, ticker)
 );
 
@@ -358,6 +359,7 @@ CREATE TABLE IF NOT EXISTS {TABLE_POSITIONS} (
     opened_at  TEXT,
     partial_tp_at TEXT,
     peak_pnl_pct DOUBLE PRECISION,
+    dip_entry  INTEGER NOT NULL DEFAULT 0,
     UNIQUE(account_id, ticker)
 );
 
@@ -575,6 +577,10 @@ def _ensure_pg_schema(conn, key: str) -> None:
         # 트레일링 스탑용 보유 중 최고 순수익률(없던 시절 행은 NULL = 아직 고점 기록 전).
         conn.execute(f"ALTER TABLE {TABLE_POSITIONS} ADD COLUMN IF NOT EXISTS peak_pnl_pct "
                      "DOUBLE PRECISION")
+        # v2.34 — 하락장 과매도 저점매수로 들어온 포지션 표시(빠른 익절 +5% 대상).
+        # 예전 행은 0(일반 매수)으로 남아 기존 +7% 분할 익절 규칙을 그대로 따른다.
+        conn.execute(f"ALTER TABLE {TABLE_POSITIONS} ADD COLUMN IF NOT EXISTS dip_entry "
+                     "INTEGER NOT NULL DEFAULT 0")
         conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN IF NOT EXISTS market_scope TEXT")
         # 계좌별 맞춤 AI 전략(친구끼리 전략 대결) — 기존 계좌는 빈 문자열.
         conn.execute(f"ALTER TABLE {TABLE_ACCOUNT} ADD COLUMN IF NOT EXISTS custom_prompt "
@@ -687,6 +693,10 @@ def _ensure_sqlite_schema(conn, key: str) -> None:
         # 2-2) 트레일링 스탑용 보유 중 최고 순수익률.
         if "peak_pnl_pct" not in _sqlite_columns(conn, TABLE_POSITIONS):
             conn.execute(f"ALTER TABLE {TABLE_POSITIONS} ADD COLUMN peak_pnl_pct REAL")
+        # 2-3) v2.34 — 하락장 저점매수 포지션 표시(빠른 익절 +5% 대상). 기존 행은 0.
+        if "dip_entry" not in _sqlite_columns(conn, TABLE_POSITIONS):
+            conn.execute(f"ALTER TABLE {TABLE_POSITIONS}"
+                         " ADD COLUMN dip_entry INTEGER NOT NULL DEFAULT 0")
         # 3) 계좌 테이블의 market_scope.
         account_columns = _sqlite_columns(conn, TABLE_ACCOUNT)
         if "market_scope" not in account_columns:
@@ -781,6 +791,7 @@ _SQLITE_REBUILDS = {
             opened_at  TEXT,
             partial_tp_at TEXT,
             peak_pnl_pct REAL,
+            dip_entry  INTEGER NOT NULL DEFAULT 0,
             UNIQUE(account_id, ticker)
         )""",
         "id, ticker, market, name, currency, shares, avg_price, fx_rate, cost_krw, reason, opened_at",
@@ -1156,6 +1167,8 @@ def _normalize_position(row: dict) -> dict:
     # 트레일링 스탑용 고점 — 아직 기록 전(고점 미달·구버전 행)이면 None.
     out["peak_pnl_pct"] = (None if out.get("peak_pnl_pct") is None
                            else float(out["peak_pnl_pct"]))
+    # 하락장 저점매수로 들어온 포지션인지(빠른 익절 +5% 대상) — 구버전 행은 False.
+    out["dip_entry"] = bool(out.get("dip_entry") or 0)
     return out
 
 
@@ -1174,8 +1187,13 @@ def get_position(ticker: str, db_path: str | None = None,
 
 def add_position(ticker: str, market: str, currency: str, shares: float, price: float,
                  fx_rate: float, cost_krw: float, name: str = "", reason: str = "",
-                 db_path: str | None = None, account_id: Any = ACCOUNT_US) -> dict:
-    """포지션을 더한다. 이미 있으면 평단가·원가를 가중평균으로 합친다(추가 매수)."""
+                 db_path: str | None = None, account_id: Any = ACCOUNT_US,
+                 dip_entry: bool = False) -> dict:
+    """포지션을 더한다. 이미 있으면 평단가·원가를 가중평균으로 합친다(추가 매수).
+
+    `dip_entry`는 하락장 과매도 저점매수로 들어온 포지션 표시다. 이미 저점매수 포지션을
+    갖고 있다면 추가 매수가 일반 매수여도 표시는 유지된다(빠른 익절 대상이 중간에 풀리지 않게).
+    """
     aid = normalize_account_id(account_id)
     sym = str(ticker or "").strip().upper()
     shares = float(shares)
@@ -1186,6 +1204,7 @@ def add_position(ticker: str, market: str, currency: str, shares: float, price: 
 
     existing = get_position(sym, db_path, aid)
     stamp = _now()
+    dip_flag = 1 if (dip_entry or (existing or {}).get("dip_entry")) else 0
     with _connection(db_path, write=True) as (conn, backend):
         if existing:
             total_shares = existing["shares"] + shares
@@ -1195,18 +1214,18 @@ def add_position(ticker: str, market: str, currency: str, shares: float, price: 
             # 추가 매수로 평단가·원가가 바뀌면 고점 순수익률은 비교 기준이 달라지므로 지운다.
             conn.execute(
                 _sql(f"UPDATE {TABLE_POSITIONS} SET shares = ?, avg_price = ?, fx_rate = ?,"
-                     " cost_krw = ?, reason = ?, peak_pnl_pct = NULL"
+                     " cost_krw = ?, reason = ?, dip_entry = ?, peak_pnl_pct = NULL"
                      " WHERE account_id = ? AND ticker = ?", backend),
                 (total_shares, avg_price, fx, total_cost,
-                 (reason or existing.get("reason") or "")[:400], aid, sym),
+                 (reason or existing.get("reason") or "")[:400], dip_flag, aid, sym),
             )
         else:
             conn.execute(
                 _sql(f"INSERT INTO {TABLE_POSITIONS} (account_id, ticker, market, name, currency,"
-                     " shares, avg_price, fx_rate, cost_krw, reason, opened_at)"
-                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", backend),
+                     " shares, avg_price, fx_rate, cost_krw, reason, dip_entry, opened_at)"
+                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", backend),
                 (aid, sym, market, name or "", currency, shares, price, float(fx_rate), cost_krw,
-                 (reason or "")[:400], stamp),
+                 (reason or "")[:400], dip_flag, stamp),
             )
         cur = conn.execute(_sql(f"SELECT * FROM {TABLE_POSITIONS} WHERE account_id = ?"
                                 " AND ticker = ?", backend), (aid, sym))
@@ -1377,7 +1396,8 @@ def _apply_cash_delta(conn, backend: str, delta: float, stamp: str,
 
 def _upsert_position(conn, backend: str, aid: int, sym: str, market: str, name: str,
                      currency: str, shares: float, price: float, fx_rate: float,
-                     cost_krw: float, reason: str, stamp: str) -> None:
+                     cost_krw: float, reason: str, stamp: str,
+                     dip_entry: bool = False) -> None:
     cur = conn.execute(_sql(f"SELECT * FROM {TABLE_POSITIONS} WHERE account_id = ?"
                             " AND ticker = ?", backend), (aid, sym))
     existing = _row(cur)
@@ -1386,32 +1406,34 @@ def _upsert_position(conn, backend: str, aid: int, sym: str, market: str, name: 
         total_cost = float(existing["cost_krw"]) + cost_krw
         avg_price = (float(existing["avg_price"]) * float(existing["shares"]) + price * shares) / total_shares
         fx = (float(existing["fx_rate"]) * float(existing["cost_krw"]) + float(fx_rate) * cost_krw) / total_cost
+        # 이미 저점매수 포지션이면 추가 매수가 일반 매수여도 표시를 유지한다.
+        dip_flag = 1 if (dip_entry or existing.get("dip_entry")) else 0
         # 추가 매수로 평단가·원가가 바뀌면 고점 순수익률은 비교 기준이 달라지므로 지운다.
         conn.execute(
             _sql(f"UPDATE {TABLE_POSITIONS} SET shares = ?, avg_price = ?, fx_rate = ?,"
-                 " cost_krw = ?, reason = ?, peak_pnl_pct = NULL"
+                 " cost_krw = ?, reason = ?, dip_entry = ?, peak_pnl_pct = NULL"
                  " WHERE account_id = ? AND ticker = ?", backend),
             (total_shares, avg_price, fx, total_cost,
-             (reason or existing.get("reason") or "")[:400], aid, sym),
+             (reason or existing.get("reason") or "")[:400], dip_flag, aid, sym),
         )
         return
     conn.execute(
         _sql(f"INSERT INTO {TABLE_POSITIONS} (account_id, ticker, market, name, currency, shares,"
-             " avg_price, fx_rate, cost_krw, reason, opened_at)"
-             " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", backend),
+             " avg_price, fx_rate, cost_krw, reason, dip_entry, opened_at)"
+             " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", backend),
         (aid, sym, market, name or "", currency, shares, price, float(fx_rate), cost_krw,
-         (reason or "")[:400], stamp),
+         (reason or "")[:400], 1 if dip_entry else 0, stamp),
     )
 
 
 def apply_buy(ticker: str, market: str, name: str, currency: str, shares: float, price: float,
               fx_rate: float, cost_krw: float, reason: str, cash_delta: float,
               trade: dict, db_path: str | None = None,
-              account_id: Any = ACCOUNT_US) -> dict:
+              account_id: Any = ACCOUNT_US, dip_entry: bool = False) -> dict:
     """매수 체결을 **한 트랜잭션으로** 반영한다(포지션 + 계좌 현금 + 체결 기록).
 
     `cash_delta`는 보통 `-cost_krw`다. 잔고보다 많이 차감하려 하면 `cash_below_zero`로
-    실패하고 포지션도 남기지 않는다.
+    실패하고 포지션도 남기지 않는다. `dip_entry`는 하락장 저점매수 포지션 표시다.
     """
     aid = normalize_account_id(account_id)
     sym = str(ticker or "").strip().upper()
@@ -1426,7 +1448,7 @@ def apply_buy(ticker: str, market: str, name: str, currency: str, shares: float,
     stamp = _now()
     with _connection(db_path, write=True) as (conn, backend):
         _upsert_position(conn, backend, aid, sym, market, name, currency, shares, price,
-                         fx_rate, cost_krw, reason, stamp)
+                         fx_rate, cost_krw, reason, stamp, dip_entry=dip_entry)
         cash = _apply_cash_delta(conn, backend, cash_delta, stamp, aid)
         if cash is None:  # 잔고 부족 → 트랜잭션 전체 취소(포지션도 남지 않는다)
             raise ValueError("cash_below_zero")

@@ -410,6 +410,8 @@ class PaperBroker(BrokerAdapter):
             _clean(order.extra.get("source")) or "broker",
             self._path(order), self._account(order),
             total_value_krw=_num(order.extra.get("total_value_krw")),
+            # v2.34 — 하락장 과매도 저점매수로 들어온 주문인지(포지션에 표시해 +5% 빠른 익절 대상).
+            dip_entry=bool(order.extra.get("dip_entry")),
         )
         if not trade:
             return OrderResult(ok=False, status=STATUS_REJECTED, adapter=self.name, live=False,

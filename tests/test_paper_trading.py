@@ -1620,9 +1620,11 @@ class ApiTests(PaperCase):
         self.assertEqual(len(kr["positions"]), 1)       # 한국 계좌 보유는 남아 있다
 
     def test_run_endpoint_uses_quant_fallback_in_one_account(self):
+        rows = {"US": [us("NVDA", 500, 90)], "KR": [kr("005930.KS", 70_000, 85)]}
+        # 지수 레짐은 실제 데이터를 보므로, 어느 레짐이든 주입한 후보를 쓰도록 둘 다 막어 둔다.
         with patch.object(self.api, "_paper_ai_call", side_effect=RuntimeError("gemini down")), \
-             patch.object(paper_trading, "default_candidates", self.candidates(
-                 {"US": [us("NVDA", 500, 90)], "KR": [kr("005930.KS", 70_000, 85)]})), \
+             patch.object(paper_trading, "default_candidates", self.candidates(rows)), \
+             patch.object(paper_trading, "dip_candidates", self.candidates(rows)), \
              patch.object(paper_trading, "default_prices",
                           self.prices({"NVDA": 500, "005930.KS": 70_000})), \
              patch.object(paper_trading, "get_usd_krw", self.fx()):
