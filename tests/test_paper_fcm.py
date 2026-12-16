@@ -305,6 +305,19 @@ class FcmStoreCase(unittest.TestCase):
         self.assertTrue(fcm._is_dead_token(Exception("Requested entity was not found.")))
         self.assertFalse(fcm._is_dead_token(Exception("Quota exceeded")))
 
+    def test_message_ttl_is_24_hours(self):
+        """오프라인 기기가 일과 후에 받을 수 있게 FCM 메시지 수명은 24시간(1440분)이다."""
+        from datetime import timedelta
+
+        self.assertEqual(fcm.MESSAGE_TTL_MINUTES, 1440)
+        response = _FakeResponse([None, None])
+        with patch("firebase_admin.messaging.send_each_for_multicast",
+                   return_value=response) as sender, \
+                patch.object(fcm, "_get_app", return_value=object()):
+            fcm._send_multicast(["a", "b"], "t", "b", {})
+        message = sender.call_args[0][0]
+        self.assertEqual(message.android.ttl, timedelta(minutes=1440))
+
 
 @unittest.skipIf(TestClient is None, "fastapi.testclient 없음")
 class FcmEndpointCase(unittest.TestCase):

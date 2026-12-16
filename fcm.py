@@ -38,8 +38,8 @@ ENV_JSON = "FIREBASE_SERVICE_ACCOUNT_JSON"
 ENV_PATH = "FIREBASE_CREDENTIALS_PATH"
 # 발송 대기 상한(초). 넘으면 '느린 발송'으로 보고 매매 실행은 계속 진행한다.
 SEND_TIMEOUT_SEC = 12.0
-# FCM 메시지 수명 — 30분이 지난 체결 알림은 늦게 와도 의미가 없다.
-MESSAGE_TTL_MINUTES = 30
+# FCM 메시지 수명 — 군 일과 중 오프라인 기기도 퇴근·일과 후 받을 수 있도록 24시간 유지.
+MESSAGE_TTL_MINUTES = 1440
 # 관망 알림 사유 한 줄 상한(글자) — 긴 시장 해설을 알림 본문에 그대로 넣지 않는다.
 HOLD_REASON_MAX = 80
 # 가격 안내 알림 본문 상한(글자) — 여러 주문을 이어 붙여도 한 줄로 읽히게 자른다.
