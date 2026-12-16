@@ -12,6 +12,7 @@ import {
 } from "recharts";
 import "./App.css";
 import PaperTradingView from "./PaperTrading";
+import SingleStockView from "./SingleStock";
 import AuctionView from "./Auction";
 import AdminView from "./Admin";
 import AskStockView from "./AskStock";
@@ -575,6 +576,15 @@ export default function App() {
           <button
             type="button"
             role="tab"
+            aria-selected={view === "single"}
+            className={`app-tab app-tab-single ${view === "single" ? "active" : ""}`}
+            onClick={() => setView("single")}
+          >
+            🎯 단일 종목
+          </button>
+          <button
+            type="button"
+            role="tab"
             aria-selected={view === "auction"}
             className={`app-tab app-tab-auction ${view === "auction" ? "active" : ""}`}
             onClick={() => setView("auction")}
@@ -598,6 +608,12 @@ export default function App() {
           <AskStockView />
         ) : view === "admin" && session.isAdmin ? (
           <AdminView key={`admin-${session.userId}`} session={session} onUnauthorized={handleLogout} />
+        ) : view === "single" ? (
+          <SingleStockView
+            key={`single-${session.userId}`}
+            session={session}
+            onUnauthorized={handleLogout}
+          />
         ) : view === "auction" ? (
           <AuctionView
             key={`auction-${session.userId}`}

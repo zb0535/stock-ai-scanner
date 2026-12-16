@@ -489,6 +489,73 @@ yfinance 실시간 주가·재무 데이터와 Gemini AI를 결합한 종목 스
   서버 정량 점수(`quant_score`·`signals`)만으로 만든 요약을 돌려준다. 이때 응답의
   `analysis_source`가 `fallback`, `analysis_note`에 사유가 담긴다(정상은 `gemini`·빈 문자열).
 
+## 🎯 단일 종목 전용 (v2.35)
+
+모의투자는 AI가 여러 종목을 가상 계좌로 사고팔고, 성적표는 추천이 맞았는지만 본다. 실제로 한 종목
+(SK하이닉스 `000660.KS`, 그 ADR `SKHY`, 삼성전자 등)을 들고 있는 사람이 알고 싶은 것은 "이 종목을
+**어떤 규칙으로** 사고팔아야 하고 **오늘 얼마치** 사거나 팔아야 하나"다. `single_stock.py`와
+**🎯 단일 종목** 탭이 그 한 종목만 떼어 낸다. **AI(LLM)는 쓰지 않는다** — 가격·이동평균·RSI·ATR·
+ADR 프리미엄 공식만 쓰므로 토큰 비용 0원이고 판단이 날마다 말을 바꾸지 않는다.
+
+### 규칙 4종(+ADR 프리미엄 스윙)
+
+| 키 | 화면 이름 | 동작 |
+| --- | --- | --- |
+| `auto_regime` | 장세 자동 | 상승장=정배열 모멘텀(+7% 절반 익절) / 중립=신규 매수 쉼 / 하락장=과매도 저점(RSI≤35 & 20일선 -5% 이하, +5% 익절) |
+| `trend_trailing` | 추세 트레일링 | 정배열 진입, **익절 상한 없이** +5% 이후 고점 대비 -4%면 전량, ATR 손절 |
+| `dip_swing` | 저점 스윙 | 장세 무관 과매도 진입, +5% 빠른 익절, ATR 손절 |
+| `buy_hold` | 단순 보유 | 사고팔지 않음 — 스윙이 안 맞는 종목의 기준선 |
+| `adr_premium` | ADR 프리미엄 스윙 | 본주가 있을 때만: `프리미엄% = ADR ÷ (본주 × 비율 ÷ 환율) − 1`, 저프리미엄(기본 +25% 이하) 매수 / 고프리미엄(기본 +45% 이상) 매도 |
+
+ATR 손절선은 모의투자와 같은 `clamp(-2 × ATR%, -8%, -3%)`이고, 수수료·세금도 같은 표를 쓴다
+(한국 매수 0.015%·매도 0.195%, 미국 0.15%). `SKHY`는 원주 1주를 DR 10주로 쪼갠 ADR이라 비율이
+`0.1`이다 — 2026-12-14 기준 본주 1,199,000원 · 환율 1,320.38원이면 적정가 `$90.81`, `$127.97`은
+프리미엄 `+40.9%`다.
+
+### 백테스트
+
+`POST /api/single-stock/backtest` `{ticker, period:"1y"|"5y", base_ticker?, adr_ratio?, ...}` →
+규칙별 `total_return_pct`·`mdd_pct`·`win_rate_pct`·`trades`와 `best`(수익률 − |MDD| × 0.5가 가장 큰
+규칙). 장세는 그 시장 지수(`^GSPC`·`^KS11`)의 20일선·5일 수익률로 매일 다시 판정하고, ADR은 본주
+일봉과 `KRW=X` 환율을 날짜에 맞춰(직전 값) 붙여 프리미엄 시계열을 만든다.
+**메모리**: 종목 1~2개의 일봉만 받아 계산하고 곧바로 `del` + `gc.collect()`로 놓아 주며,
+`(티커, 기간, 본주, 비율, 기준)`당 1시간 LRU(최대 20건)로 1년↔5년을 오가도 다시 받지 않는다.
+
+### 오늘의 판단
+
+`POST /api/single-stock/evaluate` `{id}`(또는 파라미터 직접) → `action`(`BUY`/`SELL`/`HOLD`),
+`recommended_qty`·`recommended_amount_krw`, `reason`, `metrics`(5·20·60일선·RSI14·ATR%·손절선·
+60일 고점 대비), `regime`, `adr`(프리미엄·적정가·존), `position`(평가액·평가손익·비중·남은 현금).
+매수 수량은 **남은 현금 ÷ (현재가 × (1+수수료))**로 정하고(한국은 정수 주, 최소 주문 1만 원),
+매도는 보유 전량이다. 트레일링 기준 고점(`peak_price`)은 점검할 때마다 갱신한다.
+
+### 자동 점검 · 푸시 · 실행 어댑터
+
+- `single_stock.start_auto()`가 5분마다 시장별로 하루 한 번(**한국 15:40 · 미국 06:20 KST**,
+  휴장일 제외, 2시간 늦으면 건너뜀) 등록 종목(`enabled=1`)을 평가하고 `BUY`/`SELL`이면
+  `fcm.py`로 그 주인의 기기에 푸시한다(`screen: "single"`). 같은 날 같은 신호는 다시 알리지 않는다.
+  `SINGLE_AUTO=0`으로 끈다.
+- `execute_signal(config, signal)` — `signal_only`(기본, 신호만) / `kis_real`(기존 `broker.py` 한투
+  어댑터 훅 — 키·연동 코드가 없으면 **주문을 보내지 않고 사유만 기록**) / `webhook`(JSON POST,
+  사설망 주소는 SSRF 방어로 거절). 실주문은 `broker.OrderGuard`(킬 스위치·1회/1일 한도·중복 차단·
+  드라이런)를 그대로 지난다.
+
+### 저장 · API
+
+`single_stock_configs` 테이블(유니크 `(user_id, ticker)`, `DATABASE_URL`이 있으면 PostgreSQL ·
+없으면 같은 SQLite 파일)과 아래 API. 인증은 모의투자와 같은 `X-Paper-User-Token`(닉네임 + PIN)이고
+토큰이 없으면 401이다.
+
+- `GET /api/single-stock/list` — 등록 종목 + 실시간 현재가·평가액·수익률·비중·남은 현금·최근 판단
+- `GET /api/single-stock/rules` — 규칙 숫자·라벨(앱 셀렉트용)
+- `POST /api/single-stock/save` — 등록·수정(지정한 필드만 바뀜)
+- `DELETE /api/single-stock/{id}` — 삭제
+- `POST /api/single-stock/backtest` · `POST /api/single-stock/evaluate` · `POST /api/single-stock/check`
+
+웹은 상단 **🎯 단일 종목** 탭(`frontend/src/SingleStock.jsx`), 안드로이드는 드로어 **🎯 단일 종목**
+(`SingleStockScreen.kt`)에서 같은 기능을 쓴다. 테스트는 `tests/test_single_stock.py`(지표·백테스트
+4종+ADR·캐시·판단 수량 계산·실행 어댑터 3종·CRUD·API).
+
 ## 🔨 경매 게임 (v2.21)
 - **모의투자와 완전히 분리된 별도 계좌**다. 경매 계좌(`auction_accounts`)는 유저마다 **원화 시드 100만 원 +
   달러 \$0**으로 시작하고, 현금·보유주식·거래내역·랭킹이 `paper_account`(미국·한국 계좌)와 절대 섞이지

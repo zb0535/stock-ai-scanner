@@ -77,6 +77,14 @@ PROTECTED = [
     # v2.28 — 🧠 AI 매매 복기(승률·신호별 성과)는 계좌 데이터라 토큰 없이는 401이다.
     ("GET", "/api/paper/review", None),
     ("GET", "/api/paper/review?market=KR", None),
+    # v2.35 — 🎯 단일 종목 전용 탭(등록·판단·백테스트)도 계정 데이터라 토큰 없이는 401이다.
+    ("GET", "/api/single-stock/list", None),
+    ("GET", "/api/single-stock/rules", None),
+    ("POST", "/api/single-stock/save", {"ticker": "SKHY"}),
+    ("DELETE", "/api/single-stock/1", None),
+    ("POST", "/api/single-stock/backtest", {"ticker": "SKHY", "period": "1y"}),
+    ("POST", "/api/single-stock/evaluate", {"ticker": "SKHY"}),
+    ("POST", "/api/single-stock/check", None),
 ]
 
 

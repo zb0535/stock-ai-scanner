@@ -39,6 +39,7 @@ import broker
 import broker_credentials
 import market_regime
 import paper_trading
+import single_stock
 from finnhub_client import status as finnhub_status
 
 logger = logging.getLogger("api")
@@ -119,6 +120,13 @@ async def lifespan(_app: FastAPI):
     except Exception as exc:  # 저장소 장애가 기동을 막지 않게
         logger.warning("모의투자 계좌 초기화 실패: %s: %s", type(exc).__name__, str(exc)[:200])
     paper_trading.start_auto(ai_call=_paper_ai_call)
+    # 🎯 단일 종목 전용 탭 — 테이블을 확인하고, 한국 15:40 · 미국 06:20 KST에 하루 한 번
+    # 등록 종목을 평가해 매수/매도 신호를 푸시한다(SINGLE_AUTO=0으로 끔).
+    try:
+        single_stock.init_store()
+    except Exception as exc:
+        logger.warning("단일 종목 저장소 초기화 실패: %s: %s", type(exc).__name__, str(exc)[:200])
+    single_stock.start_auto()
     # 🔨 경매 게임 — 스키마·기본 시간(09:00~18:00)을 확인하고, 백그라운드 루프를 건다.
     # 루프의 첫 tick이 놓친 오픈/마감을 DB 상태로 복구하고, 이후 30초마다 확인한다.
     try:
@@ -136,6 +144,7 @@ async def lifespan(_app: FastAPI):
         yield
     finally:
         paper_trading.stop_auto()
+        single_stock.stop_auto()
         auction.stop_scheduler()
         sp500_scanner.stop_prewarm()
         kospi200_scanner.stop_prewarm()
@@ -602,6 +611,7 @@ def health():
                          "ttl_sec": realtime_quotes.REALTIME_TTL},
             "extended_quotes": extended_quotes.status(),
             "paper_auto": paper_trading.auto_status(),
+            "single_stock_auto": single_stock.auto_status(),
             # 💰 보유 종목 배당금 자동 입금 — 공개 응답이므로 티커 없이 숫자만(마지막 점검·입금 합계).
             "paper_dividends": paper_dividends.public_status(),
             "auction_scheduler": auction.scheduler_status(),
@@ -2703,6 +2713,267 @@ def paper_fcm_test(request: Request):
         logger.exception("테스트 푸시 실패: %s", exc)
         raise HTTPException(status_code=503, detail="push_failed")
     return {"ok": result.get("sent", 0) > 0 or not result.get("configured", False), **result}
+
+
+# --- 🎯 단일 종목 전용 탭 --------------------------------------------------------
+#
+# 한 종목만 떼어 ① 1년·5년 백테스트로 규칙을 고르고 ② 고른 규칙으로 오늘의 매수/매도
+# 판단(수량·금액 포함)을 받고 ③ 장 마감에 자동 점검·푸시·API 실행까지 하는 화면의 서버 쪽이다.
+#   GET    /api/single-stock/list      내 등록 종목 + 실시간 평가액·수익률·비중·최근 판단
+#   GET    /api/single-stock/rules     규칙 숫자·라벨(앱이 셀렉트를 그릴 때 쓴다)
+#   POST   /api/single-stock/save      등록·수정(같은 티커는 그 행을 고친다)
+#   DELETE /api/single-stock/{id}      삭제
+#   POST   /api/single-stock/backtest  1년/5년 규칙 비교(순수 정량, AI 없음)
+#   POST   /api/single-stock/evaluate  지금 판단 확인(필요하면 실행 모드로 넘김)
+#   POST   /api/single-stock/check     등록 종목 전체 즉시 점검(force)
+# 인증은 모의투자와 같은 `X-Paper-User-Token`(닉네임 + PIN)이다 — 토큰이 없으면 401.
+
+
+class SingleStockSaveRequest(BaseModel):
+    """단일 종목 등록·수정 요청 — 지정한 필드만 바뀐다(나머지는 현재 값 유지)."""
+
+    id: int | None = None
+    ticker: str
+    market: str | None = None
+    total_budget_krw: float | None = None
+    holding_qty: float | None = None
+    avg_price: float | None = None
+    strategy: str | None = None
+    base_ticker: str | None = None
+    adr_ratio: float | None = None
+    adr_buy_premium: float | None = None
+    adr_sell_premium: float | None = None
+    execution_mode: str | None = None
+    webhook_url: str | None = None
+    enabled: bool | None = None
+
+
+class SingleStockBacktestRequest(BaseModel):
+    """백테스트 요청 — `period`는 `1y`(기본) 또는 `5y`."""
+
+    ticker: str
+    period: str = "1y"
+    market: str | None = None
+    base_ticker: str | None = None
+    adr_ratio: float | None = None
+    adr_buy_premium: float | None = None
+    adr_sell_premium: float | None = None
+
+
+class SingleStockEvaluateRequest(BaseModel):
+    """즉시 판단 요청 — `id`로 등록 종목을 쓰거나, 필드를 직접 줘서 등록 없이 계산한다.
+
+    `execute=True`면 실행 모드(signal_only·kis_real·webhook)로 넘기고,
+    `notify=True`면 매수/매도 신호일 때 푸시를 보낸다(둘 다 기본 False — 화면 확인용).
+    """
+
+    id: int | None = None
+    ticker: str | None = None
+    market: str | None = None
+    total_budget_krw: float | None = None
+    holding_qty: float | None = None
+    avg_price: float | None = None
+    strategy: str | None = None
+    base_ticker: str | None = None
+    adr_ratio: float | None = None
+    adr_buy_premium: float | None = None
+    adr_sell_premium: float | None = None
+    execution_mode: str | None = None
+    webhook_url: str | None = None
+    execute: bool = False
+    notify: bool = False
+
+
+_SINGLE_ERROR_MESSAGES = {
+    "ticker_required": "종목 티커를 입력해 주세요.",
+    "ticker_invalid": "티커가 너무 길어요(20자 이하).",
+    "config_not_found": "등록된 종목을 찾지 못했어요. 새로고침해 주세요.",
+    "period_invalid": "기간은 1년(1y) 또는 5년(5y)만 고를 수 있어요.",
+    "total_budget_invalid": "총 배정 자산은 1만 원 ~ 10억 원 사이로 입력해 주세요.",
+    "holding_qty_invalid": "보유 수량이 올바르지 않아요.",
+    "avg_price_invalid": "평단가가 올바르지 않아요.",
+    "strategy_invalid": "규칙을 다시 골라 주세요.",
+    "base_ticker_required": "ADR 프리미엄 스윙은 본주 티커(예: 000660.KS)가 필요해요.",
+    "adr_ratio_invalid": "ADR 비율은 0보다 크고 1 이하여야 해요(SKHY=0.1).",
+    "adr_premium_invalid": "프리미엄 기준은 -50% ~ 300% 사이이고, 매도 기준이 매수 기준보다 높아야 해요.",
+    "execution_mode_invalid": "실행 모드를 다시 골라 주세요.",
+    "webhook_url_invalid": "웹훅 주소는 http(s)://로 시작해야 해요.",
+    "history_unavailable": "그 종목의 일봉을 받지 못했어요. 티커를 확인하거나 잠시 뒤 다시 시도해 주세요.",
+    "price_unavailable": "현재가를 확인하지 못했어요. 잠시 뒤 다시 시도해 주세요.",
+}
+
+
+def _single_error(exc: ValueError) -> HTTPException:
+    """`single_stock`의 ValueError → 한국어 안내가 담긴 HTTP 오류."""
+    code = str(exc)
+    message = _SINGLE_ERROR_MESSAGES.get(code)
+    if not message:
+        logger.warning("단일 종목 요청 거부(알 수 없는 사유): %s", code[:80])
+        message = "요청을 처리하지 못했어요. 입력값을 확인해 주세요."
+    status = 404 if code == "config_not_found" else (
+        503 if code in ("history_unavailable", "price_unavailable") else 400)
+    return HTTPException(status_code=status, detail={"code": code, "message": message})
+
+
+@app.get("/api/single-stock/rules")
+def single_stock_rules(request: Request):
+    """🎯 단일 종목 규칙 숫자·라벨 — 앱이 전략 셀렉트와 안내 문구를 그릴 때 쓴다."""
+    _paper_user(request)
+    return {"ok": True, **single_stock.rules_payload(), "auto": single_stock.auto_status(),
+            "as_of": single_stock.now_iso()}
+
+
+@app.get("/api/single-stock/list")
+def single_stock_list(request: Request):
+    """내 단일 종목 목록 — 종목마다 실시간 현재가·평가액·수익률·남은 현금 비중·최근 판단.
+
+    지표를 다시 계산하지 않고 최근 판단(저장된 신호)을 그대로 보여 주므로 종목이 늘어도 빠르다.
+    """
+    user = _paper_user(request)
+    try:
+        return _json_safe(single_stock.list_payload(user["id"]))
+    except Exception as exc:
+        logger.exception("단일 종목 목록 실패: %s", exc)
+        raise HTTPException(status_code=_single_status(exc), detail={
+            "code": "single_stock_unavailable",
+            "message": "목록을 불러오지 못했어요. 잠시 뒤 다시 시도해 주세요.",
+        }) from exc
+
+
+@app.post("/api/single-stock/save")
+def single_stock_save(req: SingleStockSaveRequest, request: Request):
+    """종목 등록·수정 — 티커·총 배정 자산·보유 수량·평단가·규칙·ADR 설정·실행 모드."""
+    user = _paper_user(request)
+    payload = req.model_dump(exclude_unset=True)
+    try:
+        item = single_stock.save_config(user["id"], payload)
+    except ValueError as exc:
+        raise _single_error(exc) from exc
+    except Exception as exc:
+        logger.exception("단일 종목 저장 실패: %s", exc)
+        raise HTTPException(status_code=_single_status(exc), detail={
+            "code": "single_stock_storage_unavailable",
+            "message": "저장하지 못했어요. 잠시 뒤 다시 시도해 주세요.",
+        }) from exc
+    return {"ok": True, "item": _json_safe(item), "rules": single_stock.rules_payload()}
+
+
+@app.delete("/api/single-stock/{config_id}")
+def single_stock_delete(config_id: int, request: Request):
+    """등록 종목 삭제 — 내 것만 지울 수 있다(남의 id면 404)."""
+    user = _paper_user(request)
+    try:
+        removed = single_stock.delete_config(config_id, user["id"])
+    except Exception as exc:
+        logger.exception("단일 종목 삭제 실패: %s", exc)
+        raise HTTPException(status_code=_single_status(exc), detail={
+            "code": "single_stock_storage_unavailable",
+            "message": "삭제하지 못했어요. 잠시 뒤 다시 시도해 주세요.",
+        }) from exc
+    if not removed:
+        raise _single_error(ValueError("config_not_found"))
+    return {"ok": True, "removed": True, "id": config_id}
+
+
+@app.post("/api/single-stock/backtest")
+def single_stock_backtest(req: SingleStockBacktestRequest, request: Request):
+    """1년·5년 규칙 비교 — 장세 자동·추세 트레일링·저점 스윙·단순 보유(+ADR 프리미엄 스윙).
+
+    AI(LLM) 없이 가격·이동평균·RSI·ATR 공식만 쓴다. 같은 (티커·기간·본주)는 1시간 캐시라
+    1년↔5년을 오가도 다시 계산하지 않는다.
+    """
+    _paper_user(request)
+    _enforce_rate(request, "single_backtest",
+                  _rate_limit_per_min("SINGLE_BACKTEST_RATE_PER_MIN", 20))
+    try:
+        result = single_stock.backtest(
+            ticker=req.ticker, period=req.period, base_ticker=req.base_ticker or "",
+            adr_ratio=req.adr_ratio if req.adr_ratio is not None else single_stock.DEFAULT_ADR_RATIO,
+            adr_buy_premium=(req.adr_buy_premium if req.adr_buy_premium is not None
+                             else single_stock.DEFAULT_ADR_BUY_PREMIUM),
+            adr_sell_premium=(req.adr_sell_premium if req.adr_sell_premium is not None
+                              else single_stock.DEFAULT_ADR_SELL_PREMIUM),
+            market=req.market)
+    except ValueError as exc:
+        raise _single_error(exc) from exc
+    except Exception as exc:
+        logger.exception("단일 종목 백테스트 실패(%s): %s", req.ticker, exc)
+        raise HTTPException(status_code=503, detail={
+            "code": "backtest_failed",
+            "message": "백테스트를 끝내지 못했어요. 잠시 뒤 다시 시도해 주세요.",
+        }) from exc
+    return _json_safe(result)
+
+
+@app.post("/api/single-stock/evaluate")
+def single_stock_evaluate(req: SingleStockEvaluateRequest, request: Request):
+    """지금 판단 확인 — `action`(BUY/SELL/HOLD)·추천 수량·금액·이유·지표.
+
+    `id`를 주면 등록 종목의 설정으로 계산하고, 없으면 요청 필드로 그 자리에서 계산한다.
+    `execute=true`면 실행 모드대로 넘기고(실주문은 브로커 가드를 지난다), `notify=true`면 푸시한다.
+    """
+    user = _paper_user(request)
+    _enforce_rate(request, "single_evaluate",
+                  _rate_limit_per_min("SINGLE_EVALUATE_RATE_PER_MIN", 40))
+    config = None
+    if req.id:
+        try:
+            config = single_stock.get_config(int(req.id), user["id"])
+        except Exception as exc:
+            logger.exception("단일 종목 조회 실패: %s", exc)
+            config = None
+        if not config:
+            raise _single_error(ValueError("config_not_found"))
+    else:
+        payload = req.model_dump()
+        payload.pop("id", None)
+        payload.pop("execute", None)
+        payload.pop("notify", None)
+        try:
+            config = single_stock.build_config({k: v for k, v in payload.items() if v is not None})
+        except ValueError as exc:
+            raise _single_error(exc) from exc
+        config["user_id"] = user["id"]
+        config["id"] = None
+    try:
+        signal = single_stock.evaluate(config, persist=bool(config.get("id")))
+        if req.execute or req.notify:
+            if req.execute:
+                signal["execution"] = single_stock.execute_signal(config, signal)
+            if req.notify and signal.get("action") in ("BUY", "SELL"):
+                signal["push"] = single_stock.notify_signal(config, signal)
+    except ValueError as exc:
+        raise _single_error(exc) from exc
+    except Exception as exc:
+        logger.exception("단일 종목 판단 실패(%s): %s", config.get("ticker"), exc)
+        raise HTTPException(status_code=503, detail={
+            "code": "evaluate_failed",
+            "message": "판단을 계산하지 못했어요. 잠시 뒤 다시 시도해 주세요.",
+        }) from exc
+    return _json_safe(signal)
+
+
+@app.post("/api/single-stock/check")
+def single_stock_check(request: Request, market: str | None = None, force: bool = True):
+    """등록 종목 전체 즉시 점검 — 장 마감 자동 점검과 같은 경로(평가 → 실행 → 푸시)."""
+    user = _paper_user(request)
+    _enforce_rate(request, "single_check",
+                  _rate_limit_per_min("SINGLE_CHECK_RATE_PER_MIN", 12))
+    try:
+        result = single_stock.run_check(user_id=user["id"], market=market, force=force)
+    except Exception as exc:
+        logger.exception("단일 종목 일괄 점검 실패: %s", exc)
+        raise HTTPException(status_code=503, detail={
+            "code": "check_failed",
+            "message": "점검을 끝내지 못했어요. 잠시 뒤 다시 시도해 주세요.",
+        }) from exc
+    return _json_safe(result)
+
+
+def _single_status(exc: Exception) -> int:
+    """저장소·네트워크 예외 → HTTP 상태(저장소 문제는 503, 그 밖은 500)."""
+    name = type(exc).__name__
+    return 503 if name in ("OperationalError", "InterfaceError", "RuntimeError") else 500
 
 
 # --- 🔨 경매 게임 -------------------------------------------------------------

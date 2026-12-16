@@ -665,6 +665,21 @@ def history_cache_status() -> dict:
     return {"entries": len(alive), "stale_entries": len(entries) - len(alive)}
 
 
+def drop_history(ticker: str, period: str = "6mo") -> bool:
+    """캐시에서 그 티커·구간 일봉 하나만 놓아 준다 — 5년 일봉을 계산 뒤 바로 반납할 때 쓴다.
+
+    `clear_history_cache`는 프리 스캔이 넣어 둔 6개월 일봉까지 지워 다음 탭이 다시 받게
+    되므로, 단일 종목 백테스트처럼 **한 구간만** 쓴 뒤 버리는 호출부는 이 함수로 그 항목만 지운다.
+    반환: 실제로 지웠으면 True.
+    """
+    sym = (ticker or "").strip().upper()
+    if not sym:
+        return False
+    key = f"{sym}:{period}"
+    with _CACHE_LOCK:
+        return _HISTORY_CACHE.pop(key, None) is not None
+
+
 def clear_history_cache() -> None:
     with _CACHE_LOCK:
         _HISTORY_CACHE.clear()

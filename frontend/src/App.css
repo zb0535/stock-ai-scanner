@@ -6521,3 +6521,264 @@ textarea:focus {
     max-width: 100%;
   }
 }
+
+/* ============================================================================
+   🎯 단일 종목 전용 탭 (v2.35)
+   한 종목 카드에 현재가·평가손익·비중·오늘 판단을 모으고, 등록 폼 아래에 1년/5년 백테스트
+   비교표를 붙인다. 색은 기존 팔레트(인디고 포인트 · 초록 상승 · 빨강 하락)만 쓴다.
+   ========================================================================== */
+.app-tab-single.active {
+  color: var(--brand-strong);
+  background: var(--surface-indigo);
+  border: 1px solid #dbe2ff;
+  box-shadow: none;
+}
+
+.single-summary {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin: 4px 0 16px;
+}
+
+.single-summary > div {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 13px 15px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+}
+
+.single-summary em {
+  font-style: normal;
+  font-size: 12px;
+  color: var(--muted-2);
+}
+
+.single-summary strong {
+  font-size: 17px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+
+.single-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+  gap: 14px;
+}
+
+.single-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 17px 18px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-sm);
+}
+
+.single-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.single-card-head .ticker {
+  font-size: 19px;
+  margin-right: 8px;
+}
+
+.single-market,
+.single-strategy,
+.single-off {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--muted);
+  background: var(--surface-3);
+  border: 1px solid var(--line);
+}
+
+.single-strategy {
+  color: var(--brand-strong);
+  background: var(--brand-soft);
+  border-color: #dfe4ff;
+}
+
+.single-off {
+  color: var(--muted-2);
+  background: var(--surface-2);
+}
+
+.single-card-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.single-card-actions .ghost {
+  padding: 6px 12px;
+  font-size: 12.5px;
+}
+
+.single-price-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 14px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: var(--surface-2);
+  border: 1px solid var(--line-soft);
+}
+
+.single-price-row em {
+  display: block;
+  font-style: normal;
+  font-size: 11.5px;
+  color: var(--muted-2);
+}
+
+.single-price-row em.sub {
+  font-size: 11px;
+  color: var(--faint);
+}
+
+.single-price-row strong {
+  font-size: 15.5px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+}
+
+.single-price-row strong.up {
+  color: var(--up);
+}
+
+.single-price-row strong.down {
+  color: var(--down);
+}
+
+.single-price-row strong.flat {
+  color: var(--text-2);
+}
+
+.single-action {
+  padding: 12px 14px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+}
+
+.single-action.buy {
+  background: var(--up-soft);
+  border-color: #bbf7d0;
+}
+
+.single-action.sell {
+  background: var(--down-soft);
+  border-color: #fecaca;
+}
+
+.single-action.hold {
+  background: var(--surface-3);
+  border-color: var(--line);
+}
+
+.single-action-label {
+  display: block;
+  font-size: 13.5px;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+}
+
+.single-action p {
+  margin: 5px 0 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text-2);
+}
+
+.single-action em.sub {
+  display: block;
+  margin-top: 4px;
+  font-style: normal;
+  font-size: 12px;
+  color: var(--muted-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.single-card-foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.single-card-foot .run-btn {
+  padding: 9px 16px;
+  font-size: 13.5px;
+}
+
+.single-card-foot em.sub {
+  font-style: normal;
+  font-size: 12px;
+  color: var(--muted-2);
+}
+
+.single-backtest {
+  margin-top: 22px;
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+}
+
+.single-period {
+  max-width: 220px;
+}
+
+.single-table td,
+.single-table th {
+  font-variant-numeric: tabular-nums;
+}
+
+.single-table tr.best {
+  background: var(--brand-soft);
+}
+
+.single-table td.up {
+  color: var(--up);
+  font-weight: 700;
+}
+
+.single-table td.down {
+  color: var(--down);
+  font-weight: 700;
+}
+
+.single-backtest-meta {
+  padding: 10px 12px 2px;
+  font-size: 12px;
+  color: var(--muted-2);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 720px) {
+  .single-summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .single-cards {
+    grid-template-columns: 1fr;
+  }
+
+  .single-price-row {
+    grid-template-columns: 1fr 1fr;
+  }
+}
