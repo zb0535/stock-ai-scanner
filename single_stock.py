@@ -2043,6 +2043,13 @@ def build_push_message(signal: dict) -> dict:
     pct = _num(signal.get("recommended_pct")) or 0.0
     kind = signal.get("order_kind")
     qty_text = _qty_text(qty)
+    core = _core_reason(signal)
+    if action not in ("BUY", "SELL"):
+        # 관망은 푸시하지 않지만, 직접 부를 때(웹훅·테스트)도 읽을 수 있게 만들어 둔다.
+        body = f"현재가 {price_text}" + (f" · {core}" if core else "") + " → 관망"
+        return {"title": f"[단일종목] {ticker} {label}", "body": body,
+                "data": {"screen": "single", "id": str(signal.get("id") or ""),
+                         "ticker": str(ticker or ""), "action": str(action or "")}}
     title = f"[단일종목] {ticker} {qty_text}주 {label} 추천"
     if pct and pct < 100:
         title += f" ({pct:g}%)"
@@ -2050,7 +2057,6 @@ def build_push_message(signal: dict) -> dict:
         verb = "전량 매도" if kind in ("stop", "trailing") or pct >= 100 else "분할 매도"
     else:
         verb = "매수" if kind == "all" or pct >= 100 else "분할 매수"
-    core = _core_reason(signal)
     body = f"현재가 {price_text}"
     if core:
         body += f" · {core}"
