@@ -36,6 +36,9 @@ _now = paper_store._now
 _sql = paper_store._sql
 _rows = paper_store._rows
 _row = paper_store._row
+# 컬럼명(식별자) 검사 — paper_store와 같은 규칙을 쓴다(이름을 SQL 문자열에 직접 넣는 자리).
+_assignments = paper_store._assignments
+_columns = paper_store._columns
 
 TABLE_ACCOUNTS = "auction_accounts"
 TABLE_ROUNDS = "auction_rounds"
@@ -612,7 +615,7 @@ def update_round(conn, backend: str, round_id: int, fields: dict) -> None:
     payload = {k: v for k, v in (fields or {}).items()}
     if not payload:
         return
-    assignments = ", ".join(f"{name} = ?" for name in payload)
+    assignments = _assignments(payload)
     conn.execute(_sql(f"UPDATE {TABLE_ROUNDS} SET {assignments} WHERE id = ?", backend),
                  (*payload.values(), int(round_id)))
 

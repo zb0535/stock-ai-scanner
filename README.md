@@ -91,12 +91,15 @@ yfinance 실시간 주가·재무 데이터와 Gemini AI를 결합한 종목 스
     출처(`naver_realtime`/`finnhub_quote`/`naver_prepost`/`yahoo_prepost`/`daily_close`)이고, 클라이언트가 값을 보냈거나 기존 행을
     돌려준 경우 `null`이다(기존 클라이언트는 무시해도 된다).
   - **`DELETE /api/performance/{id}`** — 그 `id` 행 **하나만** 삭제한다.
-    성적표는 모두가 같이 보는 표라 **관리자 세션 토큰이 필요하다**(`X-Paper-User-Token`;
-    없으면 401 `paper_token_required`, 비관리자면 403 `admin_only`).
+    **자기 기록**만 지울 수 있고 관리자는 모두 지울 수 있다(로그인 세션 토큰 필요 —
+    `X-Paper-User-Token`; 없으면 401 `paper_token_required`, 남의 기록이면 403 `not_owner`).
     응답 `{"ok": true, "deleted_id": id}`, 없으면 404. 저장소 장애는 503.
-  - **레이트 리밋**: `/api/screen`(Gemini 비용 경로)과 `POST /api/performance/track`은 로그인 없이도
-    쓰는 화면이라 토큰 대신 IP별 분당 한도를 둔다(`SCREEN_RATE_PER_MIN`=30, `TRACK_RATE_PER_MIN`=60,
-    넘기면 429 `rate_limited`). 리버스 프록시 뒤에서는 `X-Forwarded-For`의 마지막 값으로 센다.
+  - **레이트 리밋**: `/api/screen`(Gemini 비용 경로)·`POST /api/performance/track`(DB 쓰기)처럼
+    로그인 없이도 쓰는 화면은 토큰 대신 IP별 분당 한도를 둔다(`SCREEN_RATE_PER_MIN`=30,
+    `TRACK_RATE_PER_MIN`=60, 넘기면 429 `rate_limited`). 리버스 프록시 뒤에서는
+    `X-Forwarded-For`의 마지막 값으로 센다. 같은 방식으로 `POST /api/paper/run`(`RUN_RATE_PER_MIN`=6 —
+    `force=true`가 하루 1회 가드를 건너뛰므로 Gemini 호출 반복을 막는다)과
+    `GET /api/stock/{ticker}`(`STOCK_DETAIL_RATE_PER_MIN`=60)에도 한도가 있다.
   - `GET /api/performance`의 `picks` 각 항목은 `id`(정수 PK)를 포함한다 — 웹 성적표의 행별 🗑️가 이 값으로 지운다.
   - 저장: `ticker`·`recommended_date`(KST YYYY-MM-DD)·`recommended_at`(ISO)·`entry_price`·`strategy`·
     `mode`·`quant_score`·`criteria`. 진입가는 Gemini가 적은 값이 아니라 서버가 계산한 현재가

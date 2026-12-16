@@ -193,12 +193,10 @@ def adapter_field_labels(adapter: str) -> list[dict]:
 
 
 def mask(value: str) -> str:
-    """끝 4자리만 남긴 마스킹. 짧은 값은 아무것도 보여 주지 않는다."""
+    """끝 4자리만 남긴 마스킹. 8자 미만은 아무것도 보여 주지 않는다."""
     text = _clean(value)
     if len(text) >= 8:
         return "••••" + text[-4:]
-    if len(text) >= 4:
-        return "••••"
     return "••••"
 
 

@@ -1217,8 +1217,22 @@ def delete_performance_pick(pick_id: int, request: Request):
 
 
 @app.get("/api/stock/{ticker}")
-def get_stock_detail(ticker: str):
-    sym = ticker.strip().upper()
+def get_stock_detail(ticker: str, request: Request):
+    """종목 상세 — 현재가·지지/저항·분기 실적·최근 종가.
+
+    `ticker`는 앱·웹이 이미 검증한 값이지만, 이 경로는 **로그인 없이** 열려 있고 받은 문자열을
+    그대로 야후 조회(`yf.Ticker`, 일봉·분기실적)에 넣는다. 그래서 티커 형식을 강제하고 IP별
+    분당 한도(`STOCK_DETAIL_RATE_PER_MIN`, 기본 60)를 걸어, 외부인이 이상한 문자열·반복 호출로
+    업스트림 쿼터와 인스턴스를 긁지 못하게 막는다.
+    """
+    sym = (ticker or "").strip().upper()
+    if not _TICKER_RE.match(sym):
+        raise HTTPException(status_code=400, detail={
+            "code": "invalid_ticker",
+            "message": "티커 형식이 올바르지 않아요(예: NVDA · 005930.KS).",
+        })
+    _enforce_rate(request, "stock_detail",
+                  _rate_limit_per_min("STOCK_DETAIL_RATE_PER_MIN", 60))
     tk = yf.Ticker(sym)
     hist = stock_tools.get_history(sym, "3mo")
     close = hist["Close"] if hist is not None and not hist.empty else pd.Series(dtype=float)
@@ -1353,12 +1367,17 @@ def _ask_caller(request: Request) -> dict | None:
 
 
 def _ask_usage_keys(request: Request, caller: dict | None) -> list[str]:
-    """일일 사용량 키 — 로그인 유저 키 + IP 키를 함께 본다(기기 변경·같은 IP 연타 모두 차단)."""
+    """일일 사용량 키 — 로그인 유저 키 + IP 키를 함께 본다(기기 변경·같은 IP 연타 모두 차단).
+
+    IP는 레이트 리밋과 같은 `_client_key`(X-Forwarded-For의 마지막 값)를 쓴다. 예전에는
+    `request.client.host`를 썼는데, Render 같은 리버스 프록시 뒤에서 그 값은 **프록시 주소**라
+    모든 사용자가 `ip:` 키 하나로 묶였다 — 한 사람이 오늘 1회를 쓰면 다른 사람이 전부 429가
+    되는(지인 계정이면 첫 질문부터 막히는) 버그였다(2026-12-16 수정).
+    """
     keys: list[str] = []
     if caller:
         keys.append(f"user:{int(caller['id'])}")
-    host = (request.client.host if request.client else "") or "unknown"
-    keys.append(f"ip:{host}")
+    keys.append(f"ip:{_client_key(request)}")
     return keys
 
 
@@ -2167,8 +2186,13 @@ def paper_run(request: Request, req: PaperRunRequest | None = None):
 
     응답에는 실행 결과(`result`: 매수/매도 체결·건너뛴 이유·요약·`push` 발송 결과)와 갱신된
     `status`가 함께 온다. 체결이 있으면 등록된 기기로 FCM 푸시가 바로 나간다.
+
+    `force=true`는 하루 1회 가드를 건너뛰므로, 가입이 열린 이상 누구나 이 경로로 Gemini 호출을
+    반복시킬 수 있다. IP별 분당 한도(`RUN_RATE_PER_MIN`, 기본 6)로 그 비용 경로를 막는다
+    (미인증은 지금처럼 401 — 한도 검사는 인증 뒤에 한다).
     """
     user = _paper_user(request)
+    _enforce_rate(request, "paper_run", _rate_limit_per_min("RUN_RATE_PER_MIN", 6))
     payload = req or PaperRunRequest()
     market = payload.market or payload.markets or "US"
     try:

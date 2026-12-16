@@ -28,6 +28,7 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -911,6 +912,30 @@ def _sql(query: str, backend: str) -> str:
     return query.replace("?", "%s") if backend == "postgres" else query
 
 
+# 컬럼명(식별자)은 값처럼 `?`로 바인딩할 수 없어 SQL 문자열에 그대로 들어간다. 지금은 모두
+# 이 모듈이 만든 고정 dict의 키지만, 호출부가 늘거나 외부 dict가 섞이면 그 순간 SQL 주입이
+# 된다. 값이 아닌 **이름**을 넣는 자리마다 형식을 검사해 그 문을 닫아 둔다.
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
+
+
+def _ident(name) -> str:
+    """SQL 식별자(컬럼명) 하나를 검사해 돌려준다. 형식이 아니면 `ValueError`."""
+    text = str(name)
+    if not _IDENT_RE.match(text):
+        raise ValueError(f"invalid_column:{text[:40]}")
+    return text
+
+
+def _columns(payload) -> str:
+    """dict 키 → `col1, col2, ...`(각 이름을 `_ident`로 검사한다)."""
+    return ", ".join(_ident(name) for name in payload)
+
+
+def _assignments(payload) -> str:
+    """dict 키 → `col1 = ?, col2 = ?`(각 이름을 `_ident`로 검사한다)."""
+    return ", ".join(f"{_ident(name)} = ?" for name in payload)
+
+
 def _rows(cursor) -> list[dict]:
     out = getattr(cursor, "fetchall", lambda: [])()
     return [dict(row) for row in out or []]
@@ -1137,7 +1162,7 @@ def update_account(fields: dict, db_path: str | None = None,
     if "daily_loss_limit_pct" in payload:
         payload["daily_loss_limit_pct"] = normalize_daily_loss_limit(payload["daily_loss_limit_pct"])
     payload["updated_at"] = _now()
-    assignments = ", ".join(f"{name} = ?" for name in payload)
+    assignments = _assignments(payload)
     with _connection(db_path, write=True) as (conn, backend):
         conn.execute(_sql(f"UPDATE {TABLE_ACCOUNT} SET {assignments} WHERE id = ?", backend),
                      (*payload.values(), aid))
@@ -1347,7 +1372,7 @@ def _trade_payload(trade: dict, account_id: Any = ACCOUNT_US) -> dict:
 
 def _insert_trade(conn, backend: str, payload: dict) -> int | None:
     """이미 열린 연결(트랜잭션) 안에서 체결 한 행을 넣고 id를 돌려준다."""
-    columns = ", ".join(payload)
+    columns = _columns(payload)
     marks = ", ".join("?" for _ in payload)
     values = tuple(payload.values())
     if backend == "postgres":
@@ -1621,7 +1646,7 @@ def _recompute_position_after_edit(conn, backend: str, aid: int, sym: str) -> di
         patch["avg_price"] = round(buy_notional / buy_shares, 6)
     if buy_notional > 0:
         patch["fx_rate"] = round(buy_krw / buy_notional, 6)
-    assignments = ", ".join(f"{name} = ?" for name in patch)
+    assignments = _assignments(patch)
     conn.execute(_sql(f"UPDATE {TABLE_POSITIONS} SET {assignments}"
                       " WHERE account_id = ? AND ticker = ?", backend),
                  (*patch.values(), aid, sym))
@@ -1660,7 +1685,7 @@ def _insert_dividend(conn, backend: str, payload: dict) -> dict | None:
     `(account_id, ticker, ex_date)` 유니크 제약이 중복 입금을 원천 차단한다 — 같은 배당을
     두 번 계산해도 두 번째 INSERT가 0건이 되어 현금이 두 번 들어가지 않는다.
     """
-    columns = ", ".join(payload)
+    columns = _columns(payload)
     marks = ", ".join("?" for _ in payload)
     values = tuple(payload.values())
     if backend == "postgres":
@@ -2167,7 +2192,7 @@ def record_recommendations(items: list[dict], day: str | None = None,
                     values["trade_id"] = (existing.get("trade_id")
                                          if existing.get("trade_id") is not None
                                          else values["trade_id"])
-                assignments = ", ".join(f"{name} = ?" for name in values)
+                assignments = _assignments(values)
                 conn.execute(_sql(
                     f"UPDATE {TABLE_RECS} SET {assignments}"
                     " WHERE account_id = ? AND day = ? AND side = ? AND ticker = ?", backend),
@@ -2176,7 +2201,7 @@ def record_recommendations(items: list[dict], day: str | None = None,
                 payload = {"account_id": aid, "day": target_day, "side": side,
                            "ticker": ticker, **values, "checked": 0,
                            "actual_price": None, "note": "", "created_at": stamp}
-                columns = ", ".join(payload)
+                columns = _columns(payload)
                 marks = ", ".join("?" for _ in payload)
                 conn.execute(_sql(f"INSERT INTO {TABLE_RECS} ({columns}) VALUES ({marks})",
                                   backend), tuple(payload.values()))
@@ -2226,7 +2251,7 @@ def mark_recommendation(side: Any, ticker: Any, day: str | None = None,
     if not patch:
         return None
     patch["updated_at"] = _now()
-    assignments = ", ".join(f"{name} = ?" for name in patch)
+    assignments = _assignments(patch)
     with _connection(db_path, write=True) as (conn, backend):
         conn.execute(_sql(
             f"UPDATE {TABLE_RECS} SET {assignments}"
@@ -2299,7 +2324,7 @@ def create_pending_approvals(items: list[dict], day: str | None = None,
                 "ai_source": str(item.get("ai_source") or "")[:32],
                 "status": "pending", "created_at": stamp, "updated_at": stamp,
             }
-            columns = ", ".join(payload)
+            columns = _columns(payload)
             marks = ", ".join("?" for _ in payload)
             conn.execute(_sql(f"INSERT INTO {TABLE_APPROVALS} ({columns}) VALUES ({marks})",
                               backend), tuple(payload.values()))
@@ -2373,7 +2398,7 @@ def decide_pending_approval(approval_id: Any, status: str, account_id: Any = Non
             patch["base_price"] = round(float(price), 4)
         if note:
             patch["reason"] = (str(current.get("reason") or "") + f" · {str(note)[:120]}")[:400]
-        assignments = ", ".join(f"{name} = ?" for name in patch)
+        assignments = _assignments(patch)
         conn.execute(_sql(f"UPDATE {TABLE_APPROVALS} SET {assignments} WHERE id = ?", backend),
                      (*patch.values(), ident))
         row = _row(conn.execute(_sql(f"SELECT * FROM {TABLE_APPROVALS} WHERE id = ?", backend),

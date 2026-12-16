@@ -10,3 +10,7 @@ import os
 
 os.environ.setdefault("SCREEN_RATE_PER_MIN", "100000")
 os.environ.setdefault("TRACK_RATE_PER_MIN", "100000")
+# 매뉴얼 AI 실행·종목 상세도 IP별 한도가 있다 — 단위 테스트는 한 클라이언트로 반복 호출하므로
+# 여기서 사실상 끈다(리밋 동작 자체는 test_hardening.py가 환경변수를 낮춰 직접 검증한다).
+os.environ.setdefault("RUN_RATE_PER_MIN", "100000")
+os.environ.setdefault("STOCK_DETAIL_RATE_PER_MIN", "100000")
