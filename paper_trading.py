@@ -232,6 +232,9 @@ YAHOO_FX_URL = "https://query1.finance.yahoo.com/v8/finance/chart/KRW=X?range=5d
 
 # 전략 → 스크리너 조건 문장(정량 점수 공식·세부 조건이 이 문장에서 해석된다).
 STRATEGY_CRITERIA = {
+    # v2.35 — 자동(장세 맞춤): 실제 후보 조건은 장세에 따라 momentum/oversold 조건으로 바뀐다
+    # (`strategy_criteria`). 이 문장은 설명·문서용이며 그대로 스크리너에 넘기지 않는다.
+    "auto": "장세에 따라 상승장은 모멘텀·중립장은 신규 매수 대기·하락장은 과매도 저점매수로 자동 전환되는 전략",
     "momentum": "상승 추세(정배열)이면서 매출 성장률과 영업이익률이 탄탄한 모멘텀 종목",
     "value": "PER이 상대적으로 낮고 영업이익률과 부채비율이 안정적인 가치주",
     "oversold": "RSI가 낮아 과매도이고 20일선 아래에서 반등 조짐이 있는 종목",
@@ -375,6 +378,75 @@ def normalize_markets(value) -> list[str]:
 
 def criteria_for(strategy: str | None) -> str:
     return STRATEGY_CRITERIA.get(str(strategy or ""), STRATEGY_CRITERIA["balanced"])
+
+
+# --- 자동(장세 맞춤) 전략(v2.35) -------------------------------------------------
+# `auto` 는 당일 지수 장세(`market_regime.detect`)로 그날의 동작을 고른다.
+#   bull    → momentum : 기존 모멘텀 규칙으로 후보 선정·매수
+#   neutral → hold     : 신규 매수 쉼(기존 보유의 매도 판단만 정상 수행)
+#   bear    → dip      : 하락장 과매도 저점매수(dip_entry, RSI<=35·20일선 -5% 이하·+5% 빠른 익절)
+# 지수 조회 실패 등으로 판정을 못 했으면(`available=False`) market_regime의 원칙대로 매매를
+# 멈추지 않고 기존 규칙(모멘텀)으로 진행한다(`fallback`).
+AUTO_STRATEGY = "auto"
+AUTO_STRATEGY_LABELS = {
+    "momentum": "상승장 → 모멘텀",
+    "hold": "중립장 → 신규 매수 대기",
+    "dip": "하락장 → 과매도 저점매수",
+    "fallback": "장세 판정 불가 → 기존 규칙(모멘텀)",
+}
+AUTO_REASON_TAGS = {
+    "momentum": "상승장 모멘텀",
+    "dip": "하락장 저점매수",
+    "fallback": "판정 불가 모멘텀",
+}
+AUTO_HOLD_REASON = "장세 중립으로 신규 매수 대기"
+
+
+def auto_strategy_mode(regime) -> str:
+    """자동(장세 맞춤) 전략이 오늘 할 동작.
+
+    - `bull` → `momentum`, `bear` → `dip`, 실제 `neutral` 판정 → `hold`(신규 매수 대기)
+    - 지수 추세를 확인하지 못한 fallback 중립(`available=False`) → `fallback`(기존 규칙으로 진행)
+    """
+    if isinstance(regime, dict):
+        name = str(regime.get("regime") or "").strip().lower()
+        available = regime.get("available")
+    elif isinstance(regime, str):
+        name, available = regime.strip().lower(), None
+    else:
+        name, available = "", None
+    if name == "bull":
+        return "momentum"
+    if name == "bear":
+        return "dip"
+    if name == "neutral" and available is False:
+        return "fallback"
+    return "hold"
+
+
+def strategy_criteria(strategy: str | None, regime=None) -> str:
+    """전략 → 이번 실행에서 스크리너에 넘길 조건 문장.
+
+    `auto` 는 장세에 따라 조건도 바꾼다 — 상승장은 momentum 조건, 하락장은 oversold(과매도)
+    조건이다. 중립장은 후보를 아예 보지 않으므로 조건 문장이 쓰이지 않는다.
+    """
+    name = str(strategy or "").strip().lower()
+    if name != AUTO_STRATEGY:
+        return criteria_for(name)
+    mode = auto_strategy_mode(regime)
+    if mode == "dip":
+        return STRATEGY_CRITERIA["oversold"]
+    if mode in ("momentum", "fallback"):
+        return STRATEGY_CRITERIA["momentum"]
+    return STRATEGY_CRITERIA["balanced"]
+
+
+def auto_reason_prefix(mode: str | None) -> str:
+    """자동(장세 맞춤) 매수 사유 앞에 붙는 표식 — `[자동(장세 맞춤)·상승장 모멘텀]`."""
+    label = AUTO_REASON_TAGS.get(str(mode or ""))
+    if not label:
+        return "[자동(장세 맞춤)] "
+    return f"[자동(장세 맞춤)·{label}] "
 
 
 def _fmt_signed(value) -> str:
@@ -817,6 +889,9 @@ def build_prompt(account: dict, markets: list[str], cash_krw: float, total_value
     고점 추격 차단(`EV_SKIP_PCT`/`EV_SKIP_PERCENTILE`)과 매도 후 재진입 제한은 서버가 그대로 강제한다.
     """
     scope = account_scope(account.get("market_scope") or (markets[0] if markets else None))
+    strategy = str(account.get("strategy") or "").strip().lower()
+    strategy_label = paper_store.STRATEGY_LABELS.get(strategy, strategy or "-")
+    auto_mode = auto_strategy_mode(regime) if strategy == AUTO_STRATEGY else None
     held = [
         {
             "ticker": item["ticker"], "name": item.get("name"), "market": item.get("market"),
@@ -847,8 +922,18 @@ def build_prompt(account: dict, markets: list[str], cash_krw: float, total_value
         f"이 계좌는 {ACCOUNT_NAMES[scope]} 주식만 매매한다(다른 시장 종목은 사지도 팔지도 마라).",
         f"이번 실행에서 이 계좌는 **{action}만** 한다 — 아래 규칙 중 그 방향만 따르라.",
         "아래 '후보'는 서버가 스크리너(정량 점수 quant_score)로 추린 종목이고, '보유'는 지금 계좌다.",
-        "규칙:",
     ]
+    if auto_mode:
+        auto_today = {
+            "momentum": "상승장이라 모멘텀(추세 추종) 후보로 매수한다.",
+            "hold": "중립장이라 신규 매수는 쉬고 기존 보유의 매도 판단만 한다.",
+            "dip": "하락장이라 과매도 저점매수(RSI·20일선 조건)로 동작한다.",
+            "fallback": "지수 추세를 확인하지 못해 기존 규칙(모멘텀)대로 진행한다.",
+        }.get(auto_mode, "")
+        lines.append(
+            f"이 계좌의 전략은 자동(장세 맞춤)이다 — 오늘은 "
+            f"{AUTO_STRATEGY_LABELS.get(auto_mode, auto_mode)}: {auto_today}")
+    lines.append("규칙:")
     if allow_buys:
         lines += [
             "- 매수는 **남은 현금 한도 안에서만** 한다. 원화 금액(amount_krw)으로만 말하라.",
@@ -987,7 +1072,7 @@ def build_prompt(account: dict, markets: list[str], cash_krw: float, total_value
         ]
     lines += [
         f"계좌: {ACCOUNT_FLAGS[scope]} {ACCOUNT_NAMES[scope]} · 시드 {account['initial_cash_krw']:,.0f}원 · "
-        f"남은 현금 {cash_krw:,.0f}원 · 총자산 {total_value_krw:,.0f}원 · 전략 {account.get('strategy')}",
+        f"남은 현금 {cash_krw:,.0f}원 · 총자산 {total_value_krw:,.0f}원 · 전략 {strategy_label}",
         f"환율: 1 USD = {fx['rate']:,.2f} KRW ({fx.get('source')})",
         f"대상 시장: {', '.join(markets) if markets else scope}",
         "",
@@ -2482,7 +2567,7 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
     fx = fx_fn() or {"rate": DEFAULT_USD_KRW, "source": "fixed_fallback"}
     fx_rate = float(fx["rate"])
     strategy = account.get("strategy") or paper_store.DEFAULT_STRATEGY
-    criteria = criteria_for(strategy)
+    auto_strategy = strategy == "auto"
 
     positions = paper_store.list_positions(db_path, account_id)
     views = _position_views(positions, price_fn, fx_rate)
@@ -2535,11 +2620,36 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
             f" (매수 최대 {buy_limit['max_buys']}종목 · 금액 {int(buy_limit['scale'] * 100)}% "
             f"· 현금 {int(float(buy_limit['cash_floor_ratio']) * 100)}% 유지)")
 
+    # --- 0-0) 자동(장세 맞춤) 전략(v2.35) — 장세에 따라 그날의 동작을 고른다. ---
+    # bull: momentum(추세 추종 매수), bear: dip_entry(과매도 저점매수),
+    # neutral: 신규 매수 쉼(hold) — 보유 종목의 매도(손절·익절·트레일링) 판단만 정상 수행한다.
+    auto_mode = auto_strategy_mode(regime) if auto_strategy else None
+    auto_hold = bool(auto_strategy and auto_mode == "hold")
+    if auto_hold:
+        # 중립장 — 후보를 모으지도, 사지도 않는다. AI에는 보유의 매도 판단만 맡긴다(allow_buys=False).
+        allow_buys = False
+        notes.append(f"⚖️ 자동(장세 맞춤) — {AUTO_HOLD_REASON}"
+                     "(신규 매수 쉼 · 기존 보유 매도 판단만 진행).")
+    criteria = strategy_criteria(strategy, regime)
+
     # --- 0-1) 하락장 저점매수 모드(v2.34) — 추세 추종 후보 대신 과매도 눌림 후보만 본다. ---
     # 하락장에서 20일선 위로 올라선 종목을 기다리는 건 기회를 거의 다 놓치는 일이다. 대신 RSI가
     # 바닥권이고 20일선에서 충분히 밀린 종목으로 바꾸고(RSI 낮은 순), 그 포지션은 +5%에서 전량 익절한다.
     # 기존 하락장 안전장치(현금 35% 바닥·금액 50%·매수 1종목·5일 재진입 제한)는 그대로 적용된다.
     dip_mode = bool(bear_mode and allow_buys and dip_entry.enabled())
+    if auto_strategy and auto_mode == "fallback":
+        notes.append(
+            "🤖 자동(장세 맞춤) — 지수 추세를 확인하지 못해 기존 규칙(모멘텀)대로 진행합니다.")
+    elif auto_strategy and auto_mode == "momentum":
+        notes.append(
+            "🤖 자동(장세 맞춤) — 상승장이라 모멘텀(추세 추종)으로 동작합니다.")
+    elif auto_strategy and auto_mode == "dip":
+        if dip_mode:
+            notes.append(
+                "🤖 자동(장세 맞춤) — 하락장이라 과매도 저점매수로 동작합니다.")
+        elif allow_buys:
+            notes.append(
+                "🤖 자동(장세 맞춤) — 하락장이지만 저점매수 스위치가 꺼져 기존 규칙으로 진행합니다.")
     if dip_mode:
         notes.append(
             f"🛡️ 하락장 저점매수 모드 — 추세 추종 매수 대신 과매도 눌림만 봅니다 "
@@ -2678,7 +2788,7 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
     ai_source = "quant"
     decision = None
     has_candidates = any(candidates.get(market) for market in targets)
-    if ai_call is not None and (has_candidates or positions):
+    if ai_call is not None and (allow_buys or allow_sells) and (has_candidates or positions):
         prompt = build_prompt(account, targets if allow_buys else [], cash, total_value,
                               list(view_by_ticker.values()), candidates, fx,
                               recent_sells=recent_sells, candles=candles,
@@ -2788,6 +2898,9 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
                     item.get("reason") or "AI 판단 매수",
                     *candidate_rank(pool_rows, symbol),
                     score=row.get("quant_score"))[:300]
+            if auto_strategy:
+                # 매매 사유·복기·알림에 어느 전략(장세 맞춤 모드)으로 산 것인지 보이게 한다.
+                reason = (auto_reason_prefix(auto_mode) + reason)[:400]
             buy_plan.append({"ticker": symbol, "amount_krw": amount,
                              "reason": reason,
                              "row": row, "source": ai_source,
@@ -2806,7 +2919,11 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
             pool = {row["ticker"]: row for market in targets for row in candidates.get(market) or []}
             row = pool.get(item["ticker"])
             if row:
-                buy_plan.append({**item, "row": row, "source": "quant"})
+                fallback = dict(item)
+                if auto_strategy:
+                    fallback["reason"] = (auto_reason_prefix(auto_mode)
+                                          + str(fallback.get("reason") or ""))[:400]
+                buy_plan.append({**fallback, "row": row, "source": "quant"})
 
     # --- 6) 매수 체결: 현금·비중·종목 수 한도 ---
     # Top 3 승인 모드에서는 여기서 체결하지 않는다 — 아래 6.3에서 승인 대기로 남긴다.
@@ -3053,6 +3170,12 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
         hold_reason = (f"하락장 저점매수 — RSI {dip_entry.RSI_MAX:.0f} 이하·20일선 대비 "
                        f"{dip_entry.BELOW_MA20_PCT:.0f}% 이상 하락한 과매도 종목이 없어 "
                        "현금을 보유합니다.")
+    # 자동(장세 맞춤) 중립장 — 새로 산 것도 판 것도 없으면 관망 사유를 남긴다(자동 실행 알림 포함).
+    if auto_hold and not sells and not buys and not approvals:
+        hold = True
+        hold_reason = (f"자동(장세 맞춤) — {AUTO_HOLD_REASON}"
+                       + (f" · {ai_note}" if ai_note else "")
+                       + " (기존 보유 매도 판단만 진행)").strip()
 
     # --- 7) 스냅샷·실행 기록(그 계좌만) ---
     final_positions = paper_store.list_positions(db_path, account_id)
@@ -3076,6 +3199,9 @@ def _run_locked(market=None, force: bool = False, trigger: str = "manual",
         "account": {"id": account_id, "market": scope, "label": account_label(scope)},
         "markets": targets,
         "strategy": strategy,
+        "strategy_label": paper_store.STRATEGY_LABELS.get(strategy, strategy),
+        "auto_strategy_mode": auto_mode,
+        "auto_strategy_mode_label": (AUTO_STRATEGY_LABELS.get(auto_mode) if auto_mode else None),
         "auto_mode": mode,
         "auto_mode_label": paper_store.AUTO_MODE_LABELS.get(mode, mode),
         # v2.30 — 실행 모드·하루 손실 한도·승인 대기·오늘 추천 체크리스트.
@@ -3661,6 +3787,8 @@ def status(db_path: str | None = None, price_fn=None, fx_fn=None,
         regime = market_regime.detect(scope)
     else:
         regime = market_regime.summary(scope)
+    auto_today = (auto_strategy_mode(regime)
+                  if str(account.get("strategy") or "") == "auto" else None)
     # v2.30 — 실계좌 대비 안전장치: 실행 모드·하루 손실 한도 발동 여부·승인 대기 수.
     # 총자산은 방금 평가한 값(캐시 포함)을 써서 시세를 다시 부르지 않는다.
     try:
@@ -3695,6 +3823,10 @@ def status(db_path: str | None = None, price_fn=None, fx_fn=None,
             "strategy": account["strategy"],
             "strategy_label": paper_store.STRATEGY_LABELS.get(account["strategy"],
                                                               account["strategy"]),
+            # v2.35 — 자동(장세 맞춤)이면 지금 장세로 오늘 할 동작(모멘텀·대기·저점매수).
+            "auto_strategy_mode": auto_today,
+            "auto_strategy_mode_label": (AUTO_STRATEGY_LABELS.get(auto_today)
+                                         if auto_today else None),
             # 맞춤 AI 전략은 본인(또는 관리자가 보는 대상)에게만 — 공개 응답에는 넣지 않는다.
             "custom_prompt": (account.get("custom_prompt") or "") if include_custom_prompt else None,
             # AI 매수/매도 모드 4분할 + 매수·매도 규칙 2칸(v2.18). 규칙 원문도 본인·관리자에게만.
@@ -3795,12 +3927,16 @@ def review(market=None, user_id: int | None = None, db_path: str | None = None,
     trades = paper_store.recent_trades(limit=count, db_path=db_path, account_id=account_id)
     trades.reverse()   # recent_trades는 최신이 앞 — 복기는 시간순(오래된 것부터)으로 짝짓는다
     stats = paper_review.build_review(trades)
+    account = paper_store.get_account(account_id, db_path)
     return {
         "ok": True,
         "market": scope,
         "label": account_label(scope),
         "user_id": uid,
         "account_id": account_id,
+        "strategy": account.get("strategy"),
+        "strategy_label": paper_store.STRATEGY_LABELS.get(account.get("strategy"),
+                                                          account.get("strategy")),
         "review": stats,
         "as_of": paper_store._now(),
     }
@@ -4582,7 +4718,7 @@ def _auto_tick(ai_call=None, now: datetime | None = None, hold_fn=None) -> dict 
 
     def memo_dip_candidates(market: str, criteria: str) -> list[dict]:
         """하락장 저점매수 후보도 한 주기 안에서 한 번만 거른다(스크리너 스냅샷 공유)."""
-        key = ("dip", str(market))
+        key = ("dip", str(market), str(criteria))
         if key not in candidate_cache:
             candidate_cache[key] = dip_candidates(market, criteria) or []
         return candidate_cache[key]

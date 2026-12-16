@@ -114,7 +114,7 @@ class AccountTests(PaperCase):
             self.assertEqual(account["markets"], market)
             self.assertEqual(account["initial_cash_krw"], SEED)
             self.assertEqual(account["cash_krw"], SEED)
-            self.assertEqual(account["strategy"], "balanced")
+            self.assertEqual(account["strategy"], "auto")     # v2.35 — 신규 계좌 기본은 자동(장세 맞춤)
             self.assertTrue(account["auto_enabled"])
 
     def test_account_selector_accepts_market_names_and_ids(self):
@@ -156,7 +156,7 @@ class AccountTests(PaperCase):
         us_account = paper_store.get_account("US")
         self.assertEqual(us_account["initial_cash_krw"], SEED)
         self.assertEqual(us_account["cash_krw"], SEED)
-        self.assertEqual(us_account["strategy"], "balanced")
+        self.assertEqual(us_account["strategy"], "auto")     # v2.35 — 기본 전략 자동(장세 맞춤)
         self.assertTrue(us_account["auto_enabled"])
 
     def test_account_market_cannot_be_changed_by_settings(self):

@@ -1997,7 +1997,8 @@ class PaperConfigureRequest(BaseModel):
 
     - `market`: "US"(미국 계좌) | "KR"(한국 계좌). 비우면 미국 계좌.
     - `initial_cash_krw`: 원화 시드머니(1만~10억). `reset` 없이 바꾸면 현금에서 차감/추가된다.
-    - `strategy`: momentum | value | oversold | balanced.
+    - `strategy`: auto(자동(장세 맞춤), 신규 계좌 기본) | momentum | value | oversold | balanced.
+      `auto`는 장세에 따라 상승장=momentum·중립장=신규 매수 대기·하락장=과매도 저점매수로 바뀐다.
     - `auto_enabled`: 매일 1회 자동 매매(한국 계좌 15:40 · 미국 계좌 06:20 KST).
     - `auto_mode`: AI 모드 4분할 — `both`(매수·매도) | `buy_only` | `sell_only` | `off`.
     - `buy_prompt` / `sell_prompt`: 매수·매도 판단에만 붙는 규칙(각 1,000자, 비우면 끄기).

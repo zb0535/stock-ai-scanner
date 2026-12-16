@@ -109,8 +109,10 @@ DEFAULT_PRICE_ALERT = True
 MARKETS = ("ALL", "US", "KR")
 DEFAULT_MARKETS = "US"
 
-STRATEGIES = ("momentum", "value", "oversold", "balanced")
-DEFAULT_STRATEGY = "balanced"
+STRATEGIES = ("auto", "momentum", "value", "oversold", "balanced")
+# v2.35 — 신규 계좌 기본 전략은 장세에 맞춰 자동으로 바뀌는 `auto`(자동(장세 맞춤))다.
+# 기존 `balanced`·`momentum`·`value`·`oversold` 는 수동 고정용으로 그대로 남긴다.
+DEFAULT_STRATEGY = "auto"
 # AI 매수/매도 모드 4분할(v2.18) — 둘 다 / 매수만 / 매도만 / 끄기.
 # `auto_mode == "off"`는 예전 `auto_enabled == False`와 같은 뜻이고, 나머지 셋은 자동 실행이 켜진 상태다.
 AUTO_MODES = ("both", "buy_only", "sell_only", "off")
@@ -126,6 +128,7 @@ MAX_CUSTOM_PROMPT = int(os.environ.get("PAPER_MAX_CUSTOM_PROMPT", "1500"))
 # 매수 규칙·매도 규칙(buy_prompt·sell_prompt)은 한 칸씩 짧게 쓴다 — 각 1,000자.
 MAX_AI_RULE_PROMPT = int(os.environ.get("PAPER_MAX_AI_RULE_PROMPT", "1000"))
 STRATEGY_LABELS = {
+    "auto": "자동(장세 맞춤)",
     "momentum": "모멘텀(상승 추세)",
     "value": "가치(저PER)",
     "oversold": "과매도 반등",
@@ -140,7 +143,7 @@ CREATE TABLE IF NOT EXISTS {TABLE_ACCOUNT} (
     initial_cash_krw REAL    NOT NULL,
     cash_krw         REAL    NOT NULL,
     markets          TEXT    NOT NULL DEFAULT 'US',
-    strategy         TEXT    NOT NULL DEFAULT 'balanced',
+    strategy         TEXT    NOT NULL DEFAULT 'auto',
     custom_prompt    TEXT    NOT NULL DEFAULT '',
     auto_mode        TEXT    NOT NULL DEFAULT 'both',
     buy_prompt       TEXT    NOT NULL DEFAULT '',
@@ -324,7 +327,7 @@ CREATE TABLE IF NOT EXISTS {TABLE_ACCOUNT} (
     initial_cash_krw DOUBLE PRECISION NOT NULL,
     cash_krw         DOUBLE PRECISION NOT NULL,
     markets          TEXT    NOT NULL DEFAULT 'US',
-    strategy         TEXT    NOT NULL DEFAULT 'balanced',
+    strategy         TEXT    NOT NULL DEFAULT 'auto',
     custom_prompt    TEXT    NOT NULL DEFAULT '',
     auto_mode        TEXT    NOT NULL DEFAULT 'both',
     buy_prompt       TEXT    NOT NULL DEFAULT '',

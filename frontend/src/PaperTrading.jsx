@@ -14,11 +14,16 @@ import {
 } from "recharts";
 
 const STRATEGIES = [
+  { value: "auto", label: "자동(장세 맞춤)" },
   { value: "balanced", label: "균형" },
   { value: "momentum", label: "모멘텀(상승 추세)" },
   { value: "value", label: "가치(저PER)" },
   { value: "oversold", label: "과매도 반등" },
 ];
+
+// 자동(장세 맞춤) — 시장 상태(레짐)에 따라 당일 동작이 바뀐다(서버 market_regime 판정).
+const AUTO_STRATEGY_NOTE =
+  "상승장은 모멘텀, 중립장은 신규 매수 대기, 하락장은 과매도 저점매수로 자동 전환됩니다.";
 
 const won = (value) => {
   if (value === null || value === undefined || Number.isNaN(Number(value))) return "-";
@@ -1292,7 +1297,7 @@ export default function PaperTradingView({ session, onUnauthorized }) {
   const [running, setRunning] = useState(false);
   const [saving, setSaving] = useState(false);
   const [market, setMarket] = useState("US");
-  const [strategy, setStrategy] = useState("balanced");
+  const [strategy, setStrategy] = useState("auto");
   // 🤖 AI 모드 4분할 + 매수/매도 규칙 2칸 (v2.18).
   const [autoMode, setAutoMode] = useState("both");
   const [buyPrompt, setBuyPrompt] = useState("");
@@ -1359,7 +1364,7 @@ export default function PaperTradingView({ session, onUnauthorized }) {
 
   const apply = useCallback((body) => {
     setData(body);
-    setStrategy(body?.account?.strategy ?? "balanced");
+    setStrategy(body?.account?.strategy ?? "auto");
     setAutoMode(aiModeOf(body?.account));
     setBuyPrompt(body?.account?.buy_prompt ?? "");
     setSellPrompt(body?.account?.sell_prompt ?? "");
@@ -2100,6 +2105,11 @@ export default function PaperTradingView({ session, onUnauthorized }) {
         </div>
 
         <RegimeBanner regime={data?.market_regime} market={market} />
+        {account?.strategy === "auto" && account?.auto_strategy_mode_label && (
+          <p className="paper-caption">
+            🤖 자동(장세 맞춤) — 오늘은 {account.auto_strategy_mode_label}
+          </p>
+        )}
 
         {data?.safety?.blocked && (
           <div className="paper-safety-banner danger">
@@ -2574,6 +2584,7 @@ export default function PaperTradingView({ session, onUnauthorized }) {
                 </option>
               ))}
             </select>
+            {strategy === "auto" && <em>{AUTO_STRATEGY_NOTE}</em>}
           </label>
           <label className="paper-rule-field">
             매수 규칙 (선택 · 최대 1,000자)
@@ -2850,7 +2861,7 @@ export default function PaperTradingView({ session, onUnauthorized }) {
       <Accordion
         icon="🧠"
         title="AI 매매 복기"
-        subtitle="끝난 거래의 승률·매도 유형·매수 신호별 성과"
+        subtitle={`끝난 거래의 승률·매도 유형·매수 신호별 성과${review?.strategy_label ? ` · 전략 ${review.strategy_label}` : ""}`}
         badge={
           review?.overall?.closed
             ? `${review.overall.closed}건 · 승률 ${review.overall.win_rate_pct ?? "-"}%`
