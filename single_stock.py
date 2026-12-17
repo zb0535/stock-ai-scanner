@@ -13,7 +13,9 @@
    `BUY`/`SELL`/`HOLD`, 추천 수량·금액, 이유를 낸다.
 3. **알림·실행** — 장 마감(한국 15:40 · 미국 06:20 KST)에 등록 종목을 하루 한 번 평가해
    `BUY`/`SELL`이면 기존 `fcm.py`로 푸시하고, 실행 모드에 따라 `signal_only`(신호만) /
-   `kis_real`(한투 어댑터 훅) / `webhook`(JSON POST)으로 넘긴다.
+   `kis_real`(한투 어댑터 훅) / `webhook`(JSON POST)으로 넘긴다. **ADR 프리미엄 스윙(`adr_premium`)
+   종목만** 한국 본장이 열린 뒤 프리미엄이 본주에 반영되도록 평일 **09:10 KST**(한국 거래일)에
+   한 번 더 점검한다 — 06:20에는 본주가 전날 종가로 멈춰 있어 프리미엄이 부풀려 보인다.
 
 AI(LLM)는 쓰지 않는다 — 전부 가격·이동평균·RSI·ATR·프리미엄 공식이다(토큰 비용 0원, 결과가
 날마다 말을 바꾸지 않는다). 백테스트 계산은 폰이 아니라 서버에서 하므로 앱은 숫자(몇 KB)만 받는다.
@@ -162,6 +164,11 @@ EVAL_PERIOD = "1y"
 
 # 자동 점검 — 모의투자 자동 루프와 같은 시각(한국 15:40 · 미국 06:20 KST).
 RUN_AT = {"KR": (15, 40), "US": (6, 20)}
+# ADR 프리미엄 스윙 오전 재점검 — 한국 본장 개장(09:00) 직후 본주 가격이 반영된 프리미엄을 다시 본다.
+# 한국 거래일(평일·KRX 휴장일 제외)에만 돌고, 하루 한 번(슬롯 기준)만 알린다.
+ADR_AM_RUN_AT = (9, 10)
+ADR_AM_SLOT = "ADR_AM"
+ADR_AM_STRATEGY = "adr_premium"
 AUTO_INTERVAL_SEC = int(os.environ.get("SINGLE_AUTO_INTERVAL", "300"))
 AUTO_MAX_LATE_MIN = int(os.environ.get("SINGLE_AUTO_MAX_LATE_MIN", "120"))
 _AUTO_STOP = threading.Event()
@@ -1088,6 +1095,7 @@ CREATE TABLE IF NOT EXISTS {TABLE} (
     last_action      TEXT    NOT NULL DEFAULT '',
     last_signal      TEXT,
     last_signal_day  TEXT    NOT NULL DEFAULT '',
+    last_push_slot   TEXT    NOT NULL DEFAULT '',
     last_checked_at  TEXT,
     created_at       TEXT,
     updated_at       TEXT,
@@ -1117,6 +1125,7 @@ CREATE TABLE IF NOT EXISTS {TABLE} (
     last_action      TEXT    NOT NULL DEFAULT '',
     last_signal      TEXT,
     last_signal_day  TEXT    NOT NULL DEFAULT '',
+    last_push_slot   TEXT    NOT NULL DEFAULT '',
     last_checked_at  TEXT,
     created_at       TEXT,
     updated_at       TEXT,
@@ -1167,7 +1176,7 @@ def _ensure_pg(conn, key: str) -> None:
 
 
 def _migrate(conn, backend: str) -> None:
-    """이미 있는 테이블에 새 열을 붙인다(v2.36 `notify_enabled`) — 있으면 건너뛴다.
+    """이미 있는 테이블에 새 열을 붙인다(v2.36 `notify_enabled` · `last_push_slot`) — 있으면 건너뛴다.
 
     운영 DB는 v2.35 테이블을 그대로 들고 있으므로 `CREATE TABLE IF NOT EXISTS`만으로는 열이
     생기지 않는다. 열 목록을 먼저 보고 없을 때만 ALTER한다(psycopg2는 실패한 문장 뒤 트랜잭션이
@@ -1182,6 +1191,8 @@ def _migrate(conn, backend: str) -> None:
         names = {str((_row_dict(item) or {}).get("name") or item[1]) for item in row}
     if "notify_enabled" not in names:
         conn.execute(f"ALTER TABLE {TABLE} ADD COLUMN notify_enabled INTEGER NOT NULL DEFAULT 1")
+    if "last_push_slot" not in names:
+        conn.execute(f"ALTER TABLE {TABLE} ADD COLUMN last_push_slot TEXT NOT NULL DEFAULT ''")
 
 
 @contextmanager
@@ -1281,6 +1292,7 @@ def _config_from_row(row) -> dict:
         "last_action": str(data.get("last_action") or ""),
         "last_signal": signal,
         "last_signal_day": str(data.get("last_signal_day") or ""),
+        "last_push_slot": str(data.get("last_push_slot") or ""),
         "last_checked_at": data.get("last_checked_at"),
         "created_at": data.get("created_at"),
         "updated_at": data.get("updated_at"),
@@ -1468,6 +1480,17 @@ def kst_today() -> str:
     return datetime.now(KST).date().isoformat()
 
 
+def record_slot_push(config_id: int, slot_key: str, db_path: str | None = None) -> None:
+    """별도 슬롯(예: `ADR_AM:2026-12-17`) 푸시를 이 날 이미 보냈음을 기억한다.
+
+    같은 날 06:20 점검과는 별개로 딱 한 번만 알리기 위한 표식이다 — 5분 루프나 서버 재시작
+    뒤에도 같은 슬롯에서 같은 알림을 다시 보내지 않는다.
+    """
+    with _connection(db_path, write=True) as (conn, backend):
+        conn.execute(_sql(f"UPDATE {TABLE} SET last_push_slot = ? WHERE id = ?", backend),
+                     (str(slot_key), int(config_id)))
+
+
 # --- 오늘의 판단 --------------------------------------------------------------
 def position_view(config: dict, price: float | None, fx_rate: float) -> dict:
     """보유 평가 — 평가액·평가손익·총 배정 자산 대비 비중·남은 현금."""
@@ -1550,15 +1573,25 @@ def evaluate(config: dict, price_fn=None, fx_fn=None, regime_fn=None,
 
     price = None
     source = "daily_close"
+    base_quote_price = None
+    base_source = "daily_close"
     if price_fn:
         price = _num(price_fn(ticker))
         source = "realtime" if price else "daily_close"
     else:
         try:
-            quotes = realtime_quotes.get_prices([ticker])
+            # 본주(예: 000660.KS) 시세도 같은 배치로 받는다 — 09:10 KST 재점검은 한국 본장에
+            # 반영된 본주 가격으로 프리미엄을 다시 계산해야 하므로 일봉 종가만 쓰지 않는다.
+            want = [ticker] + ([base_ticker] if base_ticker and base_ticker != ticker else [])
+            quotes = realtime_quotes.get_prices(want)
             quote = quotes.get(ticker) or {}
             price = _num(quote.get("price"))
             source = realtime_quotes.source_of(quote) if price else "daily_close"
+            if base_ticker and base_ticker != ticker:
+                base_quote = quotes.get(base_ticker) or {}
+                base_quote_price = _num(base_quote.get("price"))
+                if base_quote_price:
+                    base_source = realtime_quotes.source_of(base_quote)
         except Exception as exc:
             logger.warning("%s 실시간 시세 실패: %s: %s", ticker, type(exc).__name__, str(exc)[:160])
     if price is None:
@@ -1581,14 +1614,17 @@ def evaluate(config: dict, price_fn=None, fx_fn=None, regime_fn=None,
         sell_premium = _num(config.get("adr_sell_premium"))
         buy_premium = DEFAULT_ADR_BUY_PREMIUM if buy_premium is None else buy_premium
         sell_premium = DEFAULT_ADR_SELL_PREMIUM if sell_premium is None else sell_premium
-        base_price = None
-        base_bars = fetch_bars(base_ticker, EVAL_PERIOD)
-        if base_bars and base_bars.get("close"):
-            base_price = _num(base_bars["close"][-1])
+        base_price = base_quote_price
+        if base_price is None:   # 실시간 시세를 못 받았거나 테스트 주입 — 일봉 마지막 종가 폴백
+            base_bars = fetch_bars(base_ticker, EVAL_PERIOD)
+            if base_bars and base_bars.get("close"):
+                base_price = _num(base_bars["close"][-1])
+            del base_bars
         premium = adr_premium_pct(price, base_price, fx_rate, ratio)
         adr = {
             "base_ticker": base_ticker,
             "base_price": _round(base_price, 2),
+            "base_price_source": (base_source if base_price is not None else "daily_close"),
             "fx_rate": round(fx_rate, 2),
             "ratio": ratio,
             "fair_price_usd": fair_adr_price_usd(base_price, fx_rate, ratio),
@@ -1598,7 +1634,6 @@ def evaluate(config: dict, price_fn=None, fx_fn=None, regime_fn=None,
             "zone": ("cheap" if premium is not None and premium <= buy_premium else
                      "rich" if premium is not None and premium >= sell_premium else "mid"),
         }
-        del base_bars
 
     view = position_view(config, price, fx_rate)
     peak_price = _num(config.get("peak_price"))
@@ -2086,14 +2121,19 @@ def notify_signal(config: dict, signal: dict, db_path: str | None = None) -> dic
 
 def run_check(db_path: str | None = None, market: str | None = None,
               user_id: int | None = None, force: bool = False,
-              execute: bool = True, notify: bool = True) -> dict:
+              execute: bool = True, notify: bool = True,
+              strategy: str | None = None, slot: str = "") -> dict:
     """등록 종목 일괄 점검 — `enabled`만, 같은 날 같은 신호는 푸시하지 않는다.
 
     `force=True`면 같은 날 이미 점검했어도 다시 본다(수동 실행).
+    `strategy`를 주면 그 규칙의 종목만(예: ADR 오전 재점검은 `adr_premium`만) 본다.
+    `slot`을 주면 그 슬롯은 **슬롯 하루 한 번**만 푸시한다 — 06:20 미국장 점검과 같은 날
+    같은 신호가 나도 한국 본장 반영 뒤 재평가라면 한 번 더 알린다(단, 그 슬롯은 1일 1회).
     """
     configs = list_configs(user_id, db_path)
     scope = (market or "").strip().upper()
     today = kst_today()
+    slot_key = f"{slot}:{today}" if slot else ""
     done = []
     skipped = []
     for cfg in configs:
@@ -2102,18 +2142,30 @@ def run_check(db_path: str | None = None, market: str | None = None,
             continue
         if scope in MARKETS and (cfg.get("market") or "US") != scope:
             continue
+        if strategy and (cfg.get("strategy") or "auto_regime") != strategy:
+            continue
         try:
             previous = cfg.get("last_action") or ""
             previous_day = cfg.get("last_signal_day") or ""
+            previous_slot_push = cfg.get("last_push_slot") or ""
             signal = evaluate(cfg, persist=True, db_path=db_path)
             if execute:
                 signal["execution"] = execute_signal(cfg, signal, db_path=db_path)
+            if slot:
+                fresh_signal = previous_slot_push != slot_key
+            else:
+                fresh_signal = signal.get("action") != previous or previous_day != today
             should_push = (notify and cfg.get("notify_enabled", True) is not False
                            and signal.get("action") in ("BUY", "SELL")
-                           and (force or signal.get("action") != previous
-                                or previous_day != today))
+                           and (force or fresh_signal))
             if should_push:
                 signal["push"] = notify_signal(cfg, signal, db_path=db_path)
+                if slot:
+                    try:
+                        record_slot_push(int(cfg["id"]), slot_key, db_path=db_path)
+                    except Exception as exc:
+                        logger.warning("단일 종목 슬롯 푸시 기록 실패(%s): %s: %s", cfg.get("ticker"),
+                                       type(exc).__name__, str(exc)[:160])
             done.append({"id": cfg["id"], "ticker": cfg["ticker"],
                          "action": signal.get("action"), "reason": signal.get("reason"),
                          "pushed": bool(signal.get("push"))})
@@ -2123,7 +2175,26 @@ def run_check(db_path: str | None = None, market: str | None = None,
             skipped.append({"id": cfg["id"], "ticker": cfg.get("ticker"),
                             "reason": type(exc).__name__})
     return {"ok": True, "checked": done, "skipped": skipped, "count": len(done),
-            "day": today, "at": _now_iso()}
+            "day": today, "slot": slot or None, "at": _now_iso()}
+
+
+def _slot_window_open(current: datetime, hour: int, minute: int) -> datetime | None:
+    """예정 시각부터 `AUTO_MAX_LATE_MIN`분 안이면 그 슬롯 시각을, 아니면 None."""
+    slot = current.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if current < slot:
+        return None
+    if (current - slot).total_seconds() > AUTO_MAX_LATE_MIN * 60:
+        return None
+    return slot
+
+
+def _is_trading_slot_day(market: str, slot: datetime) -> bool:
+    """그 슬롯 날이 거래일인가 — 모의투자와 같은 휴장일 판정, 실패하면 요일만 본다."""
+    try:
+        import paper_trading
+        return bool(paper_trading.is_auto_trading_day(market, slot))
+    except Exception:   # 휴장 판정을 못 하면 요일만 본다
+        return slot.weekday() < 5
 
 
 def _due_markets(now: datetime | None = None) -> list[str]:
@@ -2131,24 +2202,28 @@ def _due_markets(now: datetime | None = None) -> list[str]:
     current = (now or datetime.now(KST)).astimezone(KST)
     out = []
     for scope, (hour, minute) in RUN_AT.items():
-        slot = current.replace(hour=hour, minute=minute, second=0, microsecond=0)
-        if current < slot:
+        slot = _slot_window_open(current, hour, minute)
+        if slot is None or not _is_trading_slot_day(scope, slot):
             continue
-        if (current - slot).total_seconds() > AUTO_MAX_LATE_MIN * 60:
-            continue
-        try:
-            import paper_trading
-            if not paper_trading.is_auto_trading_day(scope, slot):
-                continue
-        except Exception:   # 휴장 판정을 못 하면 요일만 본다
-            if slot.weekday() >= 5:
-                continue
         out.append(scope)
     return out
 
 
+def _due_adr_am(now: datetime | None = None) -> bool:
+    """지금 ADR 프리미엄 오전 재점검 슬롯(09:10 KST)인가 — **한국 거래일** 기준(주말·KRX 휴장일 제외).
+
+    한국 본장이 열린 뒤 본주 가격이 반영된 프리미엄을 다시 보려는 슬롯이라, 한국장이 쉬는 날에는
+    본주가 전날 종가로 멈춰 있으므로 돌리지 않는다.
+    """
+    current = (now or datetime.now(KST)).astimezone(KST)
+    slot = _slot_window_open(current, *ADR_AM_RUN_AT)
+    if slot is None:
+        return False
+    return _is_trading_slot_day("KR", slot)
+
+
 def _auto_loop() -> None:
-    """5분마다 시장별로 하루 한 번 점검 — 실패는 기록만 하고 계속 돈다."""
+    """5분마다 하루 한 번씩 점검 — 한국 15:40 · 미국 06:20, 그리고 ADR 프리미엄은 09:10에 한 번 더."""
     ran: dict[str, str] = {}
     while not _AUTO_STOP.is_set():
         try:
@@ -2162,6 +2237,13 @@ def _auto_loop() -> None:
                 ran[scope] = today
                 AUTO_STATE["last_run"] = now.isoformat(timespec="seconds")
                 logger.info("단일 종목 자동 점검(%s): %d건", scope, result.get("count") or 0)
+            if _due_adr_am(now) and ran.get(ADR_AM_SLOT) != today:
+                result = run_check(strategy=ADR_AM_STRATEGY, slot=ADR_AM_SLOT,
+                                   execute=True, notify=True)
+                ran[ADR_AM_SLOT] = today
+                AUTO_STATE["last_run"] = now.isoformat(timespec="seconds")
+                logger.info("단일 종목 ADR 오전 재점검(%02d:%02d): %d건",
+                            *ADR_AM_RUN_AT, result.get("count") or 0)
         except Exception as exc:
             AUTO_STATE["last_error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
             logger.warning("단일 종목 자동 점검 실패: %s", AUTO_STATE["last_error"])
@@ -2180,8 +2262,8 @@ def start_auto() -> bool:
         _AUTO_THREAD = threading.Thread(target=_auto_loop, name="single-stock-auto", daemon=True)
         _AUTO_THREAD.start()
         AUTO_STATE["started"] = True
-        logger.info("단일 종목 자동 점검 루프 시작(한국 %02d:%02d · 미국 %02d:%02d KST)",
-                    *RUN_AT["KR"], *RUN_AT["US"])
+        logger.info("단일 종목 자동 점검 루프 시작(한국 %02d:%02d · 미국 %02d:%02d · ADR %02d:%02d KST)",
+                    *RUN_AT["KR"], *RUN_AT["US"], *ADR_AM_RUN_AT)
         return True
 
 
@@ -2196,6 +2278,8 @@ def auto_status() -> dict:
         "running": bool(_AUTO_THREAD and _AUTO_THREAD.is_alive()),
         "kr_run_at": f"{RUN_AT['KR'][0]:02d}:{RUN_AT['KR'][1]:02d}",
         "us_run_at": f"{RUN_AT['US'][0]:02d}:{RUN_AT['US'][1]:02d}",
+        "adr_am_run_at": f"{ADR_AM_RUN_AT[0]:02d}:{ADR_AM_RUN_AT[1]:02d}",
+        "adr_am_strategy": ADR_AM_STRATEGY,
         "max_late_min": AUTO_MAX_LATE_MIN,
         **{key: AUTO_STATE.get(key) for key in ("last_check", "last_run", "last_error")},
     }

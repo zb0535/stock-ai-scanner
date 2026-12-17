@@ -525,8 +525,10 @@ ATR 손절선은 모의투자와 같은 `clamp(-2 × ATR%, -8%, -3%)`이고, 수
 
 `POST /api/single-stock/evaluate` `{id}`(또는 파라미터 직접) → `action`(`BUY`/`SELL`/`HOLD`),
 `recommended_qty`·`recommended_amount_krw`·`recommended_pct`, `order_kind`, `reason`, `metrics`(5·20·
-60일선·RSI14·ATR%·손절선·60일 고점 대비), `regime`, `adr`(프리미엄·적정가·존), `position`(평가액·
+60일선·RSI14·ATR%·손절선·60일 고점 대비), `regime`, `adr`(프리미엄·적정가·존·`base_price_source`), `position`(평가액·
 평가손익·비중·남은 현금). **매수·매도 비율을 사람이 넣지 않아도 시스템이 몇 주를 사고팔지 정한다.**
+ADR 프리미엄의 본주 가격은 실시간 시세(네이버)를 먼저 쓰고, 실패할 때만 일봉 마지막 종가로
+폴백한다 — 09:10 재점검이 한국 본장에 반영된 값을 쓰도록 하기 위해서다.
 
 | 상황 | 종류 | 주수 |
 | --- | --- | --- |
@@ -564,6 +566,11 @@ ATR 손절선은 모의투자와 같은 `clamp(-2 × ATR%, -8%, -3%)`이고, 수
   휴장일 제외, 2시간 늦으면 건너뜀) 등록 종목(`enabled=1`)을 평가하고 `BUY`/`SELL`이면
   `fcm.py`로 그 주인의 기기에 푸시한다(`screen: "single"`). 같은 날 같은 신호는 다시 알리지 않는다.
   `SINGLE_AUTO=0`으로 끈다.
+- **ADR 프리미엄 오전 재점검(09:10 KST)**: `adr_premium` 종목만 **한국 거래일** 평일 09:10 KST에
+  한 번 더 평가한다 — 06:20에는 본주가 전날 종가로 멈춰 프리미엄이 부풀려 보이므로, 한국 본장이
+  열린 뒤의 본주 실시간 시세와 ADR 시간외 시세(Yahoo `includePrePost`·네이버 해외주식)로 프리미엄을
+  다시 계산해 `BUY`/`SELL`이면 푸시한다. 이 슬롯은 같은 날 06:20 푸시와 별개로 **슬롯 하루 한 번**만
+  알린다(`last_push_slot`에 `ADR_AM:날짜` 기록). `auto_status()`의 `adr_am_run_at`이 `09:10`이다.
 - `execute_signal(config, signal)` — `signal_only`(기본, 신호만) / `kis_real`(기존 `broker.py` 한투
   어댑터 훅 — 키·연동 코드가 없으면 **주문을 보내지 않고 사유만 기록**) / `webhook`(JSON POST,
   사설망 주소는 SSRF 방어로 거절). 실주문은 `broker.OrderGuard`(킬 스위치·1회/1일 한도·중복 차단·

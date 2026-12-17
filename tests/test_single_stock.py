@@ -876,5 +876,187 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(body["strategy_labels"]["buy_hold"], "단순 보유")
 
 
+# ---------------------------------------------------------------------------
+# 8. ADR 프리미엄 오전 09:10 재점검 — 한국 본장 반영 뒤 한 번 더
+# ---------------------------------------------------------------------------
+
+
+def kst_dt(year, month, day, hour, minute):
+    return datetime(year, month, day, hour, minute, tzinfo=single_stock.KST)
+
+
+class AdrMorningCheckTests(unittest.TestCase):
+    """`adr_premium` 종목만 09:10 KST(한국 거래일)에 한 번 더 점검하고 푸시한다."""
+
+    signal = dict(NotifyTests.signal)
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.db_path = os.path.join(self._tmp.name, "adr_am.db")
+        patcher = patch.dict(os.environ, {"HISTORY_DB_PATH": self.db_path, "SINGLE_AUTO": "0"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        single_stock._AUTO_STOP.clear()
+        self.addCleanup(single_stock._AUTO_STOP.clear)
+        single_stock.init_store(self.db_path)
+        self.adr = single_stock.save_config(1, {
+            "ticker": "SKHY", "total_budget_krw": 1_118_953, "holding_qty": 4,
+            "avg_price": 168, "strategy": "adr_premium", "base_ticker": "000660.KS"})
+        self.plain = single_stock.save_config(1, {
+            "ticker": "AAPL", "total_budget_krw": 1_000_000, "strategy": "auto_regime"})
+
+    def _record_today(self, action="SELL", day=None):
+        single_stock.record_signal(self.adr["id"], dict(self.signal, action=action),
+                                   db_path=self.db_path, day=day or single_stock.kst_today())
+
+    def _evaluate(self, action="SELL", actions=None):
+        """evaluate 패치용 — 호출마다 새 dict를 돌려줘 `push` 키가 다음 호출에 남지 않는다."""
+        def fake(cfg, **_kwargs):
+            chosen = (actions or {}).get(cfg.get("ticker"), action)
+            return dict(self.signal, action=chosen, ticker=cfg.get("ticker"),
+                        id=cfg.get("id"))
+        return fake
+
+    def test_due_adr_am_window_and_kr_trading_day(self):
+        self.assertFalse(single_stock._due_adr_am(kst_dt(2026, 12, 17, 9, 9)))
+        self.assertTrue(single_stock._due_adr_am(kst_dt(2026, 12, 17, 9, 10)))
+        self.assertTrue(single_stock._due_adr_am(kst_dt(2026, 12, 17, 11, 10)))
+        self.assertFalse(single_stock._due_adr_am(kst_dt(2026, 12, 17, 11, 11)))
+        self.assertFalse(single_stock._due_adr_am(kst_dt(2026, 12, 19, 9, 10)))   # 토요일
+        self.assertFalse(single_stock._due_adr_am(kst_dt(2026, 12, 25, 9, 10)))   # KRX 성탄절 휴장
+        self.assertTrue(single_stock._due_adr_am(kst_dt(2026, 12, 24, 9, 10)))    # 평일 거래일
+        # 미국 추수감사절(2026-11-26)이라도 한국은 거래일 — 한국 거래일 기준으로 돌린다
+        self.assertTrue(single_stock._due_adr_am(kst_dt(2026, 11, 26, 9, 10)))
+        # 09:10은 기존 시장 슬롯(15:40·06:20)과 따로 논다
+        self.assertEqual(single_stock._due_markets(kst_dt(2026, 12, 17, 9, 10)), [])
+        self.assertEqual(single_stock._due_markets(kst_dt(2026, 12, 17, 6, 20)), ["US"])
+        self.assertEqual(single_stock._due_markets(kst_dt(2026, 12, 17, 15, 40)), ["KR"])
+        status = single_stock.auto_status()
+        self.assertEqual(status["adr_am_run_at"], "09:10")
+        self.assertEqual(status["adr_am_strategy"], "adr_premium")
+
+    def test_adr_slot_checks_only_adr_configs(self):
+        sent = []
+        with patch.object(single_stock, "evaluate", side_effect=self._evaluate("HOLD")), \
+                patch("fcm._dispatch", side_effect=lambda *a, **k: sent.append(a) or {"sent": 1}):
+            result = single_stock.run_check(strategy="adr_premium", slot="ADR_AM",
+                                            execute=False, notify=True)
+        self.assertEqual([row["ticker"] for row in result["checked"]], ["SKHY"])
+        self.assertEqual(result["slot"], "ADR_AM")
+        self.assertEqual(sent, [])
+
+    def test_adr_slot_pushes_same_day_even_after_0620_push_but_once_per_slot(self):
+        # 같은 날 06:20 미국장 점검이 이미 같은 SELL을 알렸다(last_action=SELL, last_signal_day=오늘)
+        self._record_today("SELL", day="2026-12-17")
+        sent = []
+        with patch.object(single_stock, "kst_today", return_value="2026-12-17"), \
+                patch.object(single_stock, "evaluate", side_effect=self._evaluate("SELL")), \
+                patch("fcm._dispatch", side_effect=lambda *a, **k: sent.append(a) or {"sent": 1, "configured": True}):
+            first = single_stock.run_check(strategy="adr_premium", slot="ADR_AM",
+                                           execute=False, notify=True)
+            # 같은 슬롯을 다시 돌려도(5분 루프·서버 재시작) 같은 날 두 번 알리지 않는다
+            second = single_stock.run_check(strategy="adr_premium", slot="ADR_AM",
+                                            execute=False, notify=True)
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(first["checked"][0]["pushed"])
+        self.assertFalse(second["checked"][0]["pushed"])
+        # 다음 날 같은 슬롯은 다시 알린다
+        sent.clear()
+        with patch.object(single_stock, "kst_today", return_value="2026-12-18"), \
+                patch.object(single_stock, "evaluate", side_effect=self._evaluate("SELL")), \
+                patch("fcm._dispatch", side_effect=lambda *a, **k: sent.append(a) or {"sent": 1}):
+            nxt = single_stock.run_check(strategy="adr_premium", slot="ADR_AM",
+                                         execute=False, notify=True)
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(nxt["checked"][0]["pushed"])
+
+    def test_adr_slot_pushes_new_buy_signal_after_0620_hold(self):
+        self._record_today("HOLD", day="2026-12-17")
+        sent = []
+        with patch.object(single_stock, "kst_today", return_value="2026-12-17"), \
+                patch.object(single_stock, "evaluate", side_effect=self._evaluate("BUY")), \
+                patch("fcm._dispatch", side_effect=lambda *a, **k: sent.append(a) or {"sent": 1}):
+            result = single_stock.run_check(strategy="adr_premium", slot="ADR_AM",
+                                            user_id=1, execute=False, notify=True)
+        self.assertEqual(len(sent), 1)                 # 06:20엔 관망 → 09:10 매수로 돌아섬
+        self.assertTrue(result["checked"][0]["pushed"])
+
+    def test_adr_slot_respects_notify_off(self):
+        single_stock.save_config(1, {"id": self.adr["id"], "notify_enabled": False})
+        sent = []
+        with patch.object(single_stock, "kst_today", return_value="2026-12-17"), \
+                patch.object(single_stock, "evaluate", side_effect=self._evaluate("SELL")), \
+                patch("fcm._dispatch", side_effect=lambda *a, **k: sent.append(a) or {"sent": 1}):
+            result = single_stock.run_check(strategy="adr_premium", slot="ADR_AM",
+                                            execute=False, notify=True)
+        self.assertEqual(sent, [])
+        self.assertFalse(result["checked"][0]["pushed"])
+
+    def test_regular_us_check_still_dedups_same_signal_same_day(self):
+        self._record_today("SELL", day="2026-12-17")
+        sent = []
+        with patch.object(single_stock, "kst_today", return_value="2026-12-17"), \
+                patch.object(single_stock, "evaluate",
+                             side_effect=self._evaluate(actions={"SKHY": "SELL", "AAPL": "HOLD"})), \
+                patch("fcm._dispatch", side_effect=lambda *a, **k: sent.append(a) or {"sent": 1}):
+            same = single_stock.run_check(market="US", user_id=1, execute=False, notify=True)
+        self.assertEqual(sent, [])                     # 기존과 같은 날 같은 신호는 다시 안 알림
+        self.assertEqual(same["checked"][0]["ticker"], "SKHY")
+        self.assertFalse(same["checked"][0]["pushed"])
+
+    def test_auto_loop_calls_adr_slot_once(self):
+        calls = []
+
+        def fake_check(**kwargs):
+            calls.append(kwargs)
+            return {"count": 1}
+
+        def stop_after_first(_seconds):
+            single_stock._AUTO_STOP.set()
+
+        with patch.object(single_stock, "_due_markets", return_value=[]), \
+                patch.object(single_stock, "_due_adr_am", return_value=True), \
+                patch.object(single_stock, "run_check", side_effect=fake_check), \
+                patch.object(single_stock._AUTO_STOP, "wait", side_effect=stop_after_first):
+            single_stock._auto_loop()
+        self.assertEqual(calls, [{"strategy": "adr_premium", "slot": "ADR_AM",
+                                  "execute": True, "notify": True}])
+
+    def test_evaluate_uses_realtime_base_price_for_adr_premium(self):
+        adr_bars = make_bars([100.0] * 60)
+        base_bars = make_bars([1_000_000.0] * 60)   # 일봉 종가로 계산하면 프리미엄 +30%
+        config = single_stock.build_config({
+            "ticker": "SKHY", "market": "US", "strategy": "adr_premium",
+            "base_ticker": "000660.KS", "total_budget_krw": 1_000_000.0,
+        })
+        config["user_id"] = 1
+        config["id"] = None
+        loader = loader_for(**{"SKHY": adr_bars, "000660.KS": base_bars})
+        quotes = {
+            "SKHY": {"price": 100.0, "source": "naver_prepost", "session": "extended"},
+            # 09:10 KST — 한국 본장에 반영된 본주 실시간 가격(일봉 종가보다 높다)
+            "000660.KS": {"price": 1_300_000.0, "source": "naver_realtime"},
+        }
+        with patch.object(single_stock.realtime_quotes, "get_prices",
+                          return_value=quotes) as get_prices:
+            signal = single_stock.evaluate(config, fx_fn=lambda: 1300.0, bars_fn=loader,
+                                           persist=False)
+        self.assertEqual(get_prices.call_args[0][0], ["SKHY", "000660.KS"])
+        self.assertEqual(signal["price_source"], "naver_prepost")     # 시간외 가격 반영
+        self.assertEqual(signal["adr"]["base_price_source"], "naver_realtime")
+        self.assertEqual(signal["adr"]["base_price"], 1_300_000.0)
+        self.assertAlmostEqual(signal["adr"]["premium_pct"], 0.0)   # 100 ÷ (1,300,000 × 0.1 ÷ 1300) − 1
+
+        # 실시간 시세를 못 받으면 기존처럼 일봉 마지막 종가로 폴백한다
+        with patch.object(single_stock.realtime_quotes, "get_prices", return_value={}):
+            fallback = single_stock.evaluate(config, fx_fn=lambda: 1300.0, bars_fn=loader,
+                                             persist=False)
+        self.assertEqual(fallback["price_source"], "daily_close")
+        self.assertEqual(fallback["adr"]["base_price_source"], "daily_close")
+        self.assertEqual(fallback["adr"]["base_price"], 1_000_000.0)
+        self.assertAlmostEqual(fallback["adr"]["premium_pct"], 30.0)
+
+
 if __name__ == "__main__":
     unittest.main()
