@@ -115,6 +115,17 @@ def touch(user_id: Any, db_path: str | None = None, force: bool = False,
     return now
 
 
+def last_activity() -> float | None:
+    """이 프로세스가 마지막으로 접속 활동을 기록한 시각(epoch 초). 없으면 `None`.
+
+    **DB를 보지 않는다** — 백그라운드 루프(상태 스냅샷 예열)가 '지금 앱을 보는 사람이 있나'를
+    확인할 때 쓴다. 인증된 요청마다 `touch()`가 15초 스로틀로 이 값을 갱신한다.
+    """
+    with _TOUCH_LOCK:
+        stamps = [float(stamp) for stamp in _TOUCHED.values() if stamp]
+    return max(stamps) if stamps else None
+
+
 def leave(user_id: Any, db_path: str | None = None) -> bool:
     """오프라인 처리 — 그 유저의 접속 기록을 지운다(탭 닫기·로그아웃). 실패해도 조용히."""
     try:

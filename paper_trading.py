@@ -194,6 +194,11 @@ ACCOUNT_ORDER = ("KR", "US")   # 같은 시각에 둘 다 밀려 있으면 한�
 AUTO_MAX_LATE_MIN = 120
 AUTO_INTERVAL_SEC = int(os.environ.get("PAPER_AUTO_INTERVAL", "300"))
 AUTO_START_GRACE_SEC = 120
+# 월 정기 자동 시드 점검 주기(초) — 지급은 한 달에 한 번이므로 5분마다 계좌 표를 훑을 이유가 없다.
+# v2.37 — 5분 주기(하루 288번)에서 1시간 주기(하루 24번)로 줄였다(배당 점검과 같은 간격).
+AUTO_GRANT_CHECK_SEC = max(60.0, float(os.environ.get("PAPER_GRANT_CHECK_SEC", "3600")))
+_GRANT_CHECK: dict = {"ts": 0.0}         # 마지막 월 시드 점검 시각(epoch 초)
+_GRANT_LOCK = threading.Lock()
 
 # 상태 스냅샷 캐시(탭 전환·새로고침) — 계좌 두 개를 한 번에 평가한 결과를 잠시 재사용한다.
 _STATUS_CACHE: dict[str, dict] = {}       # 키 -> {"ts": float, "snapshot": dict}
@@ -215,6 +220,9 @@ STATUS_WARM_USERS = max(1, int(os.environ.get("PAPER_STATUS_WARM_USERS", "4")))
 # 예열 대상이 되는 '최근 접속' 창(시간). 이보다 오래 앱을 안 연 계정은 예열하지 않는다 —
 # 그 계정은 열 때 한 번 느린 대신, 서버는 지금 쓰는 사람의 요청에 CPU를 쓴다.
 STATUS_WARM_ACTIVE_HOURS = max(0.0, float(os.environ.get("PAPER_STATUS_WARM_ACTIVE_HOURS", "72")))
+# 이 프로세스에 앱 요청이 이만큼(초) 없었으면 주기 예열을 건너뛴다 — 아무도 안 보는 밤에 3분마다
+# DB를 깨우지 않기 위해서다(v2.37). 앱이 열리면 하트비트(45초)·조회 요청으로 바로 다시 돌아간다.
+STATUS_WARM_IDLE_SEC = float(os.environ.get("PAPER_STATUS_WARM_IDLE_SEC", "900"))
 _STATUS_CACHE: dict[str, dict] = {}       # 키 -> {"ts": float, "snapshot": dict}
 _STATUS_LOCK = threading.Lock()
 _STATUS_BUILD_LOCK = threading.Lock()
@@ -3689,6 +3697,24 @@ def _warm_once(db_path: str | None = None) -> bool:
         return False
 
 
+def _warm_recent_activity() -> bool:
+    """이 프로세스에 최근(`STATUS_WARM_IDLE_SEC`) 앱 요청이 있었나 — **DB를 보지 않는다**.
+
+    접속 하트비트·인증 요청은 `presence`가 프로세스 메모리(`_TOUCHED`)에 적어 둔다. 그 시각만
+    보면 되므로 확인 자체는 DB도 네트워크도 쓰지 않는다. 아무도 앱을 안 보고 있는 동안
+    3분마다 상태 스냅샷을 다시 만들면 무료 DB가 잠들 틈이 없다(v2.37) — 그때만 예열을 쉬다가,
+    앱이 열려 하트비트가 들어오면 다음 주기부터 다시 돌아간다(앱은 열 때 어차피 한 번 만든다).
+    """
+    if STATUS_WARM_IDLE_SEC <= 0:
+        return True
+    try:
+        import presence   # 순환 임포트를 피하려고 여기서 읽는다
+        last = presence.last_activity()
+    except Exception:   # 접속 기록을 못 보면 예전처럼 계속 예열한다
+        return True
+    return last is not None and (time.time() - float(last)) <= STATUS_WARM_IDLE_SEC
+
+
 def start_status_warm(delay: float | None = None, interval: float | None = None) -> bool:
     """기동 뒤 상태 스냅샷을 **주기적으로** 미리 채운다 — 앱을 열 때 기다리지 않게.
 
@@ -3707,7 +3733,8 @@ def start_status_warm(delay: float | None = None, interval: float | None = None)
         if wait > 0:
             time.sleep(wait)
         while True:
-            _warm_once()
+            if _warm_recent_activity():   # 아무도 앱을 안 보는 시간에는 DB를 깨우지 않는다
+                _warm_once()
             time.sleep(period)
 
     threading.Thread(target=_loop, name="paper-status-warm", daemon=True).start()
@@ -4365,30 +4392,47 @@ def is_auto_trading_day(market: str, now: datetime | None = None) -> bool:
     return True
 
 
+def auto_window_markets(now: datetime | None = None) -> list[str]:
+    """지금 자동 실행 시간창(예정 시각 ~ +허용 지연) 안에 있는 시장 — **DB를 보지 않는** 시간 계산.
+
+    v2.37 — 무료 DB를 5분마다 깨우지 않기 위해 만든 가드의 기준이다. 이 함수가 빈 목록이면
+    오늘 그 시장 몫은 이미 지났거나 아직 오지 않은 것이라, 계좌·유저 표를 읽을 이유가 없다.
+    거래일 판정(`is_auto_trading_day`)도 메모리 달력만 본다.
+    """
+    current = now or datetime.now(KST)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=KST)
+    current = current.astimezone(KST)
+    minutes = current.hour * 60 + current.minute
+    out: list[str] = []
+    for market in ACCOUNT_ORDER:
+        hour, minute = RUN_AT[market]
+        start_minutes = hour * 60 + minute
+        if minutes < start_minutes:          # 아직 실행 시각 전
+            continue
+        if minutes > start_minutes + auto_max_late_min():   # 너무 늦게 깨어남
+            continue
+        # 그날의 자동 실행 시각이 주말·휴장일이면 그날은 건너뛴다(미국은 동부시간 요일로 본다).
+        if not is_auto_trading_day(market, current.replace(hour=hour, minute=minute,
+                                                          second=0, microsecond=0)):
+            continue
+        out.append(market)
+    return out
+
+
 def auto_due_markets(now: datetime | None = None) -> list[str]:
     """지금 자동 실행해야 할 시장 계좌 목록(계좌별 설정·시각·오늘 실행 여부).
 
     계좌별로 따로 본다: 미국 계좌가 오늘 돌았어도 한국 계좌가 아직이면 `KR`은 여기에 들어온다.
+    시각·거래일 판정은 `auto_window_markets`(DB 없음)가 먼저 하고, 창 안일 때만 계좌를 읽는다.
     """
     current = now or datetime.now(KST)
     if current.tzinfo is None:
         current = current.replace(tzinfo=KST)
     current = current.astimezone(KST)
     today = current.date().isoformat()
-    minutes = current.hour * 60 + current.minute
     due: list[str] = []
-    for market in ACCOUNT_ORDER:
-        hour, minute = RUN_AT[market]
-        # 그날의 자동 실행 시각이 주말이면 그날은 건너뛴다(미국은 동부시간 요일로 본다).
-        if not is_auto_trading_day(market, current.replace(hour=hour, minute=minute,
-                                                          second=0, microsecond=0)):
-            continue
-        start_minutes = hour * 60 + minute
-        if minutes < start_minutes:
-            continue
-        # 너무 늦게 깨어난 서버는 그날 몫을 건너뛴다(장이 한참 지난 시세로 사고팔지 않는다).
-        if minutes > start_minutes + auto_max_late_min():
-            continue
+    for market in auto_window_markets(current):
         if _AUTO_FAILURES.get((market, today), 0) >= 3:
             continue
         try:
@@ -4410,13 +4454,19 @@ def auto_due_accounts(now: datetime | None = None,
 
     `include_admin=False`면 기본 관리자(user 1)는 빼고 본다(`_auto_tick`이 기존
     `auto_due_markets()` 결과와 합친다 — 기존 동작·테스트를 그대로 두기 위해서다).
+
+    v2.37 — 시간창(`auto_window_markets`)에 걸린 시장이 없으면 **유저 목록도 계좌도 읽지 않고**
+    빈 목록을 돌려준다. 전에는 유저마다 `ensure_accounts`를 먼저 부르고 나서 시각을 봤기 때문에,
+    하루 20시간(장 시간창 밖)에도 5분마다 유저·계좌 표를 깨웠다.
     """
     current = now or datetime.now(KST)
     if current.tzinfo is None:
         current = current.replace(tzinfo=KST)
     current = current.astimezone(KST)
     today = current.date().isoformat()
-    minutes = current.hour * 60 + current.minute
+    windows = auto_window_markets(current)
+    if not windows:
+        return []          # 오늘 몫이 지났거나 아직 안 왔다 — DB를 깨울 이유가 없다
     due: list[tuple[int, str]] = []
     try:
         users = paper_auth.list_users()
@@ -4436,18 +4486,7 @@ def auto_due_accounts(now: datetime | None = None,
                            uid, type(exc).__name__, str(exc)[:160])
             continue
         by_market = {acc["market_scope"]: acc for acc in accounts.values()}
-        for market in ACCOUNT_ORDER:
-            hour, minute = RUN_AT[market]
-            # 그날의 자동 실행 시각이 주말이면 그날은 건너뛴다(미국은 동부시간 요일로 본다).
-            if not is_auto_trading_day(market, current.replace(hour=hour, minute=minute,
-                                                              second=0, microsecond=0)):
-                continue
-            start_minutes = hour * 60 + minute
-            if minutes < start_minutes:
-                continue
-            # 너무 늦게 깨어난 서버는 그날 몫을 건너뛴다(장이 한참 지난 시세로 사고팔지 않는다).
-            if minutes > start_minutes + auto_max_late_min():
-                continue
+        for market in windows:          # 창에 걸린 시장만 본다(나머지는 어차피 건너뛰다)
             if _AUTO_FAILURES.get(_failure_key(uid, market, today), 0) >= 3:
                 continue
             account = by_market.get(market)
@@ -4559,7 +4598,11 @@ def snapshot_manual_accounts(now: datetime | None = None, db_path: str | None = 
         current = current.replace(tzinfo=KST)
     current = current.astimezone(KST)
     today = current.date().isoformat()
-    markets = snapshot_markets(current)
+    # 오늘 몫을 이미 남긴 시장은 계좌·보유 종목을 읽기 전에 뺀다 — 예전에는 `accounts_bulk`를
+    # 먼저 부르고 나서 `_SNAPSHOT_DONE`을 봐서, 06:20~24:00 사이 5분마다(하루 200번 넘게)
+    # 이미 끝난 날의 계좌 표를 다시 읽었다(v2.37).
+    markets = [market for market in snapshot_markets(current)
+               if _SNAPSHOT_DONE.get(market) != today]
     if not markets:
         return []
     if not _SNAPSHOT_LOCK.acquire(blocking=False):
@@ -4653,6 +4696,22 @@ def snapshot_manual_accounts(now: datetime | None = None, db_path: str | None = 
         _SNAPSHOT_LOCK.release()
 
 
+def _grant_check_due(stamp: float | None = None) -> bool:
+    """월 정기 자동 시드 점검을 지금 해도 되나 — `AUTO_GRANT_CHECK_SEC`(기본 1시간)에 한 번.
+
+    지급 자체는 계좌별로 그 달 한 번뿐(`last_auto_grant_ym`)이라, 5분마다 전 계좌를 훑는 것은
+    무료 DB에 `하루 288번` 쓸데없는 SELECT를 던지는 일이었다(v2.37). 첫 호출은 언제나 통과하므로
+    서버가 막 깨어나도 망설이지 않고 한 번 본다.
+    """
+    now_ts = time.time() if stamp is None else float(stamp)
+    with _GRANT_LOCK:
+        last = float(_GRANT_CHECK.get("ts") or 0.0)
+        if last and now_ts - last < AUTO_GRANT_CHECK_SEC:
+            return False
+        _GRANT_CHECK["ts"] = now_ts
+    return True
+
+
 def _auto_tick(ai_call=None, now: datetime | None = None, hold_fn=None) -> dict | None:
     """하루 1회씩 밀린 계좌를 **순서대로** 실행한다.
 
@@ -4661,11 +4720,15 @@ def _auto_tick(ai_call=None, now: datetime | None = None, hold_fn=None) -> dict 
     시간·메모리가 배로 든다). 계좌 사이마다 메모리 여유를 확인하고, 부족하면 남은 계좌는
     다음 주기(5분 뒤)로 미룬다.
     """
+    current = now or datetime.now(KST)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=KST)
+    current = current.astimezone(KST)
     # 💰 보유 종목 세후 배당금 자동 입금 — 계좌 점검은 시간당 한 번, 종목 조회는 6시간 캐시다.
     # 오늘 매매할 계좌가 없어도(=due가 비어도) 배당은 들어가야 하므로 틱 맨 앞에서 확인한다.
     # 조회·입금 실패는 이번 주기 매매를 막지 않는다.
     try:
-        dividend = paper_dividends.process_all(now=now)
+        dividend = paper_dividends.process_all(now=current)
         if dividend.get("paid"):
             AUTO_STATE["last_dividend"] = {"at": paper_store._now(),
                                           "count": len(dividend["paid"]),
@@ -4675,20 +4738,22 @@ def _auto_tick(ai_call=None, now: datetime | None = None, hold_fn=None) -> dict 
     except Exception:  # 배당 점검 실패는 매매 루프를 죽이지 않는다
         logger.exception("배당금 자동 입금 확인 실패")
 
-    # 💰 월 정기 자동 시드 — 5분 주기마다 확인하되 계좌별로 그 달 한 번만 지급된다
-    # (`last_auto_grant_ym`). 서버가 지급일에 잠들어 있었어도 지난 뒤 첫 주기에 보충한다.
-    try:
-        granted = paper_store.run_auto_grants(now=now)
-        if granted:
-            AUTO_STATE["last_auto_grant"] = {"at": paper_store._now(), "grants": granted}
-            invalidate_status_cache()
-    except Exception:  # 지급 실패가 이번 주기 자동 매매를 막지 않는다
-        logger.exception("월 정기 자동 시드 지급 실패")
+    # 💰 월 정기 자동 시드 — 지급은 한 달에 한 번이므로 `AUTO_GRANT_CHECK_SEC`(기본 1시간)에 한 번만
+    # 계좌 표를 본다. 5분마다 전 계좌를 SELECT하던 것을 줄인 것이고, 서버가 지급일을 놓치고 있어도
+    # 장시간 돌아오면 첫 tick(`ts=0`) 또는 다음 한 시간 안에 보충한다.
+    if _grant_check_due():
+        try:
+            granted = paper_store.run_auto_grants(now=current)
+            if granted:
+                AUTO_STATE["last_auto_grant"] = {"at": paper_store._now(), "grants": granted}
+                invalidate_status_cache()
+        except Exception:  # 지급 실패가 이번 주기 자동 매매를 막지 않는다
+            logger.exception("월 정기 자동 시드 지급 실패")
 
     # 📈 수동(AI 끄기) 계좌도 장 마감 뒤 하루 한 번 자산 기록 — 매매·AI·알림 없이 스냅샷만.
     # 오늘 매매할 계좌가 없어도(=due가 비어도) 남아야 하므로 틱 앞에서 확인한다.
     try:
-        snapshots = snapshot_manual_accounts(now=now)
+        snapshots = snapshot_manual_accounts(now=current)
         if snapshots:
             # 헬스 응답은 누구나 볼 수 있으므로 닉네임·계좌 id 없이 숫자만 남긴다.
             AUTO_STATE["last_manual_snapshot"] = {
@@ -4702,8 +4767,8 @@ def _auto_tick(ai_call=None, now: datetime | None = None, hold_fn=None) -> dict 
     except Exception:  # 스냅샷 실패가 자동 매매 루프를 막지 않는다
         logger.exception("수동 계좌 자산 스냅샷 실패")
 
-    legacy_due = [(paper_store.DEFAULT_USER_ID, market) for market in auto_due_markets(now=now)]
-    due = legacy_due + [pair for pair in auto_due_accounts(now=now) if pair not in legacy_due]
+    legacy_due = [(paper_store.DEFAULT_USER_ID, market) for market in auto_due_markets(now=current)]
+    due = legacy_due + [pair for pair in auto_due_accounts(now=current) if pair not in legacy_due]
     AUTO_STATE["last_check"] = paper_store._now()
     if not due:
         return None
@@ -5142,6 +5207,8 @@ def clear_caches() -> None:
     _AUTO_FAILURES.clear()
     _SNAPSHOTTED.clear()
     _SNAPSHOT_DONE.clear()
+    with _GRANT_LOCK:
+        _GRANT_CHECK["ts"] = 0.0
     if extended_quotes and hasattr(extended_quotes, "clear_cache"):
         try:
             extended_quotes.clear_cache()

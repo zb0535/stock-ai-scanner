@@ -23,6 +23,9 @@
    계좌 정책과 동일)를 적용해 언제든 즉시 환전한다. 이력은 `auction_exchanges`에 남긴다.
 6. **경매 시간**: 기본 매일 09:00~18:00 KST. 백그라운드 루프가 오픈·마감을 처리하고, 서버가
    재시작되면 DB 상태를 보고 놓친 마감·오픈을 복구한다. 관리자는 시간 설정·즉시 오픈·즉시 마감.
+   v2.37 — 루프는 30초마다 돌지만 **DB는 꼭 필요할 때만** 읽는다(오늘의 오픈·마감 시각, 열린
+   라운드의 마감 시각, '오늘 몫을 이미 열었는지'를 프로세스 메모리에 두고, 마감이 지난 라운드가
+   있거나 오픈 창에 처음 들어왔을 때만 조회). 무료 DB가 30초마다 깨어 100 CU-hrs를 다 쓰던 문제의 수정.
 7. **낙찰 알림**: 낙찰 확정 시 `fcm.notify_auction_win`으로 낙찰자 기기에 푸시.
 """
 
@@ -358,11 +361,13 @@ def prices_for(tickers, db_path: str | None = None) -> dict[str, dict]:
 
 
 def clear_caches() -> None:
-    """평가·랭킹 캐시를 버린다(테스트·매매·마감 직후)."""
+    """평가·랭킹 캐시와 스케줄러 메모리 사본을 버린다(테스트·매매·마감 직후)."""
     with _PRICE_LOCK:
         _PRICE_CACHE.clear()
     with _LEADER_LOCK:
         _LEADER_CACHE.clear()
+    with _SCHED_LOCK:
+        _SCHED_CACHE.clear()
 
 
 # --- 라운드 열기/마감 ---------------------------------------------------------
@@ -482,6 +487,7 @@ def open_round(user_id: int | None = None, db_path: str | None = None,
                 round_row.get("name"), round_row.get("ticker"), numbers["shares"],
                 money_label(numbers["currency"], numbers["start_price"]),
                 ends_at.isoformat(timespec="minutes"), created_by)
+    _remember_round(round_row, db_path)   # 스케줄러 메모리 사본에도 바로 넣는다
     return round_row
 
 
@@ -519,6 +525,7 @@ def close_round(round_id: int | None = None, reason: str = "auto",
         if not round_row:
             raise AuctionError("round_not_found")
         if round_row["status"] != auction_store.ROUND_OPEN:
+            _forget_round(target_id, db_path)
             return {"closed": False, "round": round_row, "winner": None, "push": None}
         market = round_row.get("market") or auction_store.MARKET_KR
         currency = round_row.get("currency") or auction_store.CURRENCY_KRW
@@ -574,6 +581,7 @@ def close_round(round_id: int | None = None, reason: str = "auto",
     logger.info("🔨 경매 마감 #%s · %s (%s)", target_id,
                 f"낙찰 {winner['nickname']} {money_label(winner['currency'], winner['amount_krw'])}"
                 if winner else "유찰", reason)
+    _forget_round(target_id, db_path)   # 스케줄러 메모리 사본에서도 뺀다
     return {"closed": True, "round": updated, "winner": winner, "push": push}
 
 
@@ -1240,6 +1248,7 @@ def save_schedule(open_time=None, close_time=None, db_path: str | None = None,
         updated_rounds += 1
     logger.info("🔨 경매 시간 설정: %s ~ %s (진행 중 라운드 %d개 마감 시각 갱신)",
                 saved["open_time"], saved["close_time"], updated_rounds)
+    invalidate_schedule_cache(db_path)   # 오는 시각·라운드 마감 시각이 바뀌었다 — 다음 tick이 다시 읽는다
     return {**saved, "rounds_updated": updated_rounds}
 
 
@@ -1292,29 +1301,149 @@ def reset_game(db_path: str | None = None) -> dict:
     return result
 
 
+# --- 스케줄러 메모리 사본(DB 폴링 최소화) --------------------------------------
+#
+# 무료 PostgreSQL(Neon 100 CU-hrs)이 30초마다 깨어 18일 만에 소진된 뒤(v2.37) 만든 사본이다.
+# 여기 담는 것은 세 가지뿐이다 — 오늘의 오픈·마감 시각(`settings`), 아직 열려 있는 라운드의
+# id·마감 시각(`open_rounds`), 그리고 '오늘 몫(3개)을 이미 열었는지'(`opened_date`).
+# 이 사본이 있으면 tick()은 아무 일도 없는 30초에 DB를 한 번도 열지 않는다.
+# 사본이 틀어질 수 있는 순간(관리자 설정·오픈·마감·초기화)에는 그 자리에서 갱신하거나 버린다.
+
+_SCHED_LOCK = threading.RLock()
+_SCHED_CACHE: dict[str, dict] = {}
+
+
+def _sched_key(db_path: str | None = None) -> str:
+    """메모리 사본의 키 — 저장소마다 따로 센다(테스트·로컬 DB가 섞이지 않게)."""
+    try:
+        return paper_store.database_label(db_path)
+    except Exception:  # 저장소 이름을 못 만들어도 키는 필요하다
+        return str(db_path or "")
+
+
+def _sched_state(db_path: str | None = None) -> dict:
+    """그 저장소의 메모리 사본(없으면 빈 사본). `ready=False`면 다음 tick이 DB를 한 번 읽는다."""
+    key = _sched_key(db_path)
+    with _SCHED_LOCK:
+        state = _SCHED_CACHE.get(key)
+        if state is None:
+            state = {"ready": False, "settings": None, "open_rounds": [],
+                     "opened_date": None, "loaded_at": None}
+            _SCHED_CACHE[key] = state
+        return state
+
+
+def invalidate_schedule_cache(db_path: str | None = None) -> None:
+    """메모리 사본을 버린다 — 다음 tick이 DB를 한 번 읽어 상태를 다시 맞춘다."""
+    state = _sched_state(db_path)
+    with _SCHED_LOCK:
+        state.update(ready=False, settings=None, open_rounds=[], opened_date=None, loaded_at=None)
+
+
+def schedule_cache_status(db_path: str | None = None) -> dict:
+    """메모리 사본 상태(진단용) — DB는 읽지 않는다. `GET /`의 `auction_scheduler`에 실린다."""
+    state = _sched_state(db_path)
+    with _SCHED_LOCK:
+        return {"ready": bool(state.get("ready")),
+                "open_rounds": [int(row.get("id") or 0) for row in state.get("open_rounds") or []],
+                "opened_date": state.get("opened_date"),
+                "loaded_at": state.get("loaded_at")}
+
+
+def _load_schedule_state(current: datetime, db_path: str | None = None) -> dict:
+    """DB를 **한 번** 읽어 메모리 사본을 채운다 — 기동 직후 첫 tick·사본을 버린 직후에만.
+
+    여기서 `opened_date`는 비워 둔다(오늘 몫을 이미 열었는지는 DB로 세어 봐야 안다). 비어 있으면
+    tick이 오픈 창에서 `open_daily`를 한 번 부르고, 그 함수가 부족분만 열어 준다.
+    """
+    settings = auction_store.settings(db_path)
+    rows = [{"id": int(row["id"]), "ends_at": row.get("ends_at"), "ticker": row.get("ticker")}
+            for row in auction_store.open_rounds(db_path)]
+    state = _sched_state(db_path)
+    with _SCHED_LOCK:
+        state.update(ready=True, settings=dict(settings or {}), open_rounds=rows,
+                     loaded_at=current.isoformat(timespec="seconds"))
+    return state
+
+
+def _remember_round(round_row: dict | None, db_path: str | None = None) -> None:
+    """방금 연 라운드를 메모리 사본에 넣는다(사본이 없으면 다음 tick이 DB에서 읽는다)."""
+    if not round_row or round_row.get("id") is None:
+        return
+    state = _sched_state(db_path)
+    with _SCHED_LOCK:
+        if not state.get("ready"):
+            return
+        target = int(round_row.get("id"))
+        rows = [row for row in state.get("open_rounds") or [] if int(row.get("id") or 0) != target]
+        if str(round_row.get("status") or auction_store.ROUND_OPEN) == auction_store.ROUND_OPEN:
+            rows.append({"id": target, "ends_at": round_row.get("ends_at"),
+                         "ticker": round_row.get("ticker")})
+        state["open_rounds"] = rows
+
+
+def _forget_round(round_id, db_path: str | None = None) -> None:
+    """마감된 라운드를 메모리 사본에서 뺀다(이미 없으면 그대로)."""
+    try:
+        target = int(round_id or 0)
+    except (TypeError, ValueError):
+        return
+    state = _sched_state(db_path)
+    with _SCHED_LOCK:
+        if not state.get("ready"):
+            return
+        state["open_rounds"] = [row for row in state.get("open_rounds") or []
+                                if int(row.get("id") or 0) != target]
+
+
 # --- 스케줄러 -----------------------------------------------------------------
 
 def tick(now: datetime | None = None, db_path: str | None = None) -> dict:
     """한 번 점검 — 마감 시각이 지난 라운드를 정산하고, 오늘 경매 3개가 없으면 연다.
 
     서버 재시작 뒤에도 이 함수가 DB 상태를 보고 놓친 마감·오픈을 복구한다.
+
+    v2.37 — 30초마다 DB를 깨우지 않는다. 오늘의 오픈·마감 시각과 열린 라운드의 마감 시각은
+    프로세스 메모리(`_SCHED_CACHE`)에 두고, **마감 시각이 지난 라운드가 있거나** 아직 오늘
+    경매를 열지 않았는데 **오픈 창(`open_at <= now < close_at`)에 들어왔을 때만** DB를 읽는다.
+    아무 일도 없는 주기는 `auction_store`를 한 번도 부르지 않는다(`cache_hit=True`).
     """
     current = kst_now(now)
     out: dict = {"now": current.isoformat(timespec="seconds"), "closed": [], "opened": [],
-                 "error": None}
+                 "error": None, "cache_hit": False}
     try:
-        for round_row in auction_store.open_rounds(db_path):
+        state = _sched_state(db_path)
+        with _SCHED_LOCK:
+            ready = bool(state.get("ready")) and bool(state.get("settings"))
+        if ready:
+            out["cache_hit"] = True          # 메모리 사본으로 판단한다 — DB 조회 없음
+        else:
+            state = _load_schedule_state(current, db_path)   # 기동 직후·무효화 직후 1회
+        with _SCHED_LOCK:
+            open_rows = list(state.get("open_rounds") or [])
+            settings = dict(state.get("settings") or {})
+            opened_date = state.get("opened_date")
+        for round_row in open_rows:
             ends_at = parse_dt(round_row.get("ends_at"))
-            if ends_at and current >= ends_at:
+            if not (ends_at and current >= ends_at):
+                continue
+            try:
                 out["closed"].append(close_round(round_row["id"], reason="auto",
                                                  db_path=db_path, now=current))
-        settings = auction_store.settings(db_path)
-        open_at, close_at = _window(current, settings)
-        if open_at <= current < close_at:
-            out["opened"] = open_daily(current, db_path, created_by="schedule")
+            except AuctionError as exc:
+                if str(getattr(exc, "code", "")) != "round_not_found":
+                    raise
+                _forget_round(round_row["id"], db_path)   # DB에 없는 라운드 — 사본에서도 지운다
+        if opened_date != current.date().isoformat():
+            open_at, close_at = _window(current, settings)
+            if open_at <= current < close_at:
+                out["opened"] = open_daily(current, db_path, created_by="schedule")
+                with _SCHED_LOCK:
+                    state["opened_date"] = current.date().isoformat()
     except Exception as exc:  # 스케줄러는 절대 죽지 않는다 — 다음 tick이 다시 시도한다
         logger.warning("경매 스케줄러 점검 실패: %s: %s", type(exc).__name__, str(exc)[:200])
         out["error"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+        invalidate_schedule_cache(db_path)   # 상태를 못 믿게 됐다 — 다음 tick이 DB에서 다시 읽는다
     return out
 
 
@@ -1369,4 +1498,6 @@ def scheduler_status() -> dict:
             "last_tick_sec": (round(time.time() - float(_STATE["last"]), 1)
                               if _STATE.get("last") else None),
             "last_result": _STATE.get("last_result"),
+            # 메모리 사본 상태 — DB를 읽지 않고 답한다(수리 뒤 Render `/`에서 폴링이 멈췄는지 확인).
+            "cache": schedule_cache_status(),
         }
